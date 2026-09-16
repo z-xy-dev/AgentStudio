@@ -1,0 +1,262 @@
+"""DSH-inspired harness layer: turn Model + Loop into a fully traceable Agent.
+
+Implements DeepSeek Harness' headline principle — *"Every run is traceable"*
+(运行全轨迹可追溯). Each agent turn produces a structured, persistent
+trajectory that records every model call (token usage, cost, latency) and
+every tool call (duration, status, error), plus context-budget actions and
+final totals. This is the literal embodiment of the DSH formula::
+
+    Agent = Model + Harness
+
+where this module *is* the harness wrapper around the agent loop, and the
+model is a swappable provider (already done via config["models"]).
+
+Cost is derived from the per-model ``pricing`` block in config.json
+(input/output price per ``unit`` tokens, currency), so no hard-coded rates.
+"""
+import os
+import json
+import time
+import uuid
+import threading
+
+# Base directory for persisted traces; set at startup via set_trace_dir().
+_TRACE_DIR = None
+_LOCK = threading.Lock()
+
+
+def set_trace_dir(path):
+    """Point the trace store at ``<project_root>/data/traces`` (called from server.py)."""
+    global _TRACE_DIR
+    _TRACE_DIR = path
+
+
+def _root():
+    return _TRACE_DIR or os.path.join(os.getcwd(), "data", "traces")
+
+
+def _ensure_dir(conv_id):
+    d = os.path.join(_root(), _safe(conv_id) or "default")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _safe(name):
+    """Allow only [A-Za-z0-9_-] in a path segment to prevent traversal."""
+    if not name:
+        return ""
+    return "".join(c for c in str(name) if c.isalnum() or c in "-_")[:64]
+
+
+def resolve_pricing(config, model_id):
+    """Return pricing dict for a model id from config["models"], or None.
+
+    Shape: {"input": float, "output": float, "currency": str, "unit": float}
+    Falls back to USD / 1e6 when a model has no explicit pricing block.
+    """
+    models = (config or {}).get("models") or []
+    for m in models:
+        if m.get("id") == model_id:
+            p = m.get("pricing") or {}
+            return {
+                "input": float(p.get("input", 0) or 0),
+                "output": float(p.get("output", 0) or 0),
+                "currency": p.get("currency", "USD"),
+                "unit": float(p.get("unit", 1000000) or 1000000),
+            }
+    return None
+
+
+def _cost(price, prompt_tokens, completion_tokens):
+    if not price:
+        return 0.0
+    unit = price["unit"] or 1000000
+    return (prompt_tokens / unit) * price["input"] + (completion_tokens / unit) * price["output"]
+
+
+# ── 币种统一 ────────────────────────────────────────────────────────
+# 各家模型的定价币种并不一致（DeepSeek / Claude 是 USD，Qwen / Kimi 是 CNY），
+# 把 $0.10 和 ¥20 直接相加会得到一个谁也解释不了的数字。凡是跨模型汇总
+# （trace 总成本、成本熔断）都必须先换算到同一币种再做算术。
+# 汇率可配（config.agent.usd_to_cny），不写死，方便按实际情况调整。
+_USD_TO_CNY_FALLBACK = 7.2
+
+
+def usd_to_cny_rate(config=None):
+    """人民币汇率（1 USD = ? CNY）。缺省 7.2，可用 config.agent.usd_to_cny 覆盖。"""
+    try:
+        v = float(((config or {}).get("agent") or {}).get("usd_to_cny") or 0)
+    except Exception:
+        v = 0.0
+    return v if v > 0 else _USD_TO_CNY_FALLBACK
+
+
+def to_cny(amount, currency, config=None):
+    """把金额换算成人民币。已是 CNY 或币种未知则原样返回（未知币种不猜汇率）。"""
+    cur = (currency or "USD").upper()
+    amount = float(amount or 0)
+    if cur == "CNY":
+        return amount
+    if cur == "USD":
+        return amount * usd_to_cny_rate(config)
+    return amount
+
+
+def call_cost_cny(config, model_id, prompt_tokens, completion_tokens):
+    """本次模型调用折合多少人民币。模型没配 pricing 时按 0 计（不阻断任务）。"""
+    price = resolve_pricing(config, model_id)
+    if not price:
+        return 0.0
+    return to_cny(_cost(price, prompt_tokens, completion_tokens),
+                  price.get("currency", "USD"), config)
+
+
+class TraceRecorder:
+    """Accumulates one agent run's trajectory and persists it to disk.
+
+    A "run" == one call to run_agent (one user turn). ``steps`` is an ordered
+    list of nodes, each tagged with ``kind``:
+      - "model"  : a model inference call
+      - "tool"   : a tool execution
+      - "budget" : a context-budget compression action
+    """
+
+    def __init__(self, conv_id, config, user_text="", model_id="main", run_id=None):
+        self.conv_id = conv_id
+        self.config = config
+        self.run_id = run_id or uuid.uuid4().hex[:12]
+        self.model_id = model_id
+        self.user_text = (user_text or "")[:400]
+        self.start = time.time()
+        self.steps = []
+        self.totals = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cost": 0.0,
+            "currency": "CNY",  # 总成本统一以人民币记账
+            "tool_calls": 0,
+            "errors": 0,
+        }
+        self.status = "running"
+        self.duration = None
+
+    # ── recording API ────────────────────────────────────────────────
+    def record_model_call(self, model_id, prompt_tokens, completion_tokens,
+                          latency, finish_reason=None):
+        price = resolve_pricing(self.config, model_id)
+        cost = _cost(price, prompt_tokens, completion_tokens)
+        # 总成本统一以人民币记账（见 to_cny 说明）：混币种相加没有意义
+        node = {
+            "kind": "model",
+            "model": model_id,
+            "prompt_tokens": int(prompt_tokens or 0),
+            "completion_tokens": int(completion_tokens or 0),
+            "total_tokens": int(prompt_tokens or 0) + int(completion_tokens or 0),
+            "cost": round(cost, 6),
+            "currency": (price or {}).get("currency", "USD"),
+            "latency": round(float(latency or 0), 2),
+            "finish_reason": finish_reason,
+        }
+        self.steps.append(node)
+        self.totals["prompt_tokens"] += node["prompt_tokens"]
+        self.totals["completion_tokens"] += node["completion_tokens"]
+        # 换算成人民币再累加，否则 USD 模型与 CNY 模型的花费会被当成同一个数相加
+        self.totals["cost"] += to_cny(cost, node["currency"], self.config)
+
+    def record_tool_call(self, name, status, duration=None, error=None):
+        node = {
+            "kind": "tool",
+            "name": name,
+            "status": status,
+        }
+        if duration is not None:
+            node["duration"] = round(float(duration), 3)
+        if error:
+            node["error"] = str(error)[:300]
+        self.steps.append(node)
+        self.totals["tool_calls"] += 1
+        if status == "error" or error:
+            self.totals["errors"] += 1
+
+    def record_budget_action(self, action, detail=None):
+        node = {"kind": "budget", "action": action}
+        if detail:
+            node["detail"] = detail
+        self.steps.append(node)
+
+    def set_status(self, status):
+        self.status = status
+
+    # ── persistence ──────────────────────────────────────────────────
+    def finish(self, status=None):
+        if status:
+            self.status = status
+        self.duration = round(time.time() - self.start, 2)
+        self.totals["cost"] = round(self.totals["cost"], 6)
+        self.persist()
+
+    def to_dict(self):
+        return {
+            "run_id": self.run_id,
+            "conv_id": self.conv_id,
+            "model_id": self.model_id,
+            "user_text": self.user_text,
+            "start": self.start,
+            "duration": self.duration,
+            "status": self.status,
+            "steps": self.steps,
+            "totals": self.totals,
+        }
+
+    def persist(self):
+        try:
+            d = _ensure_dir(self.conv_id)
+            with _LOCK, open(os.path.join(d, self.run_id + ".json"), "w", encoding="utf-8") as f:
+                json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+        except Exception:
+            # Tracing must never break the agent run.
+            pass
+
+
+def list_runs(conv_id):
+    """Return summary list of runs for a conversation, newest first."""
+    try:
+        d = _ensure_dir(conv_id)
+        out = []
+        for fn in sorted(os.listdir(d), reverse=True):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(d, fn), encoding="utf-8") as f:
+                    j = json.load(f)
+                t = j.get("totals") or {}
+                out.append({
+                    "run_id": j.get("run_id"),
+                    "start": j.get("start"),
+                    "duration": j.get("duration"),
+                    "model_id": j.get("model_id"),
+                    "status": j.get("status"),
+                    "total_tokens": int(t.get("prompt_tokens", 0)) + int(t.get("completion_tokens", 0)),
+                    "cost": t.get("cost", 0),
+                    "currency": t.get("currency", "USD"),
+                    "tool_calls": t.get("tool_calls", 0),
+                    "errors": t.get("errors", 0),
+                })
+            except Exception:
+                continue
+        return out
+    except Exception:
+        return []
+
+
+def get_run(conv_id, run_id):
+    """Return full trace dict for a single run, or None."""
+    try:
+        d = _ensure_dir(conv_id)
+        p = os.path.join(d, _safe(run_id) + ".json")
+        if os.path.isfile(p):
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return None

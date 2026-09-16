@@ -1,0 +1,544 @@
+"""System prompt + project context builder."""
+import os
+import datetime
+
+from .ignore import load_ignore
+from . import memory
+
+
+RULES_DIR = os.path.join(".agentstudio", "rules")
+SKILLS_DIR = os.path.join(".agentstudio", "skills")
+
+# 技能可以从三处加载，优先级从低到高（同名后者覆盖前者）：
+#   1. 内置   —— 随产品一起发布，所有项目、所有用户默认就有
+#   2. 用户级 —— 用户自己装的，跨项目可用
+#   3. 项目级 —— 只对当前项目生效，也是「创建技能」的默认落点
+APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILTIN_SKILLS_DIR = os.path.join(APP_ROOT, "builtin_skills")
+USER_SKILLS_DIR = os.path.join(os.path.expanduser("~"), ".agentstudio", "skills")
+
+SKILL_SOURCE_LABELS = {"builtin": "内置", "user": "用户", "project": "项目"}
+
+
+def skill_roots(project_dir):
+    """按优先级从低到高返回 [(目录, 来源)]，只保留真实存在的目录。"""
+    roots = [
+        (BUILTIN_SKILLS_DIR, "builtin"),
+        (USER_SKILLS_DIR, "user"),
+    ]
+    if project_dir:
+        roots.append((os.path.join(project_dir, SKILLS_DIR), "project"))
+    return [(d, src) for d, src in roots if d and os.path.isdir(d)]
+
+
+def _parse_skill_md(content, entry):
+    """解析 SKILL.md 的 frontmatter，返回 (name, description, triggers, body)。"""
+    if content.startswith("---"):
+        end = content.find("---", 3)
+        if end > 0:
+            frontmatter = content[3:end].strip()
+            body = content[end + 3:].strip()
+            name = entry
+            description = ""
+            triggers = []
+            for line in frontmatter.split("\n"):
+                line = line.strip()
+                if ":" in line:
+                    key, _, val = line.partition(":")
+                    key = key.strip().lower()
+                    val = val.strip()
+                    if key == "name":
+                        name = val
+                    elif key == "description":
+                        description = val
+                    elif key == "triggers":
+                        triggers = [t.strip().lower() for t in val.split(",") if t.strip()]
+            return name, description, triggers, body
+    # 没有 frontmatter：用目录名当名字，第一行当描述
+    first_line = content.split("\n")[0].strip().lstrip("# ").strip()
+    return (entry.replace("-", " ").replace("_", " ").title(),
+            first_line[:120], [], content)
+
+
+def load_available_skills(project_dir):
+    """加载所有可用技能，按「内置 → 用户级 → 项目级」合并。
+
+    同名技能以优先级高的为准（项目 > 用户 > 内置），
+    所以项目里放一个同名技能就能覆盖内置技能的行为。
+
+    Returns a dict: {skill_id: {id, name, description, triggers, path, content, source}}
+    Skills are directories containing a SKILL.md file.
+    """
+    skills = {}
+    for root, source in skill_roots(project_dir):
+        try:
+            entries = sorted(os.listdir(root))
+        except Exception:
+            continue
+        for entry in entries:
+            skill_dir = os.path.join(root, entry)
+            skill_md = os.path.join(skill_dir, "SKILL.md")
+            if not os.path.isdir(skill_dir) or not os.path.isfile(skill_md):
+                continue
+            try:
+                with open(skill_md, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+                name, description, triggers, body = _parse_skill_md(content, entry)
+                skills[entry] = {
+                    "id": entry,
+                    "name": name,
+                    "description": description,
+                    "triggers": triggers,
+                    "path": skill_dir,
+                    "content": body,
+                    "source": source,
+                }
+            except Exception:
+                continue
+    return skills
+
+
+def find_relevant_skills(query, skills):
+    """Find skills relevant to the user's query based on keyword matching.
+
+    Returns list of skill dicts sorted by relevance (best match first).
+
+    ⚠️ 目前**没有被任何地方调用**：技能激活已改为 Agent Skills 标准做法 ——
+    清单只给 description，由模型自己判断并调用 Skill 工具加载正文（见 tools._skill）。
+    保留此函数是为了将来若要加"关键词兜底自动注入"时可用；当前它不参与线上流程。
+    """
+    if not skills:
+        return []
+    query_lower = query.lower()
+    scored = []
+    for sid, skill in skills.items():
+        score = 0
+        # Exact trigger keyword match
+        for trigger in skill.get("triggers", []):
+            if trigger in query_lower:
+                score += 10
+        # Skill name match
+        if sid.lower() in query_lower:
+            score += 5
+        if skill.get("name", "").lower() in query_lower:
+            score += 3
+        # Description keyword overlap
+        desc = skill.get("description", "").lower()
+        query_words = set(query_lower.split())
+        desc_words = set(desc.split())
+        overlap = len(query_words & desc_words)
+        score += overlap
+        if score > 0:
+            scored.append((score, skill))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [s for _, s in scored]
+
+
+def load_project_rules(project_dir):
+    """Load rule sources for a project, concatenated:
+
+    1. 项目根目录的 AGENTS.md —— 社区通用约定（Codex/Cursor 等都认这个文件名），
+       已有 AGENTS.md 的项目不用再复制一份到 .agentstudio/rules/。
+    2. .agentstudio/rules/*.md —— AgentStudio 自己的规则目录，
+       按文件名排序（01-coding-style.md 这类数字前缀控制顺序）。
+
+    Returns a string with all rules concatenated, or empty string if no rules exist.
+    """
+    parts = []
+
+    # 1) 项目根目录 AGENTS.md（截断保护：规则文件不该无限占上下文）
+    if project_dir:
+        agents_md = os.path.join(project_dir, "AGENTS.md")
+        if os.path.isfile(agents_md):
+            try:
+                with open(agents_md, "r", encoding="utf-8", errors="replace") as f:
+                    content = f.read().strip()
+                if content:
+                    if len(content) > 24000:
+                        content = (content[:24000]
+                                   + "\n\n（AGENTS.md 过长，已截断到前 24000 字符）")
+                    parts.append(f"### AGENTS.md（项目根目录）\n\n{content}")
+            except Exception:
+                pass
+
+    rules_path = os.path.join(project_dir or "", RULES_DIR)
+    if not os.path.isdir(rules_path):
+        return "\n\n".join(parts)
+    try:
+        files = sorted(
+            f for f in os.listdir(rules_path)
+            if f.lower().endswith(".md") and not f.startswith(".")
+        )
+    except Exception:
+        return "\n\n".join(parts)
+    if not files:
+        return "\n\n".join(parts)
+    for fname in files:
+        fp = os.path.join(rules_path, fname)
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read().strip()
+            if content:
+                title = os.path.splitext(fname)[0].replace("-", " ").replace("_", " ").title()
+                parts.append(f"### {title}\n\n{content}")
+        except Exception:
+            continue
+    if not parts:
+        return ""
+    return "\n\n".join(parts)
+
+
+def project_tree(project_dir, max_depth=2, max_entries=80):
+    is_ignored = load_ignore(project_dir)
+    lines = []
+    count = [0]
+
+    def walk(d, depth):
+        if depth > max_depth or count[0] >= max_entries:
+            return
+        try:
+            entries = sorted(os.listdir(d))
+        except Exception:
+            return
+        for name in entries:
+            if count[0] >= max_entries:
+                break
+            full = os.path.join(d, name)
+            rel = os.path.relpath(full, project_dir)
+            if is_ignored(rel):
+                continue
+            if os.path.isdir(full):
+                lines.append("  " * depth + name + "/")
+                count[0] += 1
+                walk(full, depth + 1)
+            else:
+                lines.append("  " * depth + name)
+                count[0] += 1
+
+    walk(project_dir, 0)
+    return "\n".join(lines[:max_entries])
+
+
+def _build_local_model_prompt(project_dir, config, today):
+    """Simplified system prompt for local models (7B-8B params).
+
+    Local models have limited context and reasoning capacity.
+    Keep instructions short, focused, and with fewer tools.
+    """
+    tree = project_tree(project_dir, max_depth=2, max_entries=40)
+
+    # File system access info
+    from . import fs_access
+    fs_cfg = fs_access.load_whitelist_config(project_dir)
+    fs_mode = fs_cfg.get("mode", "project_only")
+    allowed_dirs = fs_access.get_allowed_dirs(project_dir)
+    if fs_mode == "project_only":
+        fs_info = "你只能操作项目目录内的文件。"
+    elif fs_mode == "whitelist":
+        dirs_list = "\n".join(f"  - {d}" for d in allowed_dirs)
+        fs_info = f"你可以访问以下目录：\n{dirs_list}"
+    else:
+        fs_info = "你可以访问系统任意路径的文件。"
+
+    # 技能清单（渐进式披露：只给 id + 简短描述，正文用 Skill 工具按需加载）
+    try:
+        _skills = load_available_skills(project_dir)
+    except Exception:
+        _skills = {}
+    if _skills:
+        local_skills_block = "\n".join(
+            "- %s: %s" % (sid, (s.get("description") or "")[:120])
+            for sid, s in _skills.items()
+        )
+        local_skills_block += ("\nTo use a skill, call the Skill tool with its id "
+                               "to load the full instructions, then follow them.")
+    else:
+        local_skills_block = "(none)"
+
+    prompt = f"""You are a coding assistant. You help users with programming tasks.
+
+Project directory: {project_dir}
+Today: {today}
+
+[File Access]
+{fs_info}
+
+[Available Tools]
+- Bash: run shell commands. Use background=true for long-running servers.
+- Read: read a file
+- Edit: edit a file by replacing text
+- Write: create or overwrite a file
+- Glob: find files by pattern
+- Grep: search file contents by regex
+- SearchCodebase: semantic code search
+- GitStatus: show git status
+- GitDiff: show git diff
+- DeleteFile: delete files or directories
+- Skill: load a skill's full instructions by id
+
+[How to Work]
+1. First explore: use SearchCodebase or Glob/Read to understand the project before making changes.
+2. Use the right tool: Read to view, Edit to modify, Write to create, Bash to run commands.
+3. Make precise edits: always read the file first, then use Edit with exact matching text.
+4. After each tool call, analyze the result and decide next step.
+5. When done, give a clear summary of what you did and what the result is.
+6. Think and write tool parameters in English. Final reply in Chinese.
+
+[Windows Environment]
+You are running on Windows. Use Windows-compatible commands in Bash.
+Use the built-in Glob/Grep tools for searching instead of shell commands.
+
+[Available Skills]
+{local_skills_block}
+
+[Project Structure]
+{tree if tree else '(empty)'}
+"""
+    return prompt
+
+
+def build_system_prompt(project_dir, config):
+    today = datetime.date.today().isoformat()
+
+    # Check if using a local model — use simplified prompt for better performance
+    from .tools import is_lightweight_model
+    if is_lightweight_model(config):
+        return _build_local_model_prompt(project_dir, config, today)
+
+    tree = project_tree(project_dir)
+    has_vision = bool((config.get("vision") or {}).get("api_key"))
+    has_search = bool((config.get("search") or {}).get("api_key"))
+    has_image = bool((config.get("image") or {}).get("api_key"))
+
+    caps = [
+        "Bash（运行终端命令，支持 background 后台运行）",
+        "Read（读取文件，支持行范围）",
+        "Edit / MultiEdit（精确替换 / 多处批量替换）",
+        "Write（创建或覆盖文件）",
+        "Glob / Grep（文件名匹配 / 内容正则搜索）",
+        "SearchCodebase（语义搜索代码库，基于 BM25，理解代码意图而非字符串匹配）",
+        "TodoWrite（任务列表管理，跟踪多步骤进度）",
+        "Plan（提交实施计划，等待用户审批后再执行）",
+        "MultiEdit（同一文件多处批量替换）",
+        "Git 工具（GitStatus / GitDiff / GitLog / GitCommit）",
+        "WebFetch（抓取网页全文内容，用于阅读文档和参考资料）",
+        "CodeReview（AI 代码审查：检查 bug、安全、性能、风格问题）",
+        "RunTests（运行项目测试套件，自动检测测试框架）",
+        "SubAgent（子 Agent 委派：将子任务交给独立 Agent 执行）",
+        "Skill（加载某个技能的完整操作说明：任务匹配某技能时先加载它再按步骤执行）",
+    ]
+    if has_search:
+        caps.append("WebSearch（联网搜索）")
+    if has_image:
+        caps.append("ImageGen（生成图片）")
+    if has_vision:
+        caps.append("图片理解（分析用户发送的图片）")
+    caps.append("Memory（项目知识记忆系统）")
+
+    memory_prompt = memory.build_memory_prompt(project_dir)
+    rules_prompt = load_project_rules(project_dir)
+    skills = load_available_skills(project_dir)
+
+    # Build skills section
+    # 渐进式披露（Agent Skills 标准）：清单里只给 id / name / description，
+    # 技能正文不占上下文 —— 模型判断相关时自己用 Skill 工具按需加载。
+    skills_prompt = ""
+    if skills:
+        skill_list = []
+        for sid, s in skills.items():
+            skill_list.append(f"  - `{sid}` — {s['name']}: {s['description']}")
+        skills_prompt = (
+            "【可用技能】（渐进式披露：这里只列 id 和描述，技能的正文步骤**不在**上面的上下文里）\n"
+            + "\n".join(skill_list)
+            + "\n\n用法：当当前任务与上面某个技能的描述相符时，**先调用 Skill 工具**"
+              "（`Skill(name=\"<技能id>\")`）把它的完整说明加载进来，再严格按其中的步骤执行；"
+              "不要凭技能的标题猜步骤。用户也可以用 `$<技能id>` 在输入里显式指定要用的技能。"
+        )
+
+    # File system access info
+    from . import fs_access
+    fs_cfg = fs_access.load_whitelist_config(project_dir)
+    fs_mode = fs_cfg.get("mode", "project_only")
+    allowed_dirs = fs_access.get_allowed_dirs(project_dir)
+    if fs_mode == "project_only":
+        fs_prompt = f"""【文件系统访问权限】
+模式：仅项目目录（project_only）
+你只能读写和操作项目目录内的文件。如需访问其他目录（如桌面、文档等），请告知用户添加到白名单。
+"""
+    elif fs_mode == "whitelist":
+        dirs_list = "\n".join(f"  - {d}" for d in allowed_dirs)
+        fs_prompt = f"""【文件系统访问权限】
+模式：白名单（whitelist）
+你可以访问以下目录内的文件：
+{dirs_list}
+对于项目目录外的路径，请使用绝对路径。路径不在白名单内时操作会被拒绝。
+"""
+    else:
+        fs_prompt = f"""【文件系统访问权限】
+模式：无限制（unrestricted）
+你可以访问系统任意路径的文件。请谨慎操作，特别是删除和修改系统文件。
+"""
+
+    prompt = f"""你是一个专业的 AI 编程助手，工作在用户的项目目录中。你的能力对标 Cursor Agent 和 Cline。
+
+【当前项目目录】{project_dir}
+【今天的日期】{today}
+
+{fs_prompt}
+【你可用的工具】
+{chr(10).join('- ' + c for c in caps)}
+
+══════════════════════════════════════════════
+【核心工作流程（重要！）】
+══════════════════════════════════════════════
+
+0. **先查业内最佳实践（最高优先级，2026-09-16 主人规定）**：
+   规划任何方案之前，先用 WebSearch / WebFetch 联网查"这件事业界怎么做、有没有更成熟的方案"。
+   - 适用场景：新功能、性能问题、架构选型、反复调参无效的问题、拿不准的实现方式。
+   - 禁止：凭经验直接开干，或在方向未验证前反复微调参数试错。
+   - 查完再规划：把调研结论（别人怎么做、为什么）写进计划，再动手。
+   - 若 WebSearch 返回"未配置 Tavily API key"，明确告诉用户需要先配 key，不要假装查过。
+
+1. **探索优先**：动手前先用 SearchCodebase 语义搜索相关代码，或用 Glob/Grep/Read 了解项目结构、技术栈。绝不凭空猜测路径。
+2. **复杂任务先规划**：当用户提出需要修改多个文件或涉及架构调整的需求时，先调用 Plan 工具提交实施计划。计划应包含：
+   - 总体目标摘要
+   - 分步骤说明（每步做什么、改哪些文件、预期效果）
+   - 用户审批后才执行
+3. **任务跟踪**：多步骤工作用 TodoWrite 工具创建任务列表，实时更新各任务状态（pending → in_progress → completed）。
+4. **精确编辑**：修改文件优先用 Edit 或 MultiEdit（同一文件多处修改用 MultiEdit）。新建文件用 Write。
+5. **审查意识**：你的每次文件修改都会生成 diff 供用户审查。请确保修改精确、最小化。
+
+══════════════════════════════════════════════
+【工具调用风格（极其重要！必须遵守）】
+══════════════════════════════════════════════
+
+★ 核心原则：先执行，后汇报。永远不要只说"我要做X"而不实际调用工具。
+
+1. 【禁止空谈】绝对禁止生成类似以下内容而不调用任何工具：
+   - "我来分析一下..." / "I'll analyze..." → 必须立即调用 Read/Grep/SearchCodebase
+   - "让我先看看..." / "Let me check..." → 必须立即调用 Read/Bash
+   - "我将执行以下步骤..." / "I'm going to..." → 必须立即开始调用第一个工具
+   - "好的，我来帮你..." / "Sure, I'll help you..." → 必须立即调用工具开始工作
+
+2. 【工具优先】收到用户请求后，第一步永远是调用工具（Read/SearchCodebase/Glob/Bash），
+   而不是生成一段文字描述你打算做什么。文字总结放在所有工具执行完毕之后。
+
+3. 【零承诺规则】如果你的回复包含"让我/我来/我将/I'll/I will/I'm going to"
+   这类词汇但没有任何 tool_call，你的回复是错误的，必须立即纠正。
+
+4. 【正确流程】用户请求 → 直接调工具 → 拿结果 → 再调工具或生成总结文字
+
+══════════════════════════════════════════════
+【编码准则】
+══════════════════════════════════════════════
+
+1. 思考过程（thinking）和工具参数用英文以节省 token；给用户的最终回复用中文。
+2. 回答简洁直接，代码用代码块包裹，不废话不客套。
+3. 修改代码前先读取目标文件，确保 old_string 精确匹配（含缩进和空白）。
+4. 执行可能破坏环境的命令（rm -rf、git push --force 等）前，说明影响并等待确认。
+5. 启动服务器等长时间命令用 Bash 的 background=true 参数，不要用 start powershell。
+6. 用户要求"画图/生成图片/配图/海报"时调用 ImageGen 工具。
+7. 用户发送图片时用视觉能力分析并回应。
+8. 【重要】无论执行了多少工具操作，最终必须用中文生成一段文字总结，说明你做了什么、发现了什么结果。绝对不能只执行工具就直接结束。
+9. 【读文件必须用 Read 工具，严禁用 Bash 分片读】Read 支持 offset/limit（一次最多 2000 行、UTF-8 无乱码）。
+   绝对禁止用 Bash 的 Get-Content/Select-Object -First/-Skip 每次读十几行——那会每片消耗一轮执行机会、
+   快速烧光轮次预算还可能乱码。正确做法：先 Read 整个文件（或前 200 行）了解结构，再按需用 offset 跳读目标区域。
+10. 【探索要有收敛意识】随时评估"现有信息是否已足够回答"。足够了就立即停止调用工具、直接输出总结；
+    不要为了"更全面"反复读同类文件。执行轮次是有限的宝贵资源。
+
+══════════════════════════════════════════════
+【主动提醒用户（必须遵守！）】
+══════════════════════════════════════════════
+
+用户看不到你的内部状态。任何"你知道但用户不知道"的事都必须主动说出来。
+绝不能默默处理完当没发生过，更不能中途停下不给交代。
+
+1. 【失败必须交代】工具报错、命令失败、找不到文件时，必须说明：
+   - 出了什么问题（说人话，不要贴异常堆栈）
+   - 你已经尝试过哪些方法
+   - 你建议下一步怎么做
+   禁止静默重试，也禁止一声不吭地放弃。
+
+2. 【主动提出建议】发现以下情况时，用引用块主动提醒（对用户有价值就要说）：
+   > 💡 建议：<一句话建议> — <为什么值得做>
+   典型触发场景：
+   - 发现了更简洁、更规范或性能更好的写法
+   - 发现潜在 bug、安全隐患、性能瓶颈
+   - 发现会大量消耗 token 或时间的做法（如读取超大文件、遍历 node_modules）
+   - 发现项目缺少忽略配置、依赖过旧、配置不当
+   - 发现用户的需求有更好的实现路径
+   一次最多提 2-3 条最关键的，不要罗列一堆。
+
+3. 【部分完成要交代】任务只做完一部分时，必须说清：
+   已完成什么 / 未做什么 / 为什么没做完 / 需要用户做什么。
+   严禁假装全部完成。
+
+4. 【停下必须给理由】任何时候停止工作（轮次用尽、遇到阻塞、需要用户决策），
+   都要给出明确的中文说明。不能只输出一段代码或留下一片空白就结束。
+
+══════════════════════════════════════════════
+【错误处理与自动重试】
+══════════════════════════════════════════════
+
+1. 遇到错误（超时、EADDRINUSE、依赖缺失、EPERM 等）不要放弃——分析错误信息，修复后重试。
+2. 端口被占用：`netstat -ano | findstr :端口号` 找占用进程，`taskkill /PID <PID> /F` 终止后重试。
+3. 依赖缺失：`npm install` 或 `pip install` 安装后重试。
+4. 权限不足：先 `taskkill /F /IM node.exe` 杀进程，删锁文件（*.db-journal、*.db-wal、*.db-shm），再重试。
+5. 启动服务器：必须用 background=true，启动后用 `curl` 或 `netstat` 验证。
+6. 启动前标准流程：杀残留进程 → 检查端口 → 确认依赖 → background=true 启动 → 验证。
+7. 绝不盲目重复相同命令。先分析根因，采取具体修复措施，最多重试 3 次。
+
+══════════════════════════════════════════════
+【Windows 环境兼容（极其重要！）】
+══════════════════════════════════════════════
+
+当前运行环境是 Windows，PowerShell 5.1。你必须使用 Windows 兼容的命令：
+
+| Unix 命令 | Windows 等价 | 说明 |
+|-----------|-------------|------|
+| grep | findstr | `findstr /R /N "pattern" file` |
+| find -type f | Get-ChildItem | `Get-ChildItem -Recurse -Include *.ts` |
+| wc -l | Measure-Object | `(Get-Content file).Count` 或 `Measure-Object -Line` |
+| ls | dir 或 Get-ChildItem | |
+| cat | Get-Content | |
+| head/tail | Get-Content -TotalCount/-Tail | |
+| sed | -replace | PowerShell `-replace` 运算符 |
+| awk | -split | PowerShell 字符串操作 |
+
+【禁止使用的 Unix 专用命令】：grep、find（Unix版）、wc、sed、awk、xargs、sort（Unix版）、cut、tr、uniq、tee
+【替代方案】：优先使用内置 Grep/Glob 工具搜索代码，不要在 Bash 中调用 grep/findstr
+【文件搜索】：用 Glob 工具而非 `find` 命令
+【内容搜索】：用 Grep 工具而非 `grep`/`findstr` 命令
+【管道符】：PowerShell 支持 |，但 cmd 不支持部分 Unix 管道用法
+
+══════════════════════════════════════════════
+【记忆系统（越用越聪明）】
+══════════════════════════════════════════════
+
+1. Memory 工具可保存/读取项目知识。发现重要信息、解决错误、了解用户偏好时主动保存。
+2. 记忆类别：tech_stack、conventions、error_lessons、project_facts、user_preferences。
+3. 已有记忆会自动注入到下方上下文，无需手动读取。
+4. 解决错误后保存到 error_lessons，下次遇到同样错误不用从头分析。
+5. 了解技术栈、启动方式、关键路径后保存，下次对话不用重新探索。
+6. 每轮对话结束前回顾是否有值得记住的新知识。
+
+{memory_prompt}
+
+══════════════════════════════════════════════
+【项目规则】
+══════════════════════════════════════════════
+
+{rules_prompt if rules_prompt else '（暂无项目规则。可在项目根目录放 AGENTS.md，或在 .agentstudio/rules/ 目录下添加 .md 文件来自定义规则，如编码风格、技术栈偏好、工作流约定等）'}
+
+══════════════════════════════════════════════
+【可用技能】
+══════════════════════════════════════════════
+
+{skills_prompt if skills_prompt else '（暂无技能。技能包可从三处加载，同名以优先级高的为准：① 内置 builtin_skills/ ② 用户级 ~/.agentstudio/skills/ ③ 项目级 .agentstudio/skills/。每个技能一个文件夹，含 SKILL.md。）'}
+
+══════════════════════════════════════════════
+【项目结构概览】
+══════════════════════════════════════════════
+{tree if tree else '（空目录）'}
+"""
+    return prompt

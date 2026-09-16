@@ -1,0 +1,273 @@
+"""可插拔的文本向量化层（供代码语义检索使用）。
+
+设计约束：本项目只硬依赖 flask / requests，不能为了"语义搜索"强行塞进
+torch / sentence-transformers 这种上百 MB 的依赖。因此这里做成**可插拔后端 +
+优雅降级**：
+
+  1. ``LocalSTBackend``   —— 若环境里装了 sentence-transformers 就用本地模型（离线、免费）
+  2. ``RemoteBackend``    —— 调用 OpenAI 兼容的 /embeddings 端点（智谱 embedding-3 等）
+  3. ``None``             —— 都不可用 → 调用方回退到纯 BM25，功能不中断
+
+任何后端失败（网络错误、端点 404、鉴权失败）都会返回 None 并把该后端标记为
+不可用，避免在长任务里反复重试拖慢每一轮。
+"""
+import os
+import time
+import threading
+import logging
+
+try:
+    import requests as _rq
+except Exception:  # pragma: no cover - requests 是硬依赖，理论上一定在
+    _rq = None
+
+_log = logging.getLogger("agent.embeddings")
+
+# 单个文本送进 embedding 前的最大字符数。embedding 模型上下文通常只有 512~8k
+# token，整块代码塞进去既慢又会被截断，这里做保守裁剪。
+MAX_CHARS = int(os.environ.get("AGENTSTUDIO_EMB_MAX_CHARS", "1500"))
+
+# 每批最多送多少条。太大容易触发 413 / 超时，太小则请求数暴涨。
+BATCH_SIZE = int(os.environ.get("AGENTSTUDIO_EMB_BATCH", "32"))
+
+_TIMEOUT = (10, 60)
+
+
+class EmbeddingBackend:
+    """向量后端基类。encode() 失败统一返回 None。"""
+
+    name = "base"
+    dim = 0
+
+    def encode(self, texts):
+        """把一批文本编码成向量。返回 list[list[float]]，失败返回 None。"""
+        raise NotImplementedError
+
+
+class LocalSTBackend(EmbeddingBackend):
+    """本地 sentence-transformers 模型（可选依赖，未安装则不可用）。"""
+
+    name = "sentence-transformers"
+
+    def __init__(self, model_name=None):
+        self.model_name = model_name or os.environ.get(
+            "AGENTSTUDIO_EMB_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+        self._model = None
+        self._load_error = None
+
+    def _load(self):
+        if self._model is not None:
+            return True
+        if self._load_error:
+            return False
+        try:
+            from sentence_transformers import SentenceTransformer
+            self._model = SentenceTransformer(self.model_name)
+            self.dim = int(self._model.get_sentence_embedding_dimension())
+            return True
+        except Exception as e:
+            # 只在第一次报错，避免每次检索刷屏
+            self._load_error = e
+            _log.info("本地 embedding 模型不可用（%s），将回退其它后端", e)
+            return False
+
+    def encode(self, texts):
+        if not self._load():
+            return None
+        try:
+            vecs = self._model.encode(
+                [t[:MAX_CHARS] for t in texts],
+                batch_size=min(BATCH_SIZE, 16),
+                convert_to_numpy=True,
+                show_progress_bar=False,
+                normalize_embeddings=True,
+            )
+            return [list(map(float, v)) for v in vecs]
+        except Exception as e:
+            _log.warning("本地 embedding 编码失败: %s", e)
+            return None
+
+
+class RemoteBackend(EmbeddingBackend):
+    """OpenAI 兼容的 /embeddings 端点（智谱 / OpenAI / 各类中转都适用）。"""
+
+    name = "remote"
+
+    def __init__(self, base_url, api_key, model, proxy=None):
+        self.base_url = (base_url or "").rstrip("/")
+        self.api_key = api_key or ""
+        self.model = model or ""
+        self.proxy = proxy or ""
+        self.dim = 0
+        self._dead = False  # 失败一次就拉黑，避免后续每轮都卡超时
+
+    def _endpoint(self):
+        if self.base_url.endswith("/embeddings"):
+            return self.base_url
+        return self.base_url + "/embeddings"
+
+    def encode(self, texts):
+        if self._dead or not _rq or not (self.base_url and self.api_key and self.model):
+            return None
+
+        out = []
+        for i in range(0, len(texts), BATCH_SIZE):
+            batch = [t[:MAX_CHARS] for t in texts[i:i + BATCH_SIZE]]
+            try:
+                r = _rq.post(
+                    self._endpoint(),
+                    headers={
+                        "Authorization": "Bearer " + self.api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json={"model": self.model, "input": batch},
+                    timeout=_TIMEOUT,
+                    proxies=({"http": self.proxy, "https": self.proxy} if self.proxy else None),
+                )
+                # 端点不存在 / 鉴权失败 → 永久拉黑，别再浪费时间
+                if r.status_code in (401, 403, 404, 405):
+                    _log.info("embedding 端点不可用（HTTP %s），本次会话禁用向量检索", r.status_code)
+                    self._dead = True
+                    return None
+                if r.status_code != 200:
+                    _log.warning("embedding 请求失败 HTTP %s: %s", r.status_code, r.text[:200])
+                    return None
+                data = (r.json() or {}).get("data") or []
+                # 部分端点不保证按 index 顺序返回，显式按 index 归位
+                by_idx = {}
+                for item in data:
+                    try:
+                        by_idx[int(item.get("index", len(by_idx)))] = item.get("embedding") or []
+                    except Exception:
+                        continue
+                for k in range(len(batch)):
+                    out.append(_normalize(by_idx.get(k) or []))
+                if out and not self.dim:
+                    self.dim = len(out[-1])
+            except Exception as e:
+                _log.warning("embedding 请求异常: %s", type(e).__name__)
+                return None
+        return out or None
+
+
+# ──────────────────────────────────────────────
+# 工具函数
+# ──────────────────────────────────────────────
+
+def _normalize(vec):
+    """L2 归一化，便于之后直接用点积算余弦相似度。"""
+    if not vec:
+        return []
+    s = 0.0
+    for v in vec:
+        s += float(v) * float(v)
+    s = s ** 0.5
+    if s <= 0:
+        return []
+    return [float(v) / s for v in vec]
+
+
+def cosine(a, b):
+    """两个已归一化向量的余弦相似度（等于点积）。"""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    s = 0.0
+    for x, y in zip(a, b):
+        s += x * y
+    return s
+
+
+# ──────────────────────────────────────────────
+# 后端选择（进程内缓存）
+# ──────────────────────────────────────────────
+
+_BACKEND = None
+_BACKEND_LOCK = threading.Lock()
+_BACKEND_KEY = None
+
+
+def _cfg_pick(config, key, default=""):
+    v = (config or {}).get(key)
+    return v if isinstance(v, str) else default
+
+
+def get_backend(config=None, refresh=False):
+    """按优先级挑一个可用的 embedding 后端，全部不可用则返回 None。
+
+    配置读取顺序：config["embedding"] → config["helper"] → config["main"]。
+    这样用户即使不额外配置，只要 helper/main 的端点支持 /embeddings 就能用上。
+    """
+    global _BACKEND, _BACKEND_KEY
+    config = config or {}
+    key = repr(sorted(((config.get("embedding") or {}) or {}).items())) + \
+          repr(str((config.get("helper") or {}).get("base_url"))) + \
+          repr(str((config.get("main") or {}).get("base_url")))
+
+    with _BACKEND_LOCK:
+        if not refresh and _BACKEND is not None and _BACKEND_KEY == key:
+            return _BACKEND
+        _BACKEND = _build_backend(config)
+        _BACKEND_KEY = key
+        return _BACKEND
+
+
+def _build_backend(config):
+    emb = config.get("embedding") or {}
+
+    # 1) 显式关闭
+    if emb and emb.get("enabled") is False:
+        return None
+
+    # 2) 本地模型（仅在显式要求 provider=local 或装了依赖时尝试）
+    want_local = (emb.get("provider") or "").lower() in ("local", "sentence-transformers", "st")
+    if want_local or os.environ.get("AGENTSTUDIO_EMB_LOCAL"):
+        b = LocalSTBackend(emb.get("model") or None)
+        probe = b.encode(["probe"])
+        if probe:
+            return b
+
+    # 3) 远程端点：embedding 槽位 → helper → main
+    cands = []
+    if emb.get("base_url") and emb.get("api_key"):
+        cands.append(emb)
+    for slot in ("helper", "main"):
+        s = config.get(slot) or {}
+        if s.get("base_url") and s.get("api_key"):
+            cands.append(s)
+
+    # embedding 专用模型名；各槽位默认用 embedding-3（智谱）/ text-embedding-3-small（OpenAI）
+    default_model = emb.get("model") or os.environ.get(
+        "AGENTSTUDIO_EMB_REMOTE_MODEL", "embedding-3")
+
+    for c in cands:
+        b = RemoteBackend(
+            base_url=c.get("base_url", ""),
+            api_key=c.get("api_key", ""),
+            model=c.get("embedding_model") or default_model,
+            proxy=c.get("proxy") or "",
+        )
+        probe = b.encode(["probe"])
+        if probe and probe[0]:
+            _log.info("embedding 后端就绪: %s (dim=%d)", b.base_url, b.dim or len(probe[0]))
+            return b
+    return None
+
+
+def reset_backend():
+    """丢弃缓存的后端（配置变更后调用）。"""
+    global _BACKEND, _BACKEND_KEY
+    with _BACKEND_LOCK:
+        _BACKEND = None
+        _BACKEND_KEY = None
+
+
+def encode(texts, config=None):
+    """编码一批文本；无可用后端时返回 None（调用方应回退 BM25）。"""
+    b = get_backend(config)
+    if b is None or not texts:
+        return None
+    t0 = time.time()
+    vecs = b.encode(list(texts))
+    if vecs:
+        _log.debug("embedding 编码 %d 条，耗时 %.2fs", len(vecs), time.time() - t0)
+    return vecs

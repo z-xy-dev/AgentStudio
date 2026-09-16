@@ -1,0 +1,25 @@
+root = true
+
+# 全局默认：UTF-8、LF、末尾留空行、去行尾空格、4 空格缩进
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+# 前端与 JSON 用 2 空格（与现有代码风格一致）
+[*.{js,json,jsonc,html,css,yml,yaml}]
+indent_size = 2
+
+# Markdown 保留行尾空格（两个空格 = 换行）
+[*.md]
+trim_trailing_whitespace = false
+
+# Windows 批处理必须 CRLF
+[*.{bat,cmd}]
+end_of_line = crlf
+
+[Makefile]
+indent_style = tab

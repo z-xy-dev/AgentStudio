@@ -1,0 +1,551 @@
+{
+  "_readme": [
+    "AgentStudio 配置模板。复制本文件为 config.json 后填入你自己的密钥即可。",
+    "config.json 已被 .gitignore 排除，绝不要把它提交到版本库。",
+    "所有 api_key 留空表示该能力未启用；主模型（main / active_model_id）必须填。",
+    "路径类字段留空时，程序会回退到用户主目录，不会报错。",
+    "无内置余额查询的模型可自带 balance_url（完整 GET 地址）+ balance_path（余额在响应 JSON 里的路径，如 data.available_balance 或 balance_infos.0.total_balance）+ balance_currency（默认 CNY），填好后余额面板和发送前检查都会走这个自定义接口。",
+    "balance_auth 可选 bearer（默认）/ raw（Authorization 直接放 key 本身）/ none（不带认证头）；balance_headers 可填附加请求头 JSON（值里可用 {{api_key}} 代指该模型 Key），Cookie、x-api-key、anthropic-version 等都放这里。"
+  ],
+  "main": {
+    "provider": "deepseek",
+    "api_key": "",
+    "base_url": "https://api.deepseek.com/v1",
+    "model": "deepseek-flash"
+  },
+  "vision": {
+    "provider": "qwen",
+    "api_key": "",
+    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "model": "qwen3-vl-plus"
+  },
+  "image": {
+    "provider": "wanx",
+    "api_key": "",
+    "base_url": "https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis",
+    "model": "wanx2.1-t2i-turbo",
+    "default_size": "1024*1024"
+  },
+  "search": {
+    "provider": "auto",
+    "api_key": ""
+  },
+  "agent": {
+    "permission_mode": "ask",
+    "confirm_destructive": true,
+    "max_turns": 50,
+    "max_tokens": 32768,
+    "history_compress_threshold": 40000,
+    "max_context_tokens": 90000,
+    "tool_output_max_chars": 6000,
+    "tool_output_keep_recent": 8,
+    "tool_output_stub_chars": 300,
+    "auto_context": true,
+    "auto_context_top_k": 6,
+    "parallel_read_tools": true,
+    "parallel_write_tools": true,
+    "parallel_write_max_workers": 4,
+    "parallel_subagents": true,
+    "parallel_subagents_max_workers": 4,
+    "protect_active_files": true,
+    "active_files_max": 12,
+    "max_cost_per_run": 5.0,
+    "cost_cap_action": "ask",
+    "usd_to_cny": 7.2,
+    "auto_code_review": false
+  },
+  "background": {
+    "allow_write": false
+  },
+  "tab_complete": {
+    "enabled": true,
+    "model": "",
+    "base_url": "",
+    "api_key": "",
+    "note": "Tab 行内补全。model/base_url/api_key 留空则复用 helper 槽位；建议填一个极快的非推理模型（目标 <1s）。",
+    "fim": "auto"
+  },
+  "hooks": {
+    "post_edit": [],
+    "on_done": []
+  },
+  "automations": [],
+  "helper": {
+    "id": "glm4.5-flash",
+    "label": "GLM-4.5-Flash (压缩/总结专用·免费)",
+    "provider": "openai-compatible",
+    "api_key": "",
+    "base_url": "https://open.bigmodel.cn/api/paas/v4",
+    "model": "glm-4.5-flash",
+    "note": "只用于历史压缩、强制总结等打杂任务，不参与主对话。建议填免费或极低价模型；删除此项则自动回退主模型。"
+  },
+  "models": [
+    {
+      "id": "deepseek",
+      "label": "DeepSeek V4.1-Flash",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "DeepSeek 主力快速档（V4.1 Flash）：1M 上下文、支持图像输入。空闲时段仅为高峰半价（高峰=工作日 9:00-12:00 / 14:00-18:00）。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.15,
+        "output": 0.6,
+        "unit": 1000000
+      },
+      "balance_threshold": 2,
+      "console_url": "https://platform.deepseek.com/usage",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "deepseek-pro",
+      "label": "DeepSeek V4-Pro",
+      "provider": "deepseek",
+      "model": "deepseek-v4-pro",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "DeepSeek 旗舰推理/编码档（V4-Pro）：1M 上下文、不支持图像输入。难任务再切过来、日常用 Flash 更划算。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.66,
+        "output": 1.98,
+        "unit": 1000000
+      },
+      "balance_threshold": 2,
+      "console_url": "https://platform.deepseek.com/usage",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "claude",
+      "label": "Claude Sonnet 5",
+      "provider": "anthropic",
+      "model": "claude-sonnet-5",
+      "base_url": "https://api.anthropic.com",
+      "api_key": "",
+      "enabled": true,
+      "note": "Anthropic 原生 API；当前用 Sonnet 5。**必须走代理**——Anthropic 拒中国大陆 IP，不加 proxy 立即 403。模型可改 opus-5 / claude-fable-5 / claude-fable-5-1。prompt_cache=true 启用 prompt caching",
+      "pricing": {
+        "currency": "USD",
+        "input": 3.0,
+        "output": 15.0,
+        "unit": 1000000
+      },
+      "prompt_cache": true,
+      "console_url": "https://console.anthropic.com/settings/billing",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": "",
+      "proxy": ""
+    },
+    {
+      "id": "claude-fable-5-1",
+      "label": "Claude Fable 5.1",
+      "provider": "anthropic",
+      "model": "claude-fable-5-1",
+      "base_url": "https://api.anthropic.com",
+      "api_key": "",
+      "enabled": true,
+      "note": "**Anthropic 旗舰 Fable 5.1**（2026-09 版本）。定价 **$10 / $50** 每M tokens + 缓存读 $0.25/M。**1M 上下文**、adaptive thinking 强制开启（多轮 400 类坑，仅适合单轮）。**必须走代理**。",
+      "pricing": {
+        "currency": "USD",
+        "input": 10.0,
+        "output": 50.0,
+        "unit": 1000000
+      },
+      "prompt_cache": true,
+      "console_url": "https://console.anthropic.com/settings/billing",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": "",
+      "proxy": ""
+    },
+    {
+      "id": "claude-fable-5",
+      "label": "Claude Fable 5",
+      "provider": "anthropic",
+      "model": "claude-fable-5",
+      "base_url": "https://api.anthropic.com",
+      "api_key": "",
+      "enabled": true,
+      "note": "**Anthropic Fable 5**（Fable 5.1 的前身，2026-06 版本）。**$10 / $50** 与 5.1 同价但**缓存读仍按原价**——同样成本优先选 5.1。adaptive thinking 强制开启，多轮 400。必须走代理。",
+      "pricing": {
+        "currency": "USD",
+        "input": 10.0,
+        "output": 50.0,
+        "unit": 1000000
+      },
+      "prompt_cache": true,
+      "console_url": "https://console.anthropic.com/settings/billing",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": "",
+      "proxy": ""
+    },
+    {
+      "id": "qwen",
+      "label": "Qwen3-Max",
+      "provider": "openai-compatible",
+      "model": "qwen3-max",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "复用 DashScope key（与视觉/生图相同）",
+      "pricing": {
+        "currency": "USD",
+        "input": 2.8,
+        "output": 8.4,
+        "unit": 1000000
+      },
+      "console_url": "https://dashscope.console.aliyun.com/billing",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "kimi",
+      "label": "Kimi K2.7 Code",
+      "provider": "openai-compatible",
+      "model": "kimi-k2.7-code",
+      "base_url": "https://api.moonshot.cn/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "月之暗面 Moonshot，国产直连、支持推理",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.95,
+        "output": 4.0,
+        "unit": 1000000
+      },
+      "balance_threshold": 2,
+      "console_url": "https://platform.moonshot.cn/console",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "glm5",
+      "label": "智谱 GLM-5",
+      "provider": "openai-compatible",
+      "model": "glm-5",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key": "",
+      "enabled": true,
+      "note": "智谱 GLM-5 旗舰，国产直连、无需代理、支持 Function Call",
+      "pricing": {
+        "currency": "USD",
+        "input": 1.0,
+        "output": 3.2,
+        "unit": 1000000
+      },
+      "console_url": "https://open.bigmodel.cn/usercenter",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "glm4.5-flash",
+      "label": "智谱 GLM-4.5-Flash",
+      "provider": "openai-compatible",
+      "model": "glm-4.5-flash",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key": "",
+      "enabled": true,
+      "note": "智谱免费档（128K、通用轻量任务），官方 $0/$0 永久免费。多轮对话正常（非 thinking 档），适合改写/翻译/分类这类轻量任务。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0,
+        "output": 0,
+        "unit": 1000000
+      },
+      "console_url": "https://open.bigmodel.cn/usercenter",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "mimo",
+      "label": "小米 MiMo-V2.5-Pro",
+      "provider": "openai-compatible",
+      "model": "mimo-v2.5-pro",
+      "base_url": "https://api.xiaomimimo.com/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "小米 MiMo-V2.5-Pro：1.02T总参/42B激活、1M上下文、SWE-Bench 73.4%；国产直连无需代理。推理模型，会返回 reasoning_content，需给足 max_tokens。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.435,
+        "output": 0.87,
+        "unit": 1000000
+      },
+      "console_url": "https://platform.xiaomimimo.com",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "glm47-flash",
+      "label": "智谱 GLM-4.7-Flash",
+      "provider": "openai-compatible",
+      "model": "glm-4.7-flash",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key": "",
+      "enabled": true,
+      "note": "[多轮不可用] 200K 上下文、30B-A3B MoE，官方 $0/$0 永久免费，单轮问答正常。但它含 thinking 输出，多轮对话时智谱要求把上一轮的 reasoning_content 原样回传，本版本尚未支持 → 只能单轮用。要稳定的免费档请用 GLM-4.5-Flash。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0,
+        "output": 0,
+        "unit": 1000000
+      },
+      "console_url": "https://open.bigmodel.cn/usercenter",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "glm46v-flash",
+      "label": "智谱 GLM-4.6V-Flash (视觉)",
+      "provider": "openai-compatible",
+      "model": "glm-4.6v-flash",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key": "",
+      "enabled": true,
+      "note": "[多轮不可用] 免费多模态档：看图、OCR、视觉问答，128K，$0/$0。与 4.7-Flash 一样属 thinking 档，**多轮会 HTTP 400**，只适合单轮视觉问答。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0,
+        "output": 0,
+        "unit": 1000000
+      },
+      "console_url": "https://open.bigmodel.cn/usercenter",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "glm45-air",
+      "label": "智谱 GLM-4.5-Air",
+      "provider": "openai-compatible",
+      "model": "glm-4.5-air",
+      "base_url": "https://open.bigmodel.cn/api/paas/v4",
+      "api_key": "",
+      "enabled": true,
+      "note": "不是免费档，但是免费档被限流时的**廉价救兵**：$0.20/$1.10，比 GLM-5 便宜 5 倍。**多轮正常**（非 thinking 档），且能正确记住上下文。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.2,
+        "output": 1.1,
+        "unit": 1000000
+      },
+      "console_url": "https://open.bigmodel.cn/usercenter",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": ""
+    },
+    {
+      "id": "groq-gptoss",
+      "label": "Groq GPT-OSS-120B",
+      "provider": "openai-compatible",
+      "model": "openai/gpt-oss-120b",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "Groq 档（按量计费）：120B 参数、131K 上下文、约 500 tok/s，速度极快。免费额度上限 30 RPM / 1000 RPD / 8K TPM / 200K TPD。国内访问需代理。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.15,
+        "output": 0.6,
+        "unit": 1000000
+      },
+      "console_url": "https://console.groq.com/keys",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": "",
+      "proxy": ""
+    },
+    {
+      "id": "groq-gptoss-20b",
+      "label": "Groq GPT-OSS-20B",
+      "provider": "openai-compatible",
+      "model": "openai/gpt-oss-20b",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "Groq 侧最便宜的档（约为 GPT-OSS-120B 的一半）：20B 参数、131K 上下文、约 1000 tok/s（Groq 当前最快）。免费额度 30 RPM / 1000 RPD / 8K TPM。轻量任务首选——速度快、单价低。需代理。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.075,
+        "output": 0.3,
+        "unit": 1000000
+      },
+      "console_url": "https://console.groq.com/keys",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": "",
+      "proxy": ""
+    },
+    {
+      "id": "groq-qwen",
+      "label": "Groq Qwen3.8-27B",
+      "provider": "openai-compatible",
+      "model": "qwen/qwen3.8-27b",
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "Groq 的 Preview 档（官方声明 preview 模型可能随时下线，不建议用于生产）。131K 上下文、450 tok/s。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.8,
+        "output": 4.0,
+        "unit": 1000000
+      },
+      "console_url": "https://console.groq.com/keys",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": "",
+      "proxy": ""
+    },
+    {
+      "id": "grok-4-20",
+      "label": "Grok 4.20",
+      "provider": "openai-compatible",
+      "model": "grok-4.20-0309-non-reasoning",
+      "base_url": "https://api.x.ai/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "xAI Grok 4.20（non-reasoning 档，多轮稳定）。官方价 $1.25 / $2.50 每百万 token。2M 上下文。不带 thinking 输出→ 多轮对话不会触发「必须回传 reasoning_content」的 400。需代理。",
+      "pricing": {
+        "currency": "USD",
+        "input": 1.25,
+        "output": 2.5,
+        "unit": 1000000
+      },
+      "console_url": "https://console.x.ai",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": "",
+      "proxy": ""
+    },
+    {
+      "id": "hy-3",
+      "label": "Hunyuan Hy3",
+      "provider": "openai-compatible",
+      "model": "hy3",
+      "base_url": "https://tokenhub.tencentmaas.com/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "腾讯混元 Hy3（TokenHub 国内主站端点，OpenAI 兼容）。本档是 thinking 模型，多轮对话第 2 轮必然 HTTP 400（thinking 输出要回传），仅适合单轮任务。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.14,
+        "output": 0.58,
+        "unit": 1000000
+      },
+      "console_url": "https://console.cloud.tencent.com/tokenhub/apikey",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": "",
+      "proxy": ""
+    },
+    {
+      "id": "hy-4",
+      "label": "Hunyuan Hy4-Preview",
+      "provider": "openai-compatible",
+      "model": "hy4-preview",
+      "base_url": "https://tokenhub.tencentmaas.com/v1",
+      "api_key": "",
+      "enabled": true,
+      "note": "腾讯混元 Hy4-Preview（2026-08 发布，770B 总参 / 49B 激活 / 1M 上下文 / 最大输出 64K）。Agent 与复杂任务执行能力全面升级。官方价约 $0.83 / $2.50 每百万 token（¥6/¥18，按 7.2 汇率折算）。thinking 模型，多轮对话第 2 轮必然 HTTP 400，仅适合单轮任务。首 token 延迟较高，短 prompt 可试，长任务慎用。TokenHub 国内主站端点，需代理。",
+      "pricing": {
+        "currency": "USD",
+        "input": 0.83,
+        "output": 2.50,
+        "unit": 1000000
+      },
+      "console_url": "https://console.cloud.tencent.com/tokenhub/apikey",
+      "balance_url": "",
+      "balance_path": "",
+      "balance_currency": "",
+      "balance_auth": "bearer",
+      "balance_headers": "",
+      "proxy": ""
+    }
+  ],
+  "active_model_id": "deepseek",
+  "model_rate_base_id": "deepseek",
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8999,
+    "default_project_dir": ""
+  },
+  "wechat": {
+    "enabled": false,
+    "backend": "mock",
+    "auto_start": false,
+    "owner_allowlist": [],
+    "allow_tools": false,
+    "open_destructive": false,
+    "projects": [],
+    "max_per_min": 10,
+    "gewechat": {
+      "base_url": "http://127.0.0.1:2531",
+      "token": "",
+      "app_id": 0
+    },
+    "wxauto": {
+      "listen_to": [
+        "文件传输助手"
+      ]
+    },
+    "wecom": {
+      "bot_id": "",
+      "secret": ""
+    }
+  },
+  "provider": "openai",
+  "model": "gpt-4o",
+  "project_dir": ""
+}

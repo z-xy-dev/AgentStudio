@@ -1,0 +1,1384 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!-- CodeMirror 6 通过 import map 从 esm.sh 加载；?external 让所有包共享同一个
+       @codemirror/state 实例，避免 "multiple instances" 崩溃。加载失败时前端回退到 <textarea>。 -->
+  <script type="importmap">
+  {
+    "imports": {
+      "@codemirror/state": "https://esm.sh/@codemirror/state@6.5.2",
+      "@codemirror/view": "https://esm.sh/@codemirror/view@6.36.4",
+      "@codemirror/commands": "https://esm.sh/@codemirror/commands@6.8.1",
+      "@codemirror/language": "https://esm.sh/@codemirror/language@6.11.0",
+      "@codemirror/autocomplete": "https://esm.sh/@codemirror/autocomplete@6.18.6",
+      "@codemirror/search": "https://esm.sh/@codemirror/search@6.5.8",
+      "codemirror": "https://esm.sh/codemirror@6.0.1?external=@codemirror/state,@codemirror/view,@codemirror/commands,@codemirror/language,@codemirror/autocomplete,@codemirror/search",
+      "@codemirror/lang-javascript": "https://esm.sh/@codemirror/lang-javascript@6.2.4?external=@codemirror/state,@codemirror/view,@codemirror/language,@codemirror/autocomplete",
+      "@codemirror/lang-python": "https://esm.sh/@codemirror/lang-python@6.2.1?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "@codemirror/lang-html": "https://esm.sh/@codemirror/lang-html@6.4.9?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "@codemirror/lang-css": "https://esm.sh/@codemirror/lang-css@6.3.1?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "@codemirror/lang-json": "https://esm.sh/@codemirror/lang-json@6.0.2?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "@codemirror/lang-markdown": "https://esm.sh/@codemirror/lang-markdown@6.3.4?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "@codemirror/lang-sql": "https://esm.sh/@codemirror/lang-sql@6.8.0?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "@codemirror/lang-cpp": "https://esm.sh/@codemirror/lang-cpp@6.1.0?external=@codemirror/state,@codemirror/view,@codemirror/language",
+      "@codemirror/theme-one-dark": "https://esm.sh/@codemirror/theme-one-dark@6.1.2?external=@codemirror/state,@codemirror/view,@codemirror/language"
+    }
+  }
+  </script>
+  <title>Agent Studio</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('agentstudio-theme');
+        if (t === 'dark' || t === 'light') {
+          document.documentElement.setAttribute('data-theme', t);
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/css/app.css?v=20260916v57">
+  <link rel="stylesheet" href="/static/css/trace.css?v=20260914v16">
+</head>
+<body>
+<div id="app">
+  <!-- ============ 左侧栏：会话列表 ============ -->
+  <aside id="sidebar">
+    <div class="brand">🤖 Agent Studio</div>
+    <button id="btnNew" class="btn-primary">＋ 新建对话</button>
+    <div class="conv-label">对话</div>
+    <div class="conv-search-wrap">
+      <input id="convSearch" type="text" placeholder="🔍 搜索对话…" class="conv-search">
+    </div>
+    <div id="convList" class="conv-list"></div>
+    <div class="sidebar-bottom">
+      <label class="proj-label">项目目录</label>
+      <div class="proj-input-row">
+        <input id="projectDir" type="text" placeholder="项目路径">
+        <button id="btnPickDir" title="浏览文件夹">📂</button>
+      </div>
+      <div class="sidebar-btns">
+        <button id="btnSettings">⚙ 设置</button>
+        <button id="btnUsage">📊 用量</button>
+        <button id="btnClearAll" class="btn-danger" title="清空所有项目的全部会话，不可恢复">🗑 清空会话</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ============ 中间主区：对话 + 步骤时间线 ============ -->
+  <main id="main">
+    <header id="topbar">
+      <div id="convTitle">新对话</div>
+      <div id="modelBadge" class="badge"></div>
+      <div id="usageBadge" class="badge usage-badge">…</div>
+      <button id="btnTheme" class="icon-btn" title="切换主题">🌗</button>
+      <button id="btnConvManage" class="icon-btn" title="会话管理">🗂</button>
+      <button id="btnTrace" class="icon-btn" title="运行轨迹（DSH Trace）：查看每次运行的模型/工具调用与成本">🛰</button>
+      <button id="btnExport" class="icon-btn" title="导出本次会话记录 (Markdown)">📤</button>
+      <button id="btnWechat" class="icon-btn" title="手机远程控制（企业微信）：连一个企业微信机器人（官方接口、零封号风险），之后在手机上发消息，这台电脑上的 agent 就干活并把结果回传。点开有完整接入步骤。">📱</button>
+      <div class="model-switch-wrap">
+        <select id="modelSelect" class="model-select"></select>
+        <div id="modelInfoChip" class="model-info-chip" title="点击查看模型详情">
+          <span id="modelInfoRate" class="mic-rate"></span>
+          <span id="modelInfoTags" class="mic-tags"></span>
+        </div>
+        <button id="btnModelDash" class="icon-btn model-dash-btn" title="模型总台 · 纵览全部模型">🧩</button>
+        <div id="modelDetailPopover" class="model-detail-popover" hidden>
+          <div class="mdp-header">
+            <div class="mdp-title" id="mdpTitle"></div>
+            <div class="mdp-subtitle" id="mdpSubtitle"></div>
+          </div>
+          <div class="mdp-section">
+            <div class="mdp-label">参考价格</div>
+            <div class="mdp-price" id="mdpPrice"></div>
+            <div class="mdp-price-note" id="mdpPriceNote"></div>
+          </div>
+          <div class="mdp-section">
+            <div class="mdp-label">推荐场景</div>
+            <div class="mdp-tags" id="mdpTags"></div>
+          </div>
+          <div class="mdp-section" id="mdpNoteSection">
+            <div class="mdp-label">说明</div>
+            <div class="mdp-note" id="mdpNote"></div>
+          </div>
+        </div>
+      </div>
+      <button id="btnAbort" class="btn-abort" hidden>
+        <span class="abort-icon"></span>停止
+      </button>
+    </header>
+
+    <div id="messages" class="messages">
+      <!-- ============ 欢迎页 ============ -->
+      <div id="welcomeScreen" class="welcome-screen">
+        <div class="welcome-inner">
+          <div class="welcome-logo">🤖</div>
+          <h1 class="welcome-title">Agent Studio</h1>
+          <p class="welcome-subtitle">AI 原生开发助手</p>
+          <div class="welcome-features">
+            <div class="welcome-feature" onclick="document.getElementById('input').focus()">
+              <span class="wf-icon">💬</span>
+              <span class="wf-text">直接对话开始</span>
+            </div>
+            <div class="welcome-feature" onclick="document.getElementById('input').value='/fix '; document.getElementById('input').focus()">
+              <span class="wf-icon">🔧</span>
+              <span class="wf-text">/fix 修复错误</span>
+            </div>
+            <div class="welcome-feature" onclick="document.getElementById('input').value='/explain '; document.getElementById('input').focus()">
+              <span class="wf-icon">📖</span>
+              <span class="wf-text">/explain 解释代码</span>
+            </div>
+            <div class="welcome-feature" onclick="document.getElementById('input').value='@codebase:'; document.getElementById('input').focus()">
+              <span class="wf-icon">🔍</span>
+              <span class="wf-text">@codebase 搜索</span>
+            </div>
+            <div class="welcome-feature" onclick="document.querySelector('.rp-tab[data-tab=files]')?.click(); setTimeout(() => document.querySelector('.file-tab[data-ftab=git]')?.click(), 50)">
+              <span class="wf-icon">🔀</span>
+              <span class="wf-text">Git 状态</span>
+            </div>
+            <div class="welcome-feature" onclick="document.getElementById('shortcutsModal').hidden=false">
+              <span class="wf-icon">⌨</span>
+              <span class="wf-text">快捷键</span>
+            </div>
+          </div>
+          <div class="welcome-more">这些可能还没发现</div>
+          <div class="welcome-features welcome-features-more">
+            <div class="welcome-feature wf-sm" title="手机远程控制：连一个企业微信机器人（官方接口，零封号风险，不需要公网 IP）。之后在手机企业微信里给机器人发消息，这台电脑上的 agent 就干活并把结果回传。首次使用在设置页点「连接」，并把你的账号加入白名单（白名单为空时谁发消息都不会被响应）。" onclick="window.open('/static/wechat_setup.html','_blank')">
+              <span class="wf-icon">📱</span>
+              <span class="wf-text">手机远程控制</span>
+            </div>
+            <div class="welcome-feature wf-sm" onclick="document.getElementById('btnTrace')?.click()">
+              <span class="wf-icon">🛰</span>
+              <span class="wf-text">运行轨迹</span>
+            </div>
+            <div class="welcome-feature wf-sm" onclick="document.getElementById('btnUsage')?.click()">
+              <span class="wf-icon">💰</span>
+              <span class="wf-text">用量与成本</span>
+            </div>
+            <div class="welcome-feature wf-sm" onclick="document.querySelector('.rp-tab[data-tab=tasks]')?.click()">
+              <span class="wf-icon">⚡</span>
+              <span class="wf-text">后台任务</span>
+            </div>
+            <div class="welcome-feature wf-sm" onclick="document.querySelector('.rp-tab[data-tab=preview]')?.click()">
+              <span class="wf-icon">🌐</span>
+              <span class="wf-text">网页预览</span>
+            </div>
+            <div class="welcome-feature wf-sm" onclick="document.getElementById('btnSettings')?.click()">
+              <span class="wf-icon">📜</span>
+              <span class="wf-text">规则 / 技能</span>
+            </div>
+            <div class="welcome-feature wf-sm" onclick="document.querySelector('.rp-tab[data-tab=tools]')?.click()">
+              <span class="wf-icon">🔌</span>
+              <span class="wf-text">MCP 工具</span>
+            </div>
+            <div class="welcome-feature wf-sm" title="分叉对话：相当于给对话开 git 分支。在任意 AI 回复下方点 🌿 分叉，会把之前的对话复制成新会话，原对话保持不变，随便试新方向。" onclick="showToast('在任意 AI 回复下方点 🌿 分叉：把之前的对话复制成新会话，原对话保持不变', 'ok')">
+              <span class="wf-icon">🌿</span>
+              <span class="wf-text">分叉对话</span>
+            </div>
+          </div>
+          <div class="welcome-hint">输入 <code>/</code> 查看命令 | 输入 <code>@</code> 引用文件 | <kbd>Ctrl</kbd>+<kbd>P</kbd> 打开文件</div>
+        </div>
+      </div>
+      <div id="historyLoader" class="history-loader" hidden>
+        <span class="hl-text"></span>
+      </div>
+    </div>
+
+    <!-- Diff 预览面板 -->
+    <div id="diffPanel" class="diff-panel" hidden>
+      <div class="diff-resize-handle" id="diffResizeHandle" title="拖拽调整高度"></div>
+      <div class="diff-panel-header" id="diffPanelHeader">
+        <span class="diff-panel-title">📝 变更预览</span>
+        <span id="diffPanelCount" class="diff-count">0 个文件</span>
+        <div class="diff-view-tabs">
+          <button class="diff-view-tab active" data-dview="files">文件</button>
+          <button class="diff-view-tab" data-dview="groups">分组</button>
+        </div>
+        <div class="diff-panel-actions">
+          <button id="btnDiffAcceptAll" class="btn-xs btn-success">全部接受</button>
+          <button id="btnDiffRejectAll" class="btn-xs btn-danger">全部拒绝</button>
+          <button id="btnDiffToggle" class="btn-xs">▼</button>
+          <button id="btnDiffClose" class="btn-icon" title="关闭面板">✕</button>
+        </div>
+      </div>
+      <div id="diffPanelBody" class="diff-panel-body">
+        <!-- 文件视图 -->
+        <div id="diffFileListView" class="diff-list-view active">
+          <div id="diffFileList" class="diff-file-list"></div>
+        </div>
+        <!-- 分组视图 -->
+        <div id="diffGroupListView" class="diff-list-view">
+          <div id="diffGroupList" class="diff-group-list">
+            <div class="diff-empty" style="padding:24px;">
+              <div class="diff-empty-icon">📂</div>
+              <div class="diff-empty-title">暂无分组</div>
+              <div class="diff-empty-hint">有更多文件变更时会自动按模块分组</div>
+            </div>
+          </div>
+        </div>
+        <div id="diffEmpty" class="diff-empty" hidden>
+          <div class="diff-empty-icon">📝</div>
+          <div class="diff-empty-title">选择一个文件查看变更</div>
+          <div class="diff-empty-hint">点击左侧文件列表中的文件</div>
+        </div>
+        <div id="diffViewer" class="diff-viewer" hidden>
+          <div class="diff-viewer-header">
+            <span id="diffViewerName" class="diff-viewer-name"></span>
+            <span id="diffViewerStats" class="diff-viewer-stats"></span>
+            <div class="diff-viewer-tools">
+              <button class="btn-icon" id="btnDiffCopy" title="复制 diff">📋</button>
+              <button class="btn-xs" id="btnDiffPrev">↑ 上一处</button>
+              <button class="btn-xs" id="btnDiffNext">下一处 ↓</button>
+              <select id="diffMode" class="diff-mode-select">
+                <option value="split">并排</option>
+                <option value="unified">统一</option>
+              </select>
+            </div>
+          </div>
+          <div class="diff-viewer-body">
+            <div id="diffSplitView" class="diff-split">
+              <div class="diff-col diff-col-left">
+                <div class="diff-col-head">原文件</div>
+                <div class="diff-col-body"><pre id="diffLeftContent"></pre></div>
+              </div>
+              <div class="diff-col diff-col-right">
+                <div class="diff-col-head">修改后</div>
+                <div class="diff-col-body"><pre id="diffRightContent"></pre></div>
+              </div>
+            </div>
+            <div id="diffUnifiedView" class="diff-unified" hidden>
+              <pre id="diffUnifiedContent"></pre>
+            </div>
+          </div>
+          <button id="btnDiffCopyFloat" class="diff-viewer-float-copy" title="复制 diff" hidden>📋</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="composer" class="composer">
+      <div id="attachPreview" class="attach-preview"></div>
+      <div id="modelHint" class="model-hint"></div>
+      <div id="statusPill" class="status-pill" hidden></div>
+      <div id="imgGenPanel" class="img-gen-panel" hidden>
+        <div class="ig-row">
+          <input id="imgGenPrompt" type="text" placeholder="描述你想生成的图片">
+          <select id="imgGenSize">
+            <option value="1024*1024">正方形 1024</option>
+            <option value="1024*768">横图 1024×768</option>
+            <option value="768*1024">竖图 768×1024</option>
+          </select>
+          <button id="btnGenGo" class="btn-primary">生成</button>
+          <button id="btnGenClose" class="btn-ghost">✕</button>
+        </div>
+      </div>
+      <div class="composer-row">
+        <button id="btnAttach" class="icon-btn" title="附加图片">📎</button>
+        <button id="btnImgGen" class="icon-btn" title="生成图片">🎨</button>
+        <button id="btnOptimize" class="icon-btn" title="优化提示词：压缩并翻译为英文以省 token">⚡</button>
+        <button id="btnTranslate" class="icon-btn" title="翻译：输入框内容翻译为中文查看">🌐</button>
+        <button id="btnTranslatePanel" class="icon-btn" title="打开翻译窗口">🔤</button>
+        <input type="file" id="fileInput" accept="image/*" multiple hidden>
+        <div class="input-wrap">
+          <div id="ghostSuggest" class="ghost-suggest" aria-hidden="true"></div>
+          <textarea id="input" rows="2" placeholder="输入消息… Enter 发送，Shift+Enter 换行  |  Tab 采用补全建议，Esc 取消  |  / 斜杠命令  @ 引用文件  Ctrl+P 打开文件"></textarea>
+          <div id="ghostHint" class="ghost-hint" hidden>Tab 采用 · Esc 取消</div>
+        </div>
+        <button id="btnBackground" class="icon-btn" title="后台运行：派任务后继续聊，跑完通知你">🚀</button>
+        <button id="btnSend" class="btn-primary">发送</button>
+      </div>
+      <!-- Token 计数器 -->
+      <div id="tokenCounter" class="token-counter" hidden>
+        <span class="token-count-text">0 / 200K (0%)</span>
+        <div class="token-bar"><div class="token-bar-fill" style="width:0%"></div></div>
+      </div>
+      <!-- 斜杠命令菜单 -->
+      <div id="slashDropdown" class="mention-dropdown" hidden>
+        <div class="mention-dropdown-header"><span>斜杠命令</span></div>
+        <div id="slashList" class="mention-list"></div>
+      </div>
+      <!-- @-mention 自动补全下拉框 -->
+      <div id="mentionDropdown" class="mention-dropdown" hidden>
+        <div class="mention-dropdown-header">
+          <span>引用上下文</span>
+        </div>
+        <div id="mentionList" class="mention-list"></div>
+        <div class="mention-dropdown-footer">
+          <span class="mention-hint">输入 @file:路径 引用文件 | @codebase:查询 搜索代码</span>
+        </div>
+      </div>
+      <!-- 输入框翻译结果浮层 -->
+      <div id="translatePopup" class="translate-popup" hidden>
+        <div class="translate-popup-header">
+          <span>翻译结果</span>
+          <button id="btnCloseTranslate" class="icon-btn-mini">✕</button>
+        </div>
+        <div id="translateResult" class="translate-popup-body"></div>
+      </div>
+      <!-- 独立翻译窗口 -->
+      <div id="translatePanel" class="translate-panel" hidden>
+        <div class="translate-panel-header">
+          <span>翻译窗口</span>
+          <div class="translate-panel-actions">
+            <button id="btnTrSwap" class="icon-btn-mini" title="交换方向">⇄</button>
+            <button id="btnTrClear" class="icon-btn-mini" title="清空">⊘</button>
+            <button id="btnTrClose" class="icon-btn-mini" title="关闭">✕</button>
+          </div>
+        </div>
+        <div class="translate-panel-body">
+          <div class="translate-direction">
+            <select id="trSource" class="translate-select"><option value="auto">自动检测</option><option value="en">English</option><option value="zh">中文</option></select>
+            <span class="translate-arrow">→</span>
+            <select id="trTarget" class="translate-select"><option value="zh">中文</option><option value="en">English</option></select>
+          </div>
+          <textarea id="trInput" class="translate-input" placeholder="输入要翻译的文本…" rows="3"></textarea>
+          <button id="btnTrGo" class="btn-primary translate-go-btn">翻译</button>
+          <div id="trOutput" class="translate-output" placeholder="翻译结果"></div>
+        </div>
+      </div>
+      <div id="dropHint" class="drop-hint" hidden>松开鼠标以添加图片</div>
+    </div>
+  </main>
+
+  <!-- 主区与右侧面板之间的拖拽分隔条：按住左右拖动调整面板宽度，双击恢复默认 -->
+  <div id="panelResizer" title="拖拽调整面板宽度（双击恢复默认）"></div>
+
+  <!-- ============ 右侧面板：终端 + 文件预览 ============ -->
+  <aside id="rightPanel">
+    <div class="rp-tabs">
+      <button class="rp-tab active" data-tab="terminal">💻 终端</button>
+      <button class="rp-tab" data-tab="timeline">⏱ 时间线</button>
+      <button class="rp-tab" data-tab="files">📁 文件</button>
+      <button class="rp-tab" data-tab="preview">🌐 预览</button>
+      <button class="rp-tab" data-tab="tasks">⚡ 任务</button>
+      <button class="rp-tab" data-tab="ports">📡 端口</button>
+      <button class="rp-tab" data-tab="git">🔀 Git</button>
+      <button class="rp-tab" data-tab="tools">🔧 工具</button>
+    </div>
+    <div class="rp-content">
+      <!-- 终端面板 -->
+      <div id="terminalPanel" class="rp-panel active">
+        <div class="rp-toolbar">
+          <span id="termStatus" class="term-status term-idle">空闲</span>
+          <div class="rp-actions">
+            <button id="btnTermAI" class="icon-btn-sm" title="AI 生成命令">🤖</button>
+            <button id="btnTermClear" class="icon-btn-sm" title="清空">🗑</button>
+          </div>
+        </div>
+        <div id="termAIBar" class="term-ai-bar" hidden>
+          <input id="termAIInput" type="text" placeholder="用自然语言描述你想做的事，AI 生成命令…" class="term-ai-input">
+          <button id="btnTermAIGenerate" class="btn-xs btn-primary">生成</button>
+        </div>
+        <div id="terminalOutput" class="terminal-output">
+          <div class="term-welcome">
+            <span class="term-info">💡 终端已就绪</span><br>
+            <span class="term-hint">Agent 执行的命令会在这里实时显示输出</span>
+          </div>
+        </div>
+        <div class="term-input-row">
+          <span class="term-prompt">$</span>
+          <input id="termInput" type="text" class="term-input" placeholder="输入命令，Enter 运行…" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <!-- 时间线面板 -->
+      <div id="timelinePanel" class="rp-panel">
+        <div class="rp-toolbar">
+          <span class="term-status">执行步骤</span>
+          <div class="rp-actions">
+            <button id="btnTimelineClear" class="icon-btn-sm" title="清空">🗑</button>
+          </div>
+        </div>
+        <div id="timelineList" class="timeline-list">
+          <div class="tl-empty">暂无操作记录</div>
+        </div>
+      </div>
+      <!-- 文件面板 -->
+      <div id="filesPanel" class="rp-panel">
+        <div class="rp-toolbar">
+          <div class="file-tabs">
+            <button class="file-tab active" data-ftab="tree">🌳 项目</button>
+            <button class="file-tab" data-ftab="changes">📝 变更</button>
+            <button class="file-tab" data-ftab="checkpoints">💾 快照</button>
+          </div>
+          <div class="rp-actions">
+            <button id="btnFileRefresh" class="icon-btn-sm" title="刷新">🔄</button>
+          </div>
+        </div>
+        <div id="fileTreeView" class="file-tab-panel active">
+          <div id="fileTree" class="file-tree"></div>
+        </div>
+        <div id="fileChangesView" class="file-tab-panel">
+          <div id="fileList" class="file-list">
+            <div class="file-empty">暂无文件操作</div>
+          </div>
+        </div>
+        <div id="checkpointsView" class="file-tab-panel">
+          <div class="tool-panel-toolbar">
+            <button id="btnCpsRefresh" class="btn-xs">🔄 刷新</button>
+          </div>
+          <div id="checkpointsList" class="checkpoints-list">
+            <div class="cp-empty">暂无快照</div>
+          </div>
+        </div>
+        <div id="filePreview" class="file-preview" hidden>
+          <div class="fp-head">
+            <span id="fpName" class="fp-name"></span>
+            <span id="fpDirty" class="fp-dirty" hidden>● 未保存</span>
+            <span id="fpStatus" class="fp-status"></span>
+            <div class="fp-actions">
+              <button class="fp-btn" id="fpAiEdit" title="把选中代码填入输入框，由 AI 修改并生成 diff">🤖 AI 改选区</button>
+              <button class="fp-btn" id="fpSave" title="保存 (Ctrl/Cmd+S)">保存</button>
+              <button class="fp-close" id="fpClose" title="关闭当前标签">✕</button>
+            </div>
+          </div>
+          <div class="fp-tabs" id="fpTabs"></div>
+          <div class="fp-body">
+            <div id="fpEditor" class="fp-editor"></div>
+            <textarea id="fpFallback" class="fp-fallback" hidden spellcheck="false"></textarea>
+          </div>
+        </div>
+      </div>
+      <!-- 网页预览面板：iframe 渲染本地 dev server，改完前端立刻看到效果 -->
+      <div id="previewPanel" class="rp-panel">
+        <div id="pvWebWrap">
+          <div class="rp-toolbar">
+            <input id="previewUrl" type="text" class="preview-url-input"
+                   placeholder="http://localhost:3000" spellcheck="false">
+            <div class="rp-actions">
+              <button id="btnPreviewGo" class="icon-btn-sm" title="加载">▶</button>
+              <button id="btnPreviewReload" class="icon-btn-sm" title="刷新">🔄</button>
+              <button id="btnPreviewFull" class="icon-btn-sm" title="全屏预览（Esc 退出）">⛶</button>
+              <button id="btnPreviewOpen" class="icon-btn-sm" title="在浏览器中打开">↗</button>
+            </div>
+          </div>
+          <div id="previewWrap" class="preview-wrap">
+            <div id="previewEmpty" class="preview-empty">
+              <span class="pv-info">🌐 网页预览</span><br>
+              <span class="pv-hint">输入本地服务地址（如 http://localhost:3000）<br>启动 dev server 后可实时查看页面效果</span>
+            </div>
+            <iframe id="previewFrame" class="preview-frame" hidden
+                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups"></iframe>
+          </div>
+        </div>
+      </div>
+      <!-- 后台任务面板 -->
+      <div id="tasksPanel" class="rp-panel">
+        <div class="rp-toolbar">
+          <span class="term-status">后台任务</span>
+          <div class="rp-actions">
+            <button id="btnTasksRefresh" class="icon-btn-sm" title="刷新列表（AI 在后台跑的命令/子任务会出现在这里）">🔄</button>
+            <button id="btnTasksCleanup" class="icon-btn-sm" title="清理已结束的任务记录（不影响运行中的）">🧹</button>
+          </div>
+        </div>
+        <div id="tasksList" class="tasks-list">
+          <div class="tasks-empty">暂无后台任务</div>
+        </div>
+        <div class="rp-toolbar sched-toolbar">
+          <span class="term-status">定时任务</span>
+          <div class="rp-actions">
+            <button id="btnSchedNew" class="icon-btn-sm" title="新建定时任务">➕</button>
+            <button id="btnSchedRefresh" class="icon-btn-sm" title="刷新">🔄</button>
+          </div>
+        </div>
+        <div id="schedList" class="tasks-list"><div class="tasks-empty">加载中…</div></div>
+      </div>
+      <!-- 端口实时面板（复用 port-doctor 技能） -->
+      <div id="portsPanel" class="rp-panel">
+        <div class="rp-toolbar">
+          <span class="term-status">端口监听（本机全部）</span>
+          <div class="rp-actions">
+            <input id="portsFilter" class="ports-filter" type="text"
+                   placeholder="筛端口/进程名" autocomplete="off">
+            <button id="btnPortsRefresh" class="icon-btn-sm" title="刷新">🔄</button>
+          </div>
+        </div>
+        <div id="portsList" class="ports-list">
+          <div class="tasks-empty">加载中…</div>
+        </div>
+      </div>
+      <!-- 工具面板（MCP + Skills + 白名单 + 规则 + Slash + 记忆） -->
+      <div id="toolsPanel" class="rp-panel">
+        <div class="rp-toolbar">
+          <div class="tool-tabs-scroll">
+            <div class="file-tabs tool-tabs">
+              <button class="tool-tab active" data-ttab="mcp">🔌 MCP</button>
+              <button class="tool-tab" data-ttab="wf">🪄 工作流</button>
+              <button class="tool-tab" data-ttab="skills">🧩 技能</button>
+              <button class="tool-tab" data-ttab="whitelist">🔓 白名单</button>
+              <button class="tool-tab" data-ttab="rules">📜 规则</button>
+              <button class="tool-tab" data-ttab="slash">⚡ 命令</button>
+              <button class="tool-tab" data-ttab="memory">🧠 记忆</button>
+            </div>
+          </div>
+        </div>
+        <!-- MCP 子面板 -->
+        <div id="mcpTabView" class="file-tab-panel active">
+          <div class="tool-panel-toolbar">
+            <button id="btnMcpAdd" class="btn-xs btn-primary">＋ 添加服务器</button>
+            <button id="btnMcpRefresh" class="btn-xs">🔄 刷新</button>
+          </div>
+          <div class="skills-help">
+            <div class="skills-help-head" title="MCP（Model Context Protocol）是一个通用协议：AgentStudio 把外部工具服务器挂进来，AI 就能在对话里直接调用它们，不用写任何胶水代码。">怎么用 MCP</div>
+            <div class="skills-help-row">
+              <span class="skills-help-step">1</span>
+              <span>点「＋ 添加服务器」：本地工具填<b>启动命令 + 参数</b>（参数每行一个，路径写完整）；远程服务选 HTTP/SSE 填地址</span>
+            </div>
+            <div class="skills-help-row">
+              <span class="skills-help-step">2</span>
+              <span>保存后看状态：<b>已连接</b> → 点「工具列表」确认工具挂上了；<b>未连接</b> → 命令或参数填错了，改完点「刷新」</span>
+            </div>
+            <div class="skills-help-row">
+              <span class="skills-help-step">3</span>
+              <span>回到对话<b>直接说人话</b>，AI 会自动调用。例：<b>掷三颗 d20</b>、<b>帮我看看 D 盘哪个文件夹最大</b></span>
+            </div>
+          </div>
+          <div id="mcpServerList" class="mcp-list">
+            <div class="mcp-empty">暂无 MCP 服务器</div>
+          </div>
+        </div>
+        <!-- 工作流子面板 -->
+        <div id="wfTabView" class="file-tab-panel">
+          <div class="tool-panel-toolbar">
+            <button id="btnWfCreate" class="btn-xs btn-primary">＋ 新建工作流</button>
+            <button id="btnWfRefresh" class="btn-xs">🔄 刷新</button>
+          </div>
+          <div class="skills-help">
+            <div class="skills-help-head" title="工作流把多步任务固化成流水线：每个步骤是一个带独立上下文的 agent 任务，通过依赖组成 DAG，无依赖的步骤自动并行，每步输入输出都存档、可回放。">怎么用工作流</div>
+            <div class="skills-help-row">
+              <span class="skills-help-step">1</span>
+              <span>点「新建工作流」添加步骤：写清楚每步要做什么；引用上一步输出用 <code>{{步骤ID.output}}</code>，运行变量用 <code>{{input}}</code></span>
+            </div>
+            <div class="skills-help-row">
+              <span class="skills-help-step">2</span>
+              <span>在步骤里设置<b>依赖</b>把它连成流水线；无依赖关系的步骤会<b>自动并行</b>；<code>when</code> 条件可跳过步骤</span>
+            </div>
+            <div class="skills-help-row">
+              <span class="skills-help-step">3</span>
+              <span>点「运行」填入变量，实时看画布上每步的状态；失败步骤的原因和输出都可展开查看</span>
+            </div>
+          </div>
+          <div id="wfRunsRecent"></div>
+          <div id="wfList" class="mcp-list">
+            <div class="mcp-empty">暂无工作流</div>
+          </div>
+        </div>
+        <!-- Skills 子面板 -->
+        <div id="skillsTabView" class="file-tab-panel">
+          <div class="tool-panel-toolbar">
+            <button id="btnSkillCreate" class="btn-xs btn-primary">＋ 创建技能</button>
+            <button id="btnSkillRefresh" class="btn-xs">🔄 刷新</button>
+          </div>
+          <div class="skills-help">
+            <div class="skills-help-head" title="技能正文是按需加载的：平时只把「名字 + 描述」给 AI 看，用到时才载入全文，不会白占上下文。">怎么用技能</div>
+            <div class="skills-help-row">
+              <span class="skills-help-step">1</span>
+              <span>直接在对话里说需求，AI 会自己挑技能。例：<b>帮我清理一下 C 盘</b></span>
+            </div>
+            <div class="skills-help-row">
+              <span class="skills-help-step">2</span>
+              <span>想指定某个技能，输入 <code>$</code> 加 id。例：<code>$disk-space-doctor</code></span>
+            </div>
+          </div>
+          <div id="skillsList" class="skills-list">
+            <div class="skills-empty">暂无技能</div>
+          </div>
+        </div>
+        <!-- 白名单子面板 -->
+        <div id="whitelistTabView" class="file-tab-panel">
+          <div class="tool-panel-toolbar">
+            <button id="btnWhitelistAdd" class="btn-xs btn-primary">＋ 添加目录</button>
+            <button id="btnWhitelistRefresh" class="btn-xs">🔄 刷新</button>
+          </div>
+          <div class="whitelist-mode-row">
+            <label class="wl-mode-label">访问模式：</label>
+            <select id="wlModeSelect" class="wl-mode-select">
+              <option value="project_only">仅项目目录</option>
+              <option value="whitelist">白名单目录</option>
+              <option value="unrestricted">全系统访问</option>
+            </select>
+            <button id="btnWlModeSave" class="btn-xs">应用</button>
+          </div>
+          <div id="whitelistList" class="whitelist-list">
+            <div class="whitelist-empty">暂无白名单目录</div>
+          </div>
+          <div class="whitelist-info">
+            <div class="wl-info-title">允许访问的目录：</div>
+            <div id="wlAllowedDirs" class="wl-allowed-dirs"></div>
+          </div>
+        </div>
+        <!-- 规则子面板 -->
+        <div id="rulesTabView" class="file-tab-panel">
+          <div class="tool-panel-toolbar">
+            <button id="btnRuleCreate" class="btn-xs btn-primary">＋ 新建规则</button>
+            <button id="btnRuleRefresh" class="btn-xs">🔄 刷新</button>
+          </div>
+          <div id="rulesList" class="rules-list">
+            <div class="rules-empty">暂无规则文件</div>
+          </div>
+        </div>
+        <!-- Slash 命令子面板 -->
+        <div id="slashTabView" class="file-tab-panel">
+          <div class="tool-panel-toolbar">
+            <button id="btnSlashCreate" class="btn-xs btn-primary">＋ 新建命令</button>
+            <button id="btnSlashRefresh" class="btn-xs">🔄 刷新</button>
+          </div>
+          <div id="slashListPanel" class="slash-list-panel">
+            <div class="slash-empty">暂无自定义命令</div>
+          </div>
+        </div>
+        <!-- 记忆子面板 -->
+        <div id="memoryTabView" class="file-tab-panel">
+          <div class="tool-panel-toolbar">
+            <button id="btnMemoryAdd" class="btn-xs btn-primary">＋ 添加记忆</button>
+            <button id="btnMemorySave" class="btn-xs">💾 保存</button>
+            <button id="btnMemoryRefresh" class="btn-xs">🔄 刷新</button>
+          </div>
+          <div class="memory-editor">
+            <textarea id="memoryEditor" class="memory-textarea" placeholder="项目记忆内容..."></textarea>
+          </div>
+        </div>
+      </div>
+      <!-- Git 工作台面板 -->
+      <div id="gitPanel" class="rp-panel">
+        <div class="rp-toolbar">
+          <span id="gitBranch" class="git-branch-tag" title="当前分支">分支 -</span>
+          <div class="rp-actions">
+            <button id="btnGitPull" class="icon-btn-sm" title="拉取（pull）">⬇</button>
+            <button id="btnGitPush" class="icon-btn-sm" title="推送到远程（push）">⬆</button>
+            <button id="btnGitRefresh" class="icon-btn-sm" title="刷新">🔄</button>
+          </div>
+        </div>
+        <div class="skills-help">
+          <div class="skills-help-head" title="面板上半部分点文件暂存/取消暂存、写信息提交；底部命令行可以跑任何 git 命令。远程地址建议用 SSH（git@github.com:用户名/仓库.git），HTTPS 在部分网络下推不动。">怎么用 Git 工作台</div>
+          <div class="skills-help-row">
+            <span class="skills-help-step">1</span>
+            <span><b>日常三步</b>：点文件名暂存 → 写提交信息 → 点「提交」。改动和提交历史自动刷新</span>
+          </div>
+          <div class="skills-help-row">
+            <span class="skills-help-step">2</span>
+            <span><b>推送到远程</b>：点右上 ⬆。第一次推会自动带 -u 建立跟踪；还没有远程仓库就先在命令行跑 <code>git remote add origin git@github.com:用户名/仓库.git</code></span>
+          </div>
+          <div class="skills-help-row">
+            <span class="skills-help-step">3</span>
+            <span><b>自由命令</b>：底部输入框跑任何 git 命令（log / remote -v / diff…），危险命令（force/hard/clean）会先跟你确认</span>
+          </div>
+        </div>
+        <div id="gitRepoState" class="git-repo-state" hidden></div>
+        <div class="git-scroll">
+          <div class="git-zone zone-wt">
+            <div class="git-zone-head"><span class="git-zone-title">① 工作区 <small>（改动尚未暂存）</small></span><span id="gitWtCount" class="git-sec-count"></span></div>
+            <div id="gitWtList" class="git-list"><div class="git-empty">（工作区干净）</div></div>
+          </div>
+          <div class="git-zone zone-staged">
+            <div class="git-zone-head"><span class="git-zone-title">② 暂存区 <small>（下次提交的内容）</small></span><span id="gitStagedCount" class="git-sec-count"></span></div>
+            <div id="gitStagedList" class="git-list"><div class="git-empty">（暂存区为空：从上方工作区点「暂存」）</div></div>
+            <div class="git-commit-box">
+              <input id="gitCommitMsg" class="git-commit-input" placeholder="提交信息（commit message）…" autocomplete="off">
+              <button id="btnGitAi" class="btn-xs" title="AI 根据暂存区/工作区变更生成 commit 信息">🤖 生成</button>
+              <button id="btnGitCommit" class="btn-xs btn-primary">提交</button>
+            </div>
+          </div>
+          <div class="git-zone zone-log">
+            <div class="git-zone-head"><span class="git-zone-title">③ 提交历史</span><span id="gitLogCount" class="git-sec-count"></span></div>
+            <div id="gitLog" class="git-list"><div class="git-empty">（加载中）</div></div>
+          </div>
+        </div>
+        <pre id="gitCmdOut" class="git-cmd-out" hidden></pre>
+        <div class="term-input-row">
+          <button id="btnGitRef" class="icon-btn-sm" title="常用命令参考（大面板查看，点命令直接填入）">📖</button>
+          <span class="term-prompt">git&gt;</span>
+          <input id="gitCmdInput" class="term-input" placeholder="输入 git 命令，Enter 执行…" autocomplete="off" spellcheck="false">
+        </div>
+        <!-- 常用命令参考的内容源：打开大预览弹窗时克隆进去（避免挤在窄侧栏里） -->
+        <div id="gitRefSource" hidden>
+          <div class="gd-ref">
+            <div class="gd-ref-note">点任意命令填入下方输入框，改改参数就能跑。</div>
+            <div class="git-ref-sec">查看</div>
+            <div class="git-ref-item" data-cmd="git status">git status<span>看当前状态</span></div>
+            <div class="git-ref-item" data-cmd="git log --oneline -n 10">git log --oneline -n 10<span>最近 10 条提交</span></div>
+            <div class="git-ref-item" data-cmd="git diff">git diff<span>看未暂存改动</span></div>
+            <div class="git-ref-item" data-cmd="git diff --cached">git diff --cached<span>看已暂存改动</span></div>
+            <div class="git-ref-item" data-cmd="git remote -v">git remote -v<span>看已配置的远程仓库</span></div>
+            <div class="git-ref-item" data-cmd="git branch">git branch<span>看本地分支</span></div>
+            <div class="git-ref-sec">远程推送</div>
+            <div class="git-ref-item" data-cmd="git remote add origin git@github.com:用户名/仓库.git">git remote add origin git@github.com:…<span>绑定远程（SSH 地址）</span></div>
+            <div class="git-ref-item" data-cmd="git push -u origin main">git push -u origin main<span>首次推送并建立跟踪</span></div>
+            <div class="git-ref-item" data-cmd="git push">git push<span>推送到远程</span></div>
+            <div class="git-ref-item" data-cmd="git pull">git pull<span>拉取远程更新</span></div>
+            <div class="git-ref-item" data-cmd="git fetch --all">git fetch --all<span>只拉取不合并</span></div>
+            <div class="git-ref-sec">撤销与修复</div>
+            <div class="git-ref-item" data-cmd="git restore 文件名">git restore 文件名<span>丢弃工作区改动（不可恢复）</span></div>
+            <div class="git-ref-item" data-cmd="git restore --staged 文件名">git restore --staged 文件名<span>取消暂存（不动文件）</span></div>
+            <div class="git-ref-item" data-cmd="git commit --amend">git commit --amend<span>补改上一次提交</span></div>
+            <div class="git-ref-item" data-cmd="git reset --soft HEAD~1">git reset --soft HEAD~1<span>撤回上次提交（保留改动）</span></div>
+            <div class="git-ref-sec">分支</div>
+            <div class="git-ref-item" data-cmd="git switch -c 新分支名">git switch -c 新分支名<span>新建并切换分支</span></div>
+            <div class="git-ref-item" data-cmd="git switch 分支名">git switch 分支名<span>切换分支</span></div>
+            <div class="git-ref-item" data-cmd="git merge 分支名">git merge 分支名<span>合并指定分支</span></div>
+            <div class="git-ref-item" data-cmd="git branch -d 分支名">git branch -d 分支名<span>删除已合并的分支</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- ============ 命令面板 ============ -->
+<div id="commandPalette" class="cmd-palette" hidden>
+  <div class="cmd-palette-box">
+    <input id="cmdInput" class="cmd-input" placeholder="搜索文件或命令…" autocomplete="off">
+    <div id="cmdResults" class="cmd-results"></div>
+    <div class="cmd-footer">
+      <span class="cmd-hint">↑↓ 选择  Enter 确认  Esc 关闭</span>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 快捷键浮层 ============ -->
+<div id="shortcutsModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:520px;">
+    <div class="modal-head"><span>⌨ 快捷键</span><button class="modal-close" onclick="document.getElementById('shortcutsModal').hidden=true">✕</button></div>
+    <div class="modal-body" style="padding:16px;">
+      <table class="shortcuts-table">
+        <tr><td><kbd>Enter</kbd></td><td>发送消息</td></tr>
+        <tr><td><kbd>Shift</kbd>+<kbd>Enter</kbd></td><td>换行</td></tr>
+        <tr><td><kbd>Esc</kbd></td><td>停止生成 / 关闭弹窗</td></tr>
+        <tr><td><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Enter</kbd></td><td>发送消息</td></tr>
+        <tr><td><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>P</kbd></td><td>快速打开文件</td></tr>
+        <tr><td><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd></td><td>命令面板</td></tr>
+        <tr><td><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Shift</kbd>+<kbd>N</kbd></td><td>新建对话</td></tr>
+        <tr><td><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>K</kbd></td><td>聚焦输入框</td></tr>
+        <tr><td><kbd>/</kbd></td><td>斜杠命令菜单</td></tr>
+        <tr><td><kbd>@</kbd></td><td>引用文件 / 搜索代码库</td></tr>
+        <tr><td><kbd>?</kbd></td><td>显示快捷键</td></tr>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 新消息指示器 ============ -->
+<div id="newMsgIndicator" class="new-msg-indicator" hidden>↓ 新消息</div>
+
+<!-- ============ 确认弹窗 ============ -->
+<div id="confirmModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:400px;">
+    <div class="modal-head"><span id="confirmTitle">确认</span></div>
+    <div class="modal-body" style="padding:20px;">
+      <p id="confirmText" style="margin:0;font-size:14px;line-height:1.6;"></p>
+    </div>
+    <div class="modal-footer">
+      <button class="btn-ghost" id="confirmCancel">取消</button>
+      <button class="btn-primary btn-danger-bg" id="confirmOk">确认</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 会话管理弹窗 ============ -->
+<div id="convManageModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:560px;">
+    <div class="modal-head">
+      <span>🗂 会话管理</span>
+      <button class="modal-close" data-close="convManageModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px;">
+      <div class="cm-search-row">
+        <input id="convManageSearch" type="text" placeholder="搜索对话标题或内容…" class="cm-search-input">
+        <button class="btn-xs btn-danger" id="btnClearCurrentProject">清空当前</button>
+        <button class="btn-xs btn-danger" id="btnClearAllProjects">清空全部</button>
+      </div>
+      <div class="cm-toolbar">
+        <span id="cmResultCount" class="cm-result-count"></span>
+        <div class="cm-batch-actions" id="cmBatchActions" hidden>
+          <span id="cmBatchCount" class="cm-batch-count">已选 0 项</span>
+          <button class="btn-xs btn-danger" id="btnBatchDelete">🗑 批量删除</button>
+          <button class="btn-xs" id="btnBatchCancel">取消选择</button>
+        </div>
+      </div>
+      <div id="convManageList" class="cm-list"></div>
+    </div>
+  </div>
+</div>
+
+<div id="settingsModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <span>设置</span>
+      <button class="modal-close" data-close="settingsModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <section class="cfg-section">
+        <h3>主模型（聊天 / 写代码）</h3>
+        <label>消耗倍率的基准模型（该档记作 ×1.00，其余按单价折算）</label>
+        <select id="setRateBase">
+          <option value="auto">自动（取所有在用的模型里最便宜的一档）</option>
+        </select>
+        <p style="font-size:11px;color:var(--text-muted);margin:4px 0 8px">
+          倍率 = 该模型单价 ÷ 基准单价，按「75% 输入 + 25% 输出」折算（只看输入价会低估输出贵的推理模型）。
+          单价填 USD/百万 token；想换成人民币计价，把所有模型的单价都改成 CNY 即可，倍率不受影响。
+        </p>
+        <div id="modelList" class="model-list"></div>
+      </section>
+      <section class="cfg-section">
+        <h3>视觉模型（图片理解）</h3>
+        <label>API Key（DashScope）</label><input id="setVisionKey" type="password">
+        <label>Base URL</label><input id="setVisionUrl" value="https://dashscope.aliyuncs.com/compatible-mode/v1">
+        <label>模型</label><input id="setVisionModel" value="qwen3-vl-plus">
+      </section>
+      <section class="cfg-section">
+        <h3>图片生成（通义万相）</h3>
+        <label>API Key</label><input id="setImageKey" type="password">
+        <label>模型</label><input id="setImageModel" value="wanx2.1-t2i-turbo">
+      </section>
+      <section class="cfg-section">
+        <h3>联网搜索（可选）</h3>
+        <label>后端</label>
+        <select id="setSearchProvider">
+          <option value="auto">自动（填了 key 用 Tavily，否则免 key 走 Bing）</option>
+          <option value="bing">Bing（免 key）</option>
+          <option value="duckduckgo">DuckDuckGo（免 key）</option>
+          <option value="tavily">Tavily（需 key，质量最好）</option>
+          <option value="brave">Brave（需 key，独立索引）</option>
+        </select>
+        <label>API Key</label><input id="setSearchKey" type="password" placeholder="免 key 后端可留空">
+      </section>
+      <section class="cfg-section">
+        <h3>权限</h3>
+        <label>模式</label>
+        <select id="setPermMode">
+          <option value="ask">询问（写文件/运行命令前确认）</option>
+          <option value="auto">自动允许全部</option>
+          <option value="unattended">无人值守（睡觉跑任务，全自动不弹窗）</option>
+        </select>
+        <p style="font-size:11px;color:var(--text-muted);margin:4px 0 0">无人值守：写文件、改代码、执行命令全部自动放行，晚上挂机跑长任务不用守着点确认。仅硬拦「删盘 / 格式化」这类没有回滚余地的高危操作。</p>
+        <p style="font-size:11px;color:var(--text-muted);margin:4px 0 0">余额低于「📊 用量/余额」面板里设的阈值时会自动停下任务并提醒你充值。</p>
+      </section>
+      <section class="cfg-section">
+        <h3>任务结束行为</h3>
+        <label class="perm-opt">
+          <input type="checkbox" id="setAutoReview">
+          <span>任务结束后自动跑代码审查，并把结果作为一条消息发到对话里</span>
+        </label>
+        <p style="font-size:11px;color:var(--text-muted);margin:4px 0 0">关闭后任务完成时不再自动发这条审查消息（也更省 token）。</p>
+      </section>
+      <section class="cfg-section">
+        <h3>行内补全（Tab，可选）</h3>
+        <label class="perm-opt">
+          <input type="checkbox" id="setTabComplete">
+          <span>输入框停顿后自动预测续写（Tab 采用）</span>
+        </label>
+        <label>补全模型（走 helper 的 Key，留空=用 helper 模型）</label>
+        <input id="setTabModel" type="text" placeholder="glm-4-flash-250414">
+        <p style="font-size:11px;color:var(--text-muted);margin:4px 0 0">补全要求「快」：建议填一个非推理的小模型，目标 &lt;1 秒。推理模型（如 glm-4.5-flash）会把 token 烧在思考上，正文返回空且要 6 秒以上。</p>
+        <p style="font-size:11px;color:var(--text-muted);margin:4px 0 0">走 helper 槽位的廉价快模型（默认 GLM-4.5-Flash），不消耗主模型额度；只补 1~2 行，Tab 采用、Esc 取消。</p>
+      </section>
+      <section class="cfg-section">
+        <h3>生命周期 Hooks（可选）</h3>
+        <label>post_edit / on_done（JSON，每行一个 shell 命令）</label>
+        <textarea id="setHooks" rows="5" class="form-input" placeholder='{"post_edit":[],"on_done":[{"name":"测试","run":"pytest","timeout":60}]}'></textarea>
+        <p style="font-size:11px;color:var(--text-muted);margin:4px 0 0">post_edit 在每次文件写入后运行；on_done 在任务结束时运行。失败仅提示，不中断主流程。</p>
+      </section>
+      <section class="cfg-section">
+        <h3>自动化编排（Automations，可选）</h3>
+        <label>定时触发的 agent 任务列表（JSON 数组）</label>
+        <textarea id="setAutomations" rows="5" class="form-input" placeholder='[{"id":"daily-test","name":"每日测试","prompt":"为 src 下的改动补测试并运行","project_dir":"C:/...","every_minutes":1440,"enabled":true}]'></textarea>
+        <p style="font-size:11px;color:var(--text-muted);margin:4px 0 0">调度器每 30s 检查一次，到点（every_minutes）自动派发到后台运行，跑完通过通知提醒。写/执行类工具受 background.allow_write 控制。</p>
+      </section>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="settingsModal">取消</button>
+      <button id="btnSettingsSave" class="btn-primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 目录选择 ============ -->
+<div id="dirModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <span>选择项目目录</span>
+      <button class="modal-close" data-close="dirModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="dirPath" class="dir-path"></div>
+      <div id="dirEntries" class="dir-entries"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="dirModal">取消</button>
+      <button id="btnDirSelect" class="btn-primary">选择此目录</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 权限确认 ============ -->
+<div id="permModal" class="modal" hidden>
+  <div class="modal-box perm-box">
+    <div class="modal-head">
+      <span><span id="permHeadLabel">⚠ 需要授权：</span><span id="permToolName"></span></span>
+      <button class="modal-close" data-close="permModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="permReason" hidden style="margin-bottom:8px;padding:6px 10px;border-radius:6px;font-size:12.5px;background:rgba(248,81,73,.12);color:#f85149;border:1px solid rgba(248,81,73,.35);"></div>
+      <pre id="permDetail" class="perm-detail"></pre>
+      <div class="perm-options">
+        <label class="perm-opt">
+          <input type="checkbox" id="permAlwaysFile">
+          <span>总是允许此文件（本次会话）</span>
+        </label>
+        <label class="perm-opt">
+          <input type="checkbox" id="permAllowAllWrite">
+          <span>本次会话所有写操作自动允许</span>
+        </label>
+        <label class="perm-opt">
+          <input type="checkbox" id="permAllowAllExec">
+          <span>本次会话所有命令自动允许</span>
+        </label>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button id="btnPermDeny" class="btn-ghost">拒绝</button>
+      <button id="btnPermAllow" class="btn-primary">允许</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 命令面板 ============ -->
+<div id="cmdPalette" class="cmd-palette" hidden>
+  <div class="cmd-palette-overlay" data-close="cmdPalette"></div>
+  <div class="cmd-palette-box">
+    <div class="cmd-palette-input-wrap">
+      <span class="cmd-palette-icon">⌘</span>
+      <input id="cmdPaletteInput" type="text" placeholder="输入命令或搜索… (Ctrl+K)" autofocus>
+      <span class="cmd-palette-esc">ESC</span>
+    </div>
+    <div id="cmdPaletteList" class="cmd-palette-list"></div>
+  </div>
+</div>
+
+<!-- ============ 用量 / 余额 ============ -->
+<div id="usageModal" class="modal" hidden>
+  <div class="modal-box usage-box">
+    <div class="modal-head">
+      <span>📊 用量 &amp; 余额</span>
+      <button class="modal-close" data-close="usageModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="usageBody" class="usage-body"></div>
+    </div>
+    <div class="modal-foot">
+      <span id="usageHint" class="usage-hint">实时刷新中…</span>
+      <button id="btnUsageRefresh" class="btn-ghost">刷新</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 模型总台 ============ -->
+<div id="modelDashModal" class="modal" hidden>
+  <div class="modal-box model-dash-box">
+    <div class="modal-head">
+      <span>🧩 模型总台</span>
+      <button class="modal-close" data-close="modelDashModal">✕</button>
+    </div>
+    <div class="md-filters">
+      <div class="md-search-wrap">
+        <input id="mdSearch" type="text" placeholder="🔍 搜索模型…" class="md-search">
+      </div>
+      <div class="md-filter-tags" id="mdFilterTags">
+        <button class="md-filter active" data-filter="all">全部</button>
+        <button class="md-filter" data-filter="free">免费</button>
+        <button class="md-filter" data-filter="cheap">便宜档</button>
+        <button class="md-filter" data-filter="premium">旗舰档</button>
+        <button class="md-filter" data-filter="fast">速度快</button>
+        <button class="md-filter" data-filter="code">编码强</button>
+        <button class="md-filter" data-filter="agent">Agent 强</button>
+        <button class="md-filter" data-filter="longctx">长上下文</button>
+        <button class="md-filter" data-filter="proxy">需代理</button>
+        <button class="md-filter" data-filter="single">仅单轮</button>
+      </div>
+      <div class="md-stat">
+        <span id="mdStatCount">0</span> 个模型
+      </div>
+    </div>
+    <div class="modal-body">
+      <div id="mdGrid" class="md-grid"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ DSH 运行轨迹 ============ -->
+<div id="traceModal" class="modal" hidden>
+  <div class="modal-box trace-box">
+    <div class="modal-head">
+      <span>🛰 运行轨迹 <span class="trace-sub">DSH Trace · Every run is traceable</span></span>
+      <button class="modal-close" data-close="traceModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px;">
+      <div class="trace-layout">
+        <div class="trace-list-col">
+          <div class="trace-list-head">
+            <span>运行记录</span>
+            <button id="btnTraceRefresh" class="btn-xs">🔄 刷新</button>
+          </div>
+          <div id="traceList" class="trace-list">
+            <div class="trace-empty">暂无运行记录</div>
+          </div>
+        </div>
+        <div class="trace-detail-col">
+          <div id="traceDetail" class="trace-detail">
+            <div class="trace-empty">← 选择左侧一次运行查看轨迹</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 计划审批 ============ -->
+<div id="planModal" class="modal" hidden>
+  <div class="modal-box plan-box">
+    <div class="modal-head">
+      <span>📋 实施计划审批</span>
+      <button class="modal-close" data-close="planModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="planSummary" class="plan-summary"></div>
+      <div id="planSteps" class="plan-steps"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="btnPlanReject" class="btn-ghost">❌ 拒绝并调整</button>
+      <button id="btnPlanApprove" class="btn-primary">✅ 批准并执行</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ MCP 添加/编辑 模态框 ============ -->
+<div id="mcpModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:560px;">
+    <div class="modal-head">
+      <span id="mcpModalTitle">🔌 添加 MCP 服务器</span>
+      <button class="modal-close" data-close="mcpModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px;">
+      <div class="form-group">
+        <label>服务器名称</label>
+        <input id="mcpName" type="text" placeholder="如：filesystem、github" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>连接方式</label>
+        <select id="mcpTransport" class="form-input">
+          <option value="stdio">本地进程（stdio）</option>
+          <option value="http">远程服务（HTTP）</option>
+          <option value="sse">远程服务（SSE，旧版协议）</option>
+        </select>
+      </div>
+      <div id="mcpStdioFields">
+        <div class="form-group">
+          <label>启动命令</label>
+          <input id="mcpCommand" type="text" placeholder="如：npx、uvx，或 python.exe 的完整路径" class="form-input">
+        </div>
+        <div class="form-group">
+          <label>参数（每行一个）</label>
+          <textarea id="mcpArgs" rows="4" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;./" class="form-input"></textarea>
+        </div>
+        <div class="form-hint">💡 Node 工具：npx + 参数 -y / @modelcontextprotocol/server-filesystem / ./ 可挂载本地文件系统</div>
+        <div class="form-hint">💡 Python 工具：命令填 python.exe 完整路径，参数只填一行脚本路径，如 C:\tools\my_server.py</div>
+      </div>
+      <div id="mcpRemoteFields" hidden>
+        <div class="form-group">
+          <label>服务地址</label>
+          <input id="mcpUrl" type="text" placeholder="https://mcp.example.com/mcp" class="form-input">
+        </div>
+        <div class="form-group">
+          <label>请求头（每行一条，格式 名称: 值）</label>
+          <textarea id="mcpHeaders" rows="2" placeholder="Authorization: Bearer sk-xxx" class="form-input"></textarea>
+        </div>
+        <div class="form-hint">💡 远程 MCP 走 HTTPS，若本机需要代理可在下一行填代理地址</div>
+        <div class="form-group">
+          <label>代理（可留空）</label>
+          <input id="mcpProxy" type="text" placeholder="http://127.0.0.1:10808" class="form-input">
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="mcpModal">取消</button>
+      <button id="btnMcpSave" class="btn-primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 工作流 编辑器 模态框 ============ -->
+<div id="wfModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:780px;">
+    <div class="modal-head">
+      <span id="wfModalTitle">🪄 工作流编辑器</span>
+      <button class="modal-close" data-close="wfModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px; max-height:72vh; overflow:auto;">
+      <div class="form-group">
+        <label>工作流名称</label>
+        <input id="wfName" type="text" placeholder="如：改代码并测试" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>描述（可选）</label>
+        <input id="wfDesc" type="text" placeholder="这个流水线是干什么的" class="form-input">
+      </div>
+      <label style="display:block; margin:6px 0 4px; font-size:12px;">流程画布（拖拽节点调整布局，连线 = 依赖）</label>
+      <div class="wf-canvas" id="wfCanvas"></div>
+      <div class="form-hint">💡 步骤提示词里可用 {{input}}（运行变量）、{{步骤ID.output}}（上游输出）</div>
+      <div id="wfSteps"></div>
+      <button id="btnWfAddStep" class="btn-xs" style="margin-top:8px;">＋ 添加步骤</button>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="wfModal">取消</button>
+      <button id="btnWfSave" class="btn-primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ Git diff / 命令输出 预览模态框（覆盖主区） ============ -->
+<div id="gitDiffModal" class="modal" hidden>
+  <div class="modal-box git-diff-box">
+    <div class="modal-head">
+      <span id="gdTitle" class="gd-title">变更内容</span>
+      <button class="modal-close" data-close="gitDiffModal">✕</button>
+    </div>
+    <pre id="gdBody" class="gd-body"></pre>
+  </div>
+</div>
+
+<!-- ============ 工作流 运行 模态框 ============ -->
+<div id="wfRunModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:780px;">
+    <div class="modal-head">
+      <span id="wfRunTitle">🪄 运行工作流</span>
+      <button class="modal-close" data-close="wfRunModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px; max-height:72vh; overflow:auto;">
+      <div id="wfRunSetup">
+        <div class="form-group">
+          <label>运行变量（每行一条，格式 key: value）</label>
+          <textarea id="wfRunVars" rows="3" placeholder="input: 给 utils.js 补单元测试" class="form-input"></textarea>
+        </div>
+      </div>
+      <div class="wf-canvas" id="wfRunCanvas"></div>
+      <div id="wfRunSteps"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="btnWfAbort" class="btn-ghost" hidden>⛔ 中止</button>
+      <button id="btnWfRunStart" class="btn-primary">▶ 运行</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ Skill 创建/编辑 模态框 ============ -->
+<div id="skillModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:640px;">
+    <div class="modal-head">
+      <span id="skillModalTitle">🧩 创建技能</span>
+      <button class="modal-close" data-close="skillModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px;">
+      <div class="form-group">
+        <label>技能 ID（英文，用 - 连接）</label>
+        <input id="skillId" type="text" placeholder="如：code-review、test-generator" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>技能名称</label>
+        <input id="skillName" type="text" placeholder="如：代码审查专家" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>触发关键词（逗号分隔，可选）</label>
+        <input id="skillTriggers" type="text" placeholder="如：审查,review,代码检查" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>技能描述</label>
+        <textarea id="skillDescription" rows="2" placeholder="一句话描述这个技能的用途" class="form-input"></textarea>
+      </div>
+      <div class="form-group">
+        <label>技能内容（详细指令）</label>
+        <textarea id="skillContent" rows="10" placeholder="详细的 Prompt 指令，告诉 AI 如何使用这个技能..." class="form-input form-mono"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="skillModal">取消</button>
+      <button id="btnSkillSave" class="btn-primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 规则编辑模态框 ============ -->
+<div id="ruleModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:640px;">
+    <div class="modal-head">
+      <span id="ruleModalTitle">📜 新建规则</span>
+      <button class="modal-close" data-close="ruleModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px;">
+      <div class="form-group">
+        <label>规则文件名</label>
+        <input id="ruleName" type="text" placeholder="如：python-style、react-guide" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>规则内容（Markdown）</label>
+        <textarea id="ruleContent" rows="16" placeholder="编写项目规则，AI 会在对话中自动参考这些规则..." class="form-input form-mono"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="ruleModal">取消</button>
+      <button id="btnRuleSave" class="btn-primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ Slash 命令编辑模态框 ============ -->
+<div id="slashModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:560px;">
+    <div class="modal-head">
+      <span id="slashModalTitle">⚡ 新建斜杠命令</span>
+      <button class="modal-close" data-close="slashModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px;">
+      <div class="form-group">
+        <label>命令名（以 / 开头）</label>
+        <input id="slashName" type="text" placeholder="如：/review、/test" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>描述（可选）</label>
+        <input id="slashDesc" type="text" placeholder="简短描述这个命令的作用" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>提示词内容</label>
+        <textarea id="slashPrompt" rows="6" placeholder="触发命令后发送给 AI 的提示词..." class="form-input"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="slashModal">取消</button>
+      <button id="btnSlashSave" class="btn-primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 定时任务新建/编辑模态框 ============ -->
+<div id="schedModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:560px;">
+    <div class="modal-head">
+      <span id="schedModalTitle">⏰ 新建定时任务</span>
+      <button class="modal-close" data-close="schedModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px;">
+      <div class="form-group">
+        <label>任务名称</label>
+        <input id="schedName" type="text" placeholder="如：每天晨报、每小时跑测试" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>任务类型</label>
+        <select id="schedKind" class="form-input">
+          <option value="ai">🤖 AI 任务：让 AI 跑一段提示词（结果生成新会话）</option>
+          <option value="cmd">⌨ 命令任务：执行一条本地命令（输出存档）</option>
+        </select>
+      </div>
+      <div class="form-group" id="schedPromptGroup">
+        <label>提示词（到点发给 AI，会消耗 token）</label>
+        <textarea id="schedPrompt" rows="5" placeholder="如：检查最近的日志，总结所有报错和原因" class="form-input"></textarea>
+      </div>
+      <div class="form-group" id="schedCmdGroup" hidden>
+        <label>命令（本地执行，默认超时 300 秒）</label>
+        <input id="schedCmd" type="text" placeholder="如：python _run_all_tests.py" class="form-input">
+      </div>
+      <div class="form-group">
+        <label>执行计划</label>
+        <select id="schedType" class="form-input">
+          <option value="interval">每隔 N 分钟</option>
+          <option value="daily">每天固定时刻</option>
+        </select>
+      </div>
+      <div class="form-group" id="schedEveryGroup">
+        <label>间隔（分钟，最小 1）</label>
+        <input id="schedEvery" type="number" min="1" value="60" class="form-input">
+      </div>
+      <div class="form-group" id="schedDailyGroup" hidden>
+        <label>每天时刻（24 小时制）</label>
+        <input id="schedDaily" type="time" class="form-input">
+      </div>
+      <div class="form-group" id="schedModelGroup">
+        <label>AI 模型（仅 AI 任务）</label>
+        <select id="schedModel" class="form-input"></select>
+      </div>
+      <div class="form-group">
+        <label style="display:flex;align-items:center;gap:6px;">
+          <input id="schedEnabled" type="checkbox" checked> 启用（取消勾选则只保存不执行）
+        </label>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="schedModal">取消</button>
+      <button id="btnSchedSave" class="btn-primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 白名单添加模态框 ============ -->
+<div id="whitelistModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:480px;">
+    <div class="modal-head">
+      <span>🔓 添加白名单目录</span>
+      <button class="modal-close" data-close="whitelistModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px;">
+      <div class="form-group">
+        <label>目录路径</label>
+        <input id="wlDirInput" type="text" placeholder="如：C:\Users\Name\Desktop" class="form-input">
+      </div>
+      <div class="form-hint">添加后，AI 可以读写该目录下的所有文件</div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="whitelistModal">取消</button>
+      <button id="btnWhitelistSave" class="btn-primary">添加</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 记忆添加模态框 ============ -->
+<div id="memoryAddModal" class="modal" hidden>
+  <div class="modal-box" style="max-width:480px;">
+    <div class="modal-head">
+      <span>🧠 添加记忆</span>
+      <button class="modal-close" data-close="memoryAddModal">✕</button>
+    </div>
+    <div class="modal-body" style="padding:16px;">
+      <div class="form-group">
+        <label>分类</label>
+        <select id="memCategory" class="form-input">
+          <option value="project_facts">项目事实</option>
+          <option value="preferences">偏好设置</option>
+          <option value="lessons">经验教训</option>
+          <option value="architecture">架构设计</option>
+          <option value="other">其他</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>记忆内容</label>
+        <textarea id="memText" rows="4" placeholder="记录想让 AI 记住的内容..." class="form-input"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="memoryAddModal">取消</button>
+      <button id="btnMemoryAddSave" class="btn-primary">添加</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ Todo 面板（右侧浮动） ============ -->
+<div id="todoPanel" class="todo-panel" hidden>
+  <div class="todo-panel-header" id="todoPanelHeader">
+    <span>📋 任务列表</span>
+    <button id="btnTodoClose" class="icon-btn-mini">✕</button>
+  </div>
+  <div id="todoList" class="todo-list"></div>
+</div>
+
+<div id="toastContainer" class="toast-container"></div>
+
+<script src="/static/js/app.js?v=20260916v57"></script>
+<script src="/static/js/panels.js?v=20260916v57"></script>
+</body>
+</html>

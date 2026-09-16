@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>微信助手 · 接入设置</title>
+<style>
+  :root{--bg:#f5f6f8;--card:#fff;--line:#e6e8eb;--txt:#1f2329;--sub:#8a9099;
+        --pri:#2f6bff;--pri-d:#1f4fd6;--ok:#1f9d55;--warn:#d97706;--err:#d83a3a;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+       font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;}
+  .wrap{max-width:760px;margin:0 auto;padding:24px 16px 60px;}
+  h1{font-size:20px;margin:0 0 4px}
+  .lead{color:var(--sub);margin:0 0 20px;font-size:13px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;
+        padding:18px;margin-bottom:16px;box-shadow:0 1px 2px rgba(0,0,0,.03);}
+  .card h2{font-size:15px;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 0;
+       border-bottom:1px dashed var(--line);}
+  .row:last-child{border-bottom:none}
+  .k{color:var(--sub)}
+  .v{font-weight:600;word-break:break-all;text-align:right}
+  .badge{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:600}
+  .b-ok{background:#e7f7ee;color:var(--ok)}
+  .b-off{background:#f0f1f3;color:var(--sub)}
+  .b-warn{background:#fdf2e2;color:var(--warn)}
+  .b-blue{background:#eef3ff;color:var(--pri-d)}
+  button{font:inherit;cursor:pointer;border:none;border-radius:8px;padding:9px 16px;
+         background:var(--pri);color:#fff;font-weight:600;transition:.15s}
+  button:hover{background:var(--pri-d)}
+  button.ghost{background:#eef1f6;color:var(--txt)}
+  button.ghost:hover{background:#e2e7ef}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .btnrow{display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
+  .qrbox{margin-top:14px;text-align:center;display:none}
+  .qrbox img{max-width:260px;width:100%;border:1px solid var(--line);border-radius:10px;background:#fff}
+  .qrtext{margin-top:10px;font-family:ui-monospace,Consolas,monospace;font-size:12px;
+          color:var(--sub);word-break:break-all;background:#f7f8fa;padding:10px;border-radius:8px;
+          white-space:pre-wrap}
+  .msg{margin-top:10px;font-size:13px;display:none;padding:9px 12px;border-radius:8px}
+  .msg.err{background:#fdeaea;color:var(--err);display:block}
+  .msg.ok{background:#e7f7ee;color:var(--ok);display:block}
+  .msg.info{background:#eef3ff;color:var(--pri-d);display:block}
+  .hint{font-size:12px;color:var(--sub);margin-top:8px}
+  input[type=text]{flex:1;padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit}
+  .wxitem{display:flex;align-items:center;justify-content:space-between;gap:10px;
+          padding:8px 10px;background:#f7f8fa;border-radius:8px;margin-bottom:6px}
+  .wxitem code{font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all}
+  .x{background:#fdeaea;color:var(--err);padding:2px 9px;border-radius:6px;font-size:12px}
+  label.tg{display:flex;align-items:center;gap:8px;cursor:pointer}
+  ol.steps{margin:0;padding-left:18px;color:var(--sub);font-size:13px}
+  ol.steps li{margin:4px 0}
+  code{background:#f0f1f3;padding:1px 5px;border-radius:4px;font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>微信助手 · 接入设置</h1>
+  <p class="lead">把微信接进来，就能在手机上像给好友发消息一样指挥这台电脑上的 AgentStudio 干活。</p>
+
+  <!-- 状态 -->
+  <div class="card">
+    <h2>① 当前状态</h2>
+    <div class="row"><span class="k">启用</span><span class="v" id="s-enabled">—</span></div>
+    <div class="row"><span class="k">后端</span><span class="v" id="s-backend">—</span></div>
+    <div class="row"><span class="k">登录状态</span><span class="v" id="s-login">—</span></div>
+    <div class="row" id="r-wxuser" style="display:none"><span class="k">本机微信</span><span class="v" id="s-wxuser">—</span></div>
+    <div class="row" id="r-listen" style="display:none"><span class="k">监听会话</span><span class="v" id="s-listen">—</span></div>
+    <div class="row"><span class="k">已授权名单</span><span class="v" id="s-allowed">—</span></div>
+    <div class="row"><span class="k">是否放开工具执行</span><span class="v" id="s-tools">—</span></div>
+    <div class="row"><span class="k">是否放开破坏性操作</span><span class="v" id="s-destr">—</span></div>
+    <div class="btnrow"><button class="ghost" onclick="loadStatus()">刷新状态</button></div>
+  </div>
+
+  <!-- 登录 / 启动 -->
+  <div class="card">
+    <h2 id="connect-title">② 连接微信</h2>
+    <div id="connect-gewechat">
+      <ol class="steps">
+        <li>先在 Docker 里把 gewechat/wechotd 容器跑起来（端口 2531）。</li>
+        <li>点下面按钮获取二维码，用<b>手机微信</b>扫码并在微信里点“登录”。</li>
+        <li>登录成功后，给它发一条任意消息，下面的“发送者”就会出现你的 wxid。</li>
+      </ol>
+      <div class="btnrow"><button onclick="doLogin()">启动并获取登录二维码</button></div>
+      <div class="qrbox" id="qrbox">
+        <img id="qr-img" alt="登录二维码">
+        <div class="qrtext" id="qr-text" style="display:none"></div>
+      </div>
+      <p class="hint">登录态和设备号会自动保存在本机，重启服务不会掉线；但重启<b>容器</b>需重新扫码。</p>
+    </div>
+    <div id="connect-wxauto" style="display:none">
+      <ol class="steps">
+        <li>确保<b>电脑上的微信客户端已登录并运行</b>（最小化也行），无需扫码、无需额外微信号。</li>
+        <li>点下面按钮启动监听。</li>
+        <li>用<b>手机微信</b>给“文件传输助手”（或你配置的监听会话）发一条消息，下面就会出现它的名字。</li>
+      </ol>
+      <div class="btnrow"><button onclick="doLogin()">启动微信监听</button></div>
+      <p class="hint">此模式直接操作你电脑上已登录的微信，<b>没有协议封号风险</b>。发送回复时会短暂操作微信窗口。</p>
+    </div>
+    <div id="connect-wecom" style="display:none">
+      <ol class="steps">
+        <li>企业微信管理后台 → 安全与管理 → 管理工具 → <b>智能机器人</b>，创建一个机器人。</li>
+        <li>进入编辑页，选 <b>API 模式</b> → 连接方式选 <b>使用长连接</b>，复制自动生成的 <b>Bot ID</b> 与 <b>Secret</b>。</li>
+        <li>把 Bot ID / Secret 填到下面，点「保存并连接」；然后在企业微信里给机器人发消息即可。</li>
+      </ol>
+      <div style="display:flex;gap:8px;margin:10px 0">
+        <input type="text" id="wecom-bot" placeholder="Bot ID（机器人 ID）">
+      </div>
+      <div style="display:flex;gap:8px;margin:10px 0">
+        <input type="text" id="wecom-secret" placeholder="Secret（长连接专用密钥）">
+      </div>
+      <div class="btnrow"><button onclick="saveWecom()">保存并连接</button></div>
+      <p class="hint">官方接口，<b>零封号风险</b>，无需公网 IP / 域名（走 WebSocket 长连接）。Secret 只保存在本机 config.json。</p>
+    </div>
+    <div id="login-msg" class="msg"></div>
+  </div>
+
+  <!-- 授权 -->
+  <div class="card">
+    <h2>③ 把会话 / 账号加入白名单</h2>
+    <p class="hint">出于安全，默认谁发消息都不会被响应。先给它发一条消息，下面记录到发送者后，加入白名单即可。</p>
+    <div class="btnrow" style="margin-bottom:10px">
+      <button class="ghost" onclick="loadStatus()">刷新发送者列表</button>
+    </div>
+    <div id="senders"></div>
+    <div style="display:flex;gap:8px;margin-top:10px">
+      <input type="text" id="wx-input" placeholder="粘贴 wxid 或会话名，例如 文件传输助手">
+      <button onclick="addWxid()">加入白名单</button>
+    </div>
+    <div id="allowlist" style="margin-top:12px"></div>
+  </div>
+
+  <!-- 工具开关 -->
+  <div class="card">
+    <h2>④ 是否允许 Agent 执行工具（操作本机）</h2>
+    <p class="hint">关（默认）：Agent 只回复文字建议，<b>不会</b>真正读写文件/跑命令。
+       开：Agent 可以执行工具，真正在 PC 上干活——只在你本人聊天时开启。</p>
+    <label class="tg">
+      <input type="checkbox" id="tools-toggle" onchange="toggleTools(this.checked)">
+      <span>允许执行工具（让 Agent 真正动手操作这台电脑）</span>
+    </label>
+
+    <div style="margin-top:16px;border-top:1px solid #2a2f3a;padding-top:14px">
+      <p class="hint" style="margin-bottom:8px">再放开一层：允许<b>不可逆操作</b>（删除文件、<code>rm -rf</code>、<code>git reset --hard</code> 等）。
+        微信里<b>没有二次确认弹窗</b>，开了就是直接执行。仅在「白名单只有你自己」时开启。</p>
+      <label class="tg">
+        <input type="checkbox" id="destr-toggle" onchange="toggleDestr(this.checked)">
+        <span>允许破坏性 / 不可逆操作（删除文件等）</span>
+      </label>
+      <p class="hint" id="destr-note" style="margin-top:8px">
+        即便开启，系统关键位置仍被硬拦：<code>C:\Windows</code>、<code>C:\Program Files</code>、
+        <code>C:\ProgramData</code>、开机自启动目录，以及 AgentStudio 自身的
+        <code>config.json</code> / <code>data/</code>。
+      </p>
+    </div>
+  </div>
+
+  <!-- 手机侧 /项目 可选列表 -->
+  <div class="card">
+    <h2>⑤ 手机侧可切换的项目（发 <code>/项目</code> 指令）</h2>
+    <p class="hint">手机上发 <code>/项目</code> 会列出下面这些目录并编号，发 <code>/项目 2</code> 即可切换。
+       切换后该会话就在新目录里干活，并<b>跨多轮保持</b>（记在会话文件里）。</p>
+    <div id="projlist" style="margin-top:12px"></div>
+    <div class="row">
+      <input id="proj-input" type="text" placeholder="C:\Users\ZXY\Desktop\某项目">
+      <button onclick="addProj()">添加目录</button>
+    </div>
+    <p class="hint" style="margin-top:8px">只接受<b>已存在</b>的目录。也支持在手机上直接发 <code>/项目 C:\绝对\路径</code> 临时切换。</p>
+  </div>
+
+  <p class="hint">安全说明：白名单为空时服务完全封闭。当前若使用 gewechat（个人微信协议）建议用<b>不绑重要信息的备用号</b>；若使用 wxauto 则无此风险。</p>
+</div>
+
+<script>
+const API = ""; // 同源
+let BACKEND = "";
+const $ = id => document.getElementById(id);
+
+function showMsg(el, text, type){
+  el.textContent = text;
+  el.className = "msg " + (type||"info");
+}
+
+async function api(path, opts){
+  const r = await fetch(API + path, Object.assign({headers:{"Content-Type":"application/json"}}, opts));
+  let body = {};
+  try { body = await r.json(); } catch(e){}
+  return {status:r.status, body};
+}
+
+async function loadStatus(){
+  const {body} = await api("/api/wechat/status");
+  BACKEND = body.backend || "";
+  $("s-enabled").innerHTML = (body.enabled === false)
+    ? '<span class="badge b-off">未启用</span>' : '<span class="badge b-ok">已启用</span>';
+  $("s-backend").textContent = body.backend || "—";
+  $("s-login").innerHTML = body.logged_in
+    ? '<span class="badge b-ok">已就绪</span>' : '<span class="badge b-warn">未就绪</span>';
+  // 后端专属信息
+  if(BACKEND === "wxauto"){
+    $("r-wxuser").style.display = "flex";
+    $("r-listen").style.display = "flex";
+    $("s-wxuser").textContent = body.current_user || "（未启动）";
+    $("s-listen").textContent = (body.listen_to || []).join("、") || "—";
+  }
+  const al = (body.allowed||[]);
+  $("s-allowed").textContent = al.length ? al.join(", ") : "（空=全封闭）";
+  $("s-tools").innerHTML = body.allow_tools
+     ? '<span class="badge b-ok">已放开</span>' : '<span class="badge b-off">默认关闭</span>';
+  $("tools-toggle").checked = !!body.allow_tools;
+  // 破坏性操作开关：确认态要显眼，这是能真删文件的开关
+  $("destr-toggle").checked = !!body.open_destructive;
+  if($("s-destr")){
+    $("s-destr").innerHTML = body.open_destructive
+      ? '<span class="badge b-warn">已放开（可删除文件）</span>' : '<span class="badge b-off">默认拒绝</span>';
+  }
+  renderProjects(body.projects || []);
+
+  // 发送者
+  const sd = $("senders");
+  const rec = (body.recent_senders||[]);
+  if(!rec.length){
+    sd.innerHTML = '<p class="hint">暂无记录。先给它发条消息，再点“刷新发送者列表”。</p>';
+  } else {
+    sd.innerHTML = rec.slice().reverse().map(s=>{
+      const cur = (al||[]).includes(s);
+      return `<div class="wxitem"><code>${s}</code>`+
+             (cur ? '<span class="badge b-ok">已授权</span>' :
+              `<button class="ghost" onclick="addWxid('${s}')">授权</button>`)+`</div>`;
+    }).join("");
+  }
+  renderAllowlist(al);
+  applyBackendUi();
+  return body;
+}
+
+function applyBackendUi(){
+  const isWa = BACKEND === "wxauto";
+  const isWc = BACKEND === "wecom";
+  $("connect-gewechat").style.display = (!isWa && !isWc) ? "block" : "none";
+  $("connect-wxauto").style.display = isWa ? "block" : "none";
+  $("connect-wecom").style.display = isWc ? "block" : "none";
+  $("connect-title").textContent = isWa ? "② 启动本机微信监听（免扫码、零封号风险）"
+                                : isWc ? "② 连接企业微信机器人（官方接口，零封号风险）"
+                                : "② 扫码登录（gewechat 备用微信号）";
+}
+
+function renderAllowlist(al){
+  const box = $("allowlist");
+  if(!al || !al.length){ box.innerHTML = '<p class="hint">白名单为空：任何人的消息都不会被响应。</p>'; return; }
+  box.innerHTML = al.map(w=>`<div class="wxitem"><code>${w}</code>`+
+    `<button class="x" onclick="removeWxid('${w}')">移除</button></div>`).join("");
+}
+
+async function doLogin(){
+  const msg = $("login-msg");
+  showMsg(msg, "正在启动…", "info");
+  const {status, body} = await api("/api/wechat/login");
+  if(!body.ok){
+    showMsg(msg, "失败：" + (body.error||status), "err");
+    $("qrbox").style.display = "none";
+    return;
+  }
+  showMsg(msg, body.note || "已启动。", "ok");
+  const qr = body.qr;
+  if(qr){
+    const img = $("qr-img"), txt = $("qr-text");
+    if(/^[A-Za-z0-9+/=]{100,}$/.test(qr)){
+      img.src = "data:image/png;base64," + qr; img.style.display="block"; txt.style.display="none";
+    } else { img.style.display="none"; txt.textContent = qr; txt.style.display="block"; }
+    $("qrbox").style.display = "block";
+  } else {
+    $("qrbox").style.display = "none";  // wxauto：无需二维码
+  }
+  loadStatus();
+}
+
+async function saveWecom(){
+  const bot = ($("wecom-bot").value || "").trim();
+  const sec = ($("wecom-secret").value || "").trim();
+  if(!bot || !sec){ showMsg($("login-msg"), "请填写 Bot ID 和 Secret", "err"); return; }
+  const {body:r} = await api("/api/wechat/config", {method:"POST", body:JSON.stringify({wecom:{bot_id:bot, secret:sec}})});
+  if(r.ok === false){ showMsg($("login-msg"), "保存失败："+(r.error||""), "err"); return; }
+  showMsg($("login-msg"), "已保存，正在连接…", "info");
+  await doLogin();
+}
+
+async function addWxid(preset){
+  const v = (preset || $("wx-input").value || "").trim();
+  if(!v){ showMsg($("login-msg"), "请输入或选择要授权的项", "err"); return; }
+  const {body} = await api("/api/wechat/status");
+  const al = Array.from(new Set([...(body.allowed||[]), v]));
+  const {body:r} = await api("/api/wechat/config", {method:"POST", body:JSON.stringify({owner_allowlist:al})});
+  showMsg($("login-msg"), r.ok !== false ? `已授权 ${v}` : ("失败："+(r.error||"")), r.ok!==false?"ok":"err");
+  if(r.ok !== false) $("wx-input").value = "";
+  loadStatus();
+}
+
+async function removeWxid(w){
+  const {body} = await api("/api/wechat/status");
+  const al = (body.allowed||[]).filter(x=>x!==w);
+  await api("/api/wechat/config", {method:"POST", body:JSON.stringify({owner_allowlist:al})});
+  loadStatus();
+}
+
+async function toggleTools(on){
+  await api("/api/wechat/config", {method:"POST", body:JSON.stringify({allow_tools:on})});
+  loadStatus();
+}
+
+async function toggleDestr(on){
+  // 开启会真删文件，二次确认一次（终端的确认比手机误发一句话可靠）
+  if(on && !confirm(
+      "确认放开破坏性操作？\n\n" +
+      "开启后，你从手机上让它删除文件、执行 rm -rf 等，都会直接执行，没有二次确认。\n" +
+      "系统关键目录仍会被硬拦，但项目目录里的文件删了不可恢复。\n\n" +
+      "确定要开启吗？")){
+    $("destr-toggle").checked = false;
+    return;
+  }
+  await api("/api/wechat/config", {method:"POST", body:JSON.stringify({open_destructive:on})});
+  loadStatus();
+}
+
+function renderProjects(list){
+  const box = $("projlist");
+  if(!list.length){
+    box.innerHTML = '<p class="hint">还没有可选项目。加一个常用目录，手机侧就能一键切过去。</p>';
+    return;
+  }
+  box.innerHTML = list.map((p,i)=>
+    `<div class="wxitem"><code>${i+1}. ${p}</code>`+
+    `<button class="x" onclick="removeProj(${i})">移除</button></div>`).join("");
+}
+
+async function addProj(){
+  const v = ($("proj-input") && $("proj-input").value || "").trim();
+  if(!v){ showMsg($("login-msg"), "请输入目录路径", "err"); return; }
+  const {body} = await api("/api/wechat/status");
+  const list = Array.from(new Set([...(body.projects||[]), v]));
+  const {body:r} = await api("/api/wechat/config", {method:"POST", body:JSON.stringify({projects:list})});
+  if(r.ok === false){ showMsg($("login-msg"), "保存失败："+(r.error||""), "err"); return; }
+  // 后端会过滤掉不存在的目录 —— 若加完数量没变，说明路径不对
+  const after = ((r.wechat||{}).projects||[]).length;
+  if(after === (body.projects||[]).length){
+    showMsg($("login-msg"), "这个目录不存在，没加上："+v, "err");
+  } else {
+    $("proj-input").value = "";
+    showMsg($("login-msg"), "已添加："+v, "ok");
+  }
+  loadStatus();
+}
+
+async function removeProj(i){
+  const {body} = await api("/api/wechat/status");
+  const list = (body.projects||[]).filter((_,k)=>k!==i);
+  await api("/api/wechat/config", {method:"POST", body:JSON.stringify({projects:list})});
+  loadStatus();
+}
+
+loadStatus();
+</script>
+</body>
+</html>

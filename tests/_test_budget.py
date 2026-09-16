@@ -1,0 +1,82 @@
+# -*- coding: utf-8 -*-
+"""临时验证：上下文预算 / 工具输出截断 / max_tokens 封顶 是否按预期工作。"""
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from agent.providers import cap_max_tokens
+from agent.loop import (
+    truncate_tool_output,
+    evict_old_tool_outputs,
+    drop_old_tool_outputs,
+    enforce_context_budget,
+    _context_tokens,
+    _est_tokens,
+)
+
+ok = []
+bad = []
+
+def chk(name, cond, extra=""):
+    (ok if cond else bad).append(name + (" | " + extra if extra else ""))
+
+# ---- 1. max_tokens 封顶 ----
+chk("cap: deepseek 封顶 8192", cap_max_tokens(32768, "deepseek-chat", "deepseek") == 8192)
+chk("cap: mimo 放行 32768", cap_max_tokens(32768, "mimo-v2.5-pro", "openai-compatible") == 32768)
+chk("cap: claude 封顶 32000", cap_max_tokens(65536, "claude-sonnet-4-5", "anthropic") == 32000)
+chk("cap: 未知模型保守 8192", cap_max_tokens(32768, "some-model", "x") == 8192)
+chk("cap: 小值不被抬高", cap_max_tokens(2048, "deepseek-chat", "deepseek") == 2048)
+
+# ---- 2. 工具输出头尾截断 ----
+long_out = "HEAD" * 100 + "MIDDLE" * 5000 + "TAIL" * 100
+t = truncate_tool_output(long_out, 6000)
+chk("truncate: 结果显著变短", len(t) < 6500, f"len={len(t)}")
+chk("truncate: 保留头部", t.startswith("HEAD"))
+chk("truncate: 保留尾部", t.rstrip().endswith("TAIL"))
+chk("truncate: 有省略提示", "中间省略" in t)
+chk("truncate: 短文本不动", truncate_tool_output("abc", 6000) == "abc")
+chk("truncate: 空值安全", truncate_tool_output(None, 6000) is None)
+
+# ---- 3. 工具输出老化 ----
+msgs = [{"role": "system", "content": "S" * 400}]
+for i in range(20):
+    msgs.append({"role": "assistant", "content": "a" * 200})
+    msgs.append({"role": "tool", "tool_call_id": "t%d" % i, "content": "X" * 8000})
+before = _context_tokens(msgs)
+saved = evict_old_tool_outputs(msgs, keep_recent=8, stub_chars=300)
+after = _context_tokens(msgs)
+chk("evict: 省下字符 > 0", saved > 0, f"saved_chars={saved}")
+chk("evict: token 明显下降", after < before * 0.5, f"{before} -> {after}")
+kept_full = sum(1 for m in msgs if m.get("role") == "tool" and str(m.get("content", "")).startswith("XXX"))
+chk("evict: 最近 8 条完整保留", kept_full == 8, f"kept={kept_full}")
+aged = sum(1 for m in msgs if m.get("role") == "tool" and str(m.get("content", "")).startswith("[输出已老化"))
+chk("evict: 其余 12 条被老化", aged == 12, f"aged={aged}")
+saved2 = evict_old_tool_outputs(msgs, keep_recent=8, stub_chars=300)
+chk("evict: 重复调用幂等", saved2 == 0, f"saved2={saved2}")
+
+# ---- 4. 第 2 级移除 ----
+drop_old_tool_outputs(msgs, keep_recent=8)
+after2 = _context_tokens(msgs)
+chk("drop: 进一步下降", after2 < after, f"{after} -> {after2}")
+
+# ---- 5. 端到端预算控制 ----
+msgs2 = [{"role": "system", "content": "S" * 4000}]
+for i in range(60):
+    msgs2.append({"role": "assistant", "content": "a" * 300})
+    msgs2.append({"role": "tool", "tool_call_id": "t%d" % i, "content": "Y" * 8000})
+b2 = _context_tokens(msgs2)
+cfg = {"max_context_tokens": 50000, "tool_output_keep_recent": 8, "tool_output_stub_chars": 300}
+final, action = enforce_context_budget(msgs2, cfg, emit=None, prov_cfg=None, compress_fn=None)
+chk("budget: 超预算时被压缩", final <= b2, f"{b2} -> {final}, action={action}")
+chk("budget: 触发了动作", action in ("evict", "drop", "summarize", "overflow"), f"action={action}")
+chk("budget: 压缩后接近/低于预算", final < 60000, f"final={final}")
+
+# 未超预算时不应误伤
+small = [{"role": "system", "content": "hi"}, {"role": "user", "content": "hello"}]
+f3, a3 = enforce_context_budget(small, cfg, emit=None)
+chk("budget: 未超预算不动", a3 == "" and f3 < 100, f"action={a3!r}")
+
+print("PASS %d / FAIL %d" % (len(ok), len(bad)))
+for x in ok:
+    print("  ok   -", x)
+for x in bad:
+    print("  FAIL -", x)

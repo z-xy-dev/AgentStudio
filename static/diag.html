@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>图片渲染诊断</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 20px auto; padding: 0 16px; background:#fafafa; color:#222; }
+  h2 { border-bottom: 2px solid #4a90d9; padding-bottom: 6px; }
+  .info { background:#eef; padding:10px 14px; border-radius:8px; margin:10px 0; font-size:14px; }
+  .card { border:1px solid #ccc; background:#fff; border-radius:10px; padding:12px; margin:12px 0; }
+  .st { font-size:13px; color:#666; margin-bottom:6px; }
+  .st.ok { color:#0a0; font-weight:bold; }
+  .st.fail { color:#c00; font-weight:bold; }
+  img { max-width:420px; max-height:420px; border-radius:8px; border:1px solid #ddd; display:block; }
+  .dl { display:inline-block; margin-top:10px; padding:6px 16px; background:#4a90d9; color:#fff; text-decoration:none; border-radius:6px; }
+  .dl:hover { background:#357abd; }
+  .meta { font-size:12px; color:#888; margin-top:6px; word-break:break-all; }
+  button { padding:6px 14px; margin:4px 4px 4px 0; cursor:pointer; }
+</style>
+</head>
+<body>
+<h2>AgentStudio 图片渲染诊断</h2>
+<div class="info">
+  本页独立测试图片能否渲染与下载，不依赖 app.js。<br>
+  它直接从 <code>/api/conversations</code> 拉取会话数据，把里面的图片用 <code>&lt;img src="data:..."&gt;</code> 渲染出来。
+</div>
+<div>
+  <button onclick="loadAll()">扫描所有会话的图片</button>
+  <span id="status"></span>
+</div>
+<div id="out"></div>
+
+<script>
+function imageSrc(im) {
+  if (im.data && String(im.data).startsWith('data:')) return im.data;
+  if (im.url) return im.url;
+  if (im.data && im.type) return 'data:' + im.type + ';base64,' + im.data;
+  return im.data || im.url || '';
+}
+
+async function loadAll() {
+  const out = document.getElementById('out');
+  const status = document.getElementById('status');
+  out.innerHTML = '';
+  status.textContent = '扫描中...';
+  let convList = [];
+  try {
+    const r = await fetch('/api/conversations');
+    const d = await r.json();
+    convList = d.conversations || [];
+  } catch (e) { status.textContent = '获取会话列表失败: ' + e; return; }
+
+  let totalImgs = 0;
+  for (const c of convList) {
+    try {
+      const r = await fetch('/api/conversations/' + c.id);
+      const conv = await r.json();
+      const msgs = conv.messages || [];
+      msgs.forEach((m, i) => {
+        const imgs = m.images || m._images || [];
+        if (!imgs.length) return;
+        imgs.forEach((im, j) => {
+          totalImgs++;
+          const src = imageSrc(im);
+          const card = document.createElement('div');
+          card.className = 'card';
+          const st = document.createElement('div');
+          st.className = 'st';
+          st.textContent = '会话 ' + c.id + ' / 消息#' + i + ' / 图#' + (j+1) + ' — 加载中...';
+          const img = document.createElement('img');
+          img.src = src;
+          img.onload = () => { st.textContent = '✅ 加载成功 ' + img.naturalWidth + '×' + img.naturalHeight + 'px'; st.className = 'st ok'; };
+          img.onerror = () => { st.textContent = '❌ img.onerror 触发（data URL 可能损坏）'; st.className = 'st fail'; img.style.display='none'; };
+          const dl = document.createElement('a');
+          dl.className = 'dl';
+          dl.href = src;
+          dl.download = 'generated_' + (c.id) + '_' + (j+1) + '.png';
+          dl.textContent = '⬇ 下载测试';
+          const meta = document.createElement('div');
+          meta.className = 'meta';
+          meta.textContent = 'src 长度=' + src.length + ' 字符 · 前缀=' + src.slice(0, 40) + '... · url=' + (im.url || '(无)').slice(0, 80);
+          card.appendChild(st);
+          card.appendChild(img);
+          card.appendChild(dl);
+          card.appendChild(meta);
+          out.appendChild(card);
+        });
+      });
+    } catch (e) { /* skip */ }
+  }
+  status.textContent = totalImgs > 0 ? '共找到 ' + totalImgs + ' 张图片' : '未找到任何含图片的会话';
+}
+</script>
+</body>
+</html>

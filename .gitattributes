@@ -1,0 +1,29 @@
+# 默认按文本处理并统一换行；二进制自动识别
+* text=auto eol=lf
+
+# Windows 批处理必须 CRLF，否则可能执行异常
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 源码统一 LF
+*.py   text eol=lf
+*.js   text eol=lf
+*.css  text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+*.sh   text eol=lf
+
+# 二进制资源不做换行转换
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.woff binary
+*.woff2 binary
+*.ttf  binary
+*.zip  binary
+
+# GitHub 语言统计：把文档目录按文档归类，不参与代码统计
+docs/** linguist-documentation

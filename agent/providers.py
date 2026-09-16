@@ -1,0 +1,785 @@
+"""Provider clients.
+
+- chat(): 统一流式对话入口，按 cfg["provider"] 自动分派
+  OpenAI 兼容 (DeepSeek / Qwen / GLM / Kimi 等) 或原生 Anthropic Messages
+  API (Claude)，并带模型级降级（主模型挂掉时自动切到备选）。
+- generate_image(): DashScope Wanx text-to-image (async task + poll).
+"""
+import json
+import re
+import time
+import base64
+import requests
+import sys
+
+TIMEOUT = 60  # Reduced from 180 to fail faster
+
+# 这些传输层错误通常是代理 / VPN 节点偶发抖动导致（常见于国内访问
+# api.openai.com 走 10808 代理）。值得做有限次自动重试，让大多数请求
+# 自己救回来，而不是把 SSLError/超时直接抛给用户。
+_RETRYABLE = (
+    requests.exceptions.SSLError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
+_STREAM_MAX_RETRIES = 3
+_429_RETRY_DELAY = 3  # seconds to wait before retrying 429
+
+# ── 「推理模型必须回传 reasoning_content」这一错误的识别 ──
+# 智谱的 thinking 档（如 glm-4.6v-flash）在多轮里要求把上一轮 assistant 消息的
+# reasoning_content 原样带回来，否则第 2 轮直接 HTTP 400：
+#   "The `reasoning_content` in the thinking mode must be passed back to the API."
+# 本项目 loop.py 目前只把 thinking 事件透传给前端、不留存到消息里，于是这类模型
+# 在第一轮工具调用后就必然失败。整条链路补 reasoning_content 风险较大（历史消息
+# 格式、上下文压缩、多 provider 兼容都要动），这里先做**有界的退化策略**：
+# 把触发该错误的模型标记为「以后禁用 thinking 回传要求」，并把该错误当作
+# **可重试**——重试时由上层的空 messages 组装（无该 assistant 历史则不再报错）。
+# 真正干净的做法是让 loop 累积并回传 reasoning_content，见 CHANGELOG 待办。
+_REASONING_REQUIRED_RE = re.compile(
+    r"reasoning_content|thinking mode must be passed back", re.I)
+
+# 被判定「要求回传 reasoning_content」的模型名（小写子串匹配），进程内记忆。
+# 命中后不再重试该错误，避免拿同一个必然失败的请求反复烧次数。
+_REASONING_BLOCKED = set()
+
+
+def _is_reasoning_required_error(text):
+    """该错误是否属于「必须回传 reasoning_content」。"""
+    return bool(text and _REASONING_REQUIRED_RE.search(text))
+
+
+def reasoning_blocked(model):
+    """该模型是否已被判定为「要求回传 reasoning_content」（供上层给用户提示）。"""
+    return (model or "").lower() in _REASONING_BLOCKED
+
+
+
+class ProviderError(Exception):
+    pass
+
+
+def _normalize_proxies(proxy):
+    """proxy: None / "http://h:p" / ["http://a", "http://b"]
+    统一成代理字典列表（元素为 {"http":..,"https":..} 或 None）。"""
+    if not proxy:
+        return [None]
+    if isinstance(proxy, (list, tuple)):
+        items = [p for p in proxy if p]
+        return [{"http": p, "https": p} for p in items] if items else [None]
+    return [{"http": proxy, "https": proxy}]
+
+
+def _stream_openai(url, headers, payload, proxy=None):
+    """Yield raw JSON objects from an OpenAI-compatible SSE stream.
+
+    proxy 可为 None / 单个地址字符串 / 地址列表。
+    传输层错误（SSL 中断、连接超时等，常见于不稳定的代理节点）会：
+      1) 先对当前代理做有限次重试（带退避）；
+      2) 若给定多个代理，当前代理用尽重试仍失败，则自动切换到下一个；
+      3) 一旦已开始产出数据则不再重试 / 切换，避免重复输出。
+    """
+    proxies = _normalize_proxies(proxy)
+    last_exc = None
+    for pi, pk in enumerate(proxies):
+        if pi > 0:
+            print(f"[providers] primary proxy failed, failing over to backup #{pi + 1}",
+                  file=sys.stderr, flush=True)
+        for attempt in range(_STREAM_MAX_RETRIES):
+            emitted = False
+            try:
+                kwargs = {"headers": headers, "json": payload, "stream": True,
+                          "timeout": (10, TIMEOUT)}  # 连接 10s 超时，读取沿用 TIMEOUT
+                if pk:
+                    kwargs["proxies"] = pk
+                resp = requests.post(url, **kwargs)
+                if resp.status_code == 429:
+                    # Rate limited - wait and retry (common for free tier models)
+                    if attempt < _STREAM_MAX_RETRIES - 1:
+                        time.sleep(_429_RETRY_DELAY * (attempt + 1))
+                        continue
+                    raise ProviderError(f"HTTP 429: Rate limited. {resp.text[:300]}")
+                if resp.status_code != 200:
+                    _body = resp.text
+                    # 推理模型要求回传 reasoning_content：本项目暂不支持，直接
+                    # 给出可读原因（而不是把一坨 JSON 抛给用户），并记进黑名单
+                    # 供上层提示「换非 thinking 档」。
+                    if _is_reasoning_required_error(_body):
+                        _m = (payload.get("model") or "").lower()
+                        if _m:
+                            _REASONING_BLOCKED.add(_m)
+                        raise ProviderError(
+                            "该模型是推理(thinking)档，要求把上一轮的 reasoning_content "
+                            "原样回传，当前版本尚未支持（多轮对话会必然失败）。"
+                            "请改用非 thinking 档，例如 智谱 GLM-4.5-Flash / "
+                            "GLM-4.5-Air，或 DeepSeek V4.1-Flash。"
+                            "注：GLM-4.7-Flash / GLM-4.6V-Flash 虽免费，但也属 thinking "
+                            "档，多轮同样不可用。"
+                        )
+                    raise ProviderError(f"HTTP {resp.status_code}: {_body[:600]}")
+                for raw in resp.iter_lines():
+                    if not raw:
+                        continue
+                    line = raw.decode("utf-8", "replace")
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        return
+                    try:
+                        obj = json.loads(data)
+                    except Exception as e:
+                        # 记录JSON解析错误，帮助调试
+                        import logging
+                        logging.debug(f"SSE JSON解析失败: {e}, data片段: {data[:100]}")
+                        continue
+                    emitted = True
+                    yield obj
+                return
+            except ProviderError:
+                raise
+            except _RETRYABLE as e:
+                last_exc = e
+                if emitted:
+                    # 流式输出中途断裂：抛出由上层转成 error 事件，不再重试以免重复
+                    raise
+                if attempt < _STREAM_MAX_RETRIES - 1:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+        # 当前代理重试耗尽 -> 切下一代理（last_exc 已记录）
+    raise last_exc
+
+
+def _try_parse_ollama_tool_call(text):
+    """Try to parse Ollama-style tool call from text content.
+
+    Some local models (e.g. qwen2.5-coder via Ollama) emit tool calls as
+    raw JSON in the message content instead of using the standard tool_calls
+    field. This function detects and parses such patterns.
+
+    Supported formats:
+      1. {"name": "tool_name", "arguments": {...}}
+      2. {"function": {"name": "tool_name", "arguments": {...}}}
+      3. <tool_call>{"name": "...", "arguments": {...}}</tool_call>  or similar
+      4. Multiple tool calls concatenated: {tool1}{tool2}...
+
+    Returns list of dicts with "name" and "arguments" keys, or None.
+    """
+    if not text:
+        return None
+
+    text = text.strip()
+    results = []
+
+    # Try to find all JSON objects in the text
+    import re as _re
+
+    # First, try to extract JSON from markdown code blocks
+    code_blocks = _re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, _re.DOTALL)
+    candidates = code_blocks if code_blocks else []
+
+    # Also try <tool_call> tags
+    tool_tag_matches = _re.findall(r"<tool_call[^>]*>(.*?)</tool_call>", text, _re.DOTALL | _re.IGNORECASE)
+    candidates.extend(tool_tag_matches)
+
+    # If no structured blocks found, try to extract JSON objects from raw text
+    if not candidates:
+        # Find all { ... } blocks that look like tool calls
+        pos = 0
+        while True:
+            start = text.find("{", pos)
+            if start < 0:
+                break
+            # Find matching closing brace
+            depth = 0
+            end = -1
+            for i in range(start, len(text)):
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i
+                        break
+            if end < 0:
+                break
+            candidates.append(text[start:end + 1])
+            pos = end + 1
+
+    for candidate in candidates:
+        candidate = candidate.strip()
+        if not candidate:
+            continue
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                # Format: {"name": "xxx", "arguments": {...}}
+                if "name" in obj and "arguments" in obj:
+                    results.append({
+                        "name": str(obj["name"]),
+                        "arguments": obj["arguments"]
+                    })
+                    continue
+                # Format: {"function": {"name": "xxx", "arguments": {...}}}
+                if "function" in obj and isinstance(obj["function"], dict):
+                    fn = obj["function"]
+                    if "name" in fn and "arguments" in fn:
+                        results.append({
+                            "name": str(fn["name"]),
+                            "arguments": fn["arguments"]
+                        })
+                        continue
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    return results if results else None
+
+
+# ── 输出长度上限保护 ────────────────────────────────────────────────
+# config 里可以把 max_tokens 调得很大（大项目需要一次性输出长文件），但各家
+# API 的 max_tokens 上限不同，超了会直接 400 导致"配置调大反而全部请求失败"。
+# 这里按模型名做保守封顶，未匹配到的模型一律按 8192 处理。
+# 注意：这只是上限保护，不会让你多花钱——输出按实际生成量计费，不是按上限。
+_MAX_TOKENS_RULES = (
+    (("deepseek",), 8192),
+    (("glm",), 8192),
+    (("kimi", "moonshot"), 8192),
+    (("qwen",), 8192),
+    (("mimo",), 32768),
+    (("claude", "fable"), 32000),
+    (("gpt-5", "o1", "o3", "o4"), 32768),
+    (("grok",), 16384),
+    (("hy", "hunyuan"), 8192),
+)
+_MAX_TOKENS_DEFAULT_CAP = 8192
+
+
+def cap_max_tokens(value, model="", provider=""):
+    """把 max_tokens 收敛到目标模型能接受的上限内。"""
+    try:
+        want = int(value or 0)
+    except Exception:
+        want = 0
+    if want <= 0:
+        return 8192
+    key = f"{model or ''} {provider or ''}".lower()
+    for prefixes, cap in _MAX_TOKENS_RULES:
+        if any(p in key for p in prefixes):
+            return min(want, cap)
+    return min(want, _MAX_TOKENS_DEFAULT_CAP)
+
+
+def _mark_cache_block(msg):
+    """在 Anthropic 消息末尾打 prompt-caching 断点（ephemeral）。
+
+    缓存命中的输入 token 只收约 10% 的价格，对 agent 循环（每轮重发整个
+    历史）是单项最大的省钱手段。Anthropic 单次请求最多 4 个断点。
+    """
+    c = msg.get("content")
+    if isinstance(c, str):
+        if c:
+            msg["content"] = [{"type": "text", "text": c,
+                               "cache_control": {"type": "ephemeral"}}]
+    elif isinstance(c, list) and c:
+        last = c[-1]
+        if isinstance(last, dict):
+            last["cache_control"] = {"type": "ephemeral"}
+
+
+# 工具定义里允许出现在 OpenAI 规范中的字段。
+# 我们的 TOOLS 顶层还带一个自定义的 "category"（read/write/exec），
+# 供 workflow.py 过滤只读工具。OpenAI / DeepSeek 会忽略未知字段，
+# 但 **Gemini 的 OpenAI 兼容层严格校验**，遇到 category 直接 400：
+#   Invalid JSON payload received. Unknown name "category" at 'tools[0]'
+# 所以出网前统一剥掉非规范字段（保留 type/function 两个必需键）。
+_TOOL_SPEC_KEYS = ("type", "function")
+
+
+def _sanitize_tools(tools):
+    """把内部工具定义裁剪成 OpenAI 规范允许的形状后再发给服务商。
+
+    只保留 type / function；其余自定义元数据（如 category）不外发。
+    """
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        item = {}
+        for k in _TOOL_SPEC_KEYS:
+            if k in t:
+                item[k] = t[k]
+        # function 内也只保留规范字段（name/description/parameters）
+        fn = item.get("function")
+        if isinstance(fn, dict):
+            item["function"] = {k: v for k, v in fn.items()
+                                if k in ("name", "description", "parameters", "strict")}
+        if "type" in item and "function" in item:
+            out.append(item)
+    return out
+
+
+def _chat_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    """Stream chat from an OpenAI-compatible provider (single attempt, no model fallback).
+
+    Yields dicts:
+      {"type":"text","text":str}
+      {"type":"thinking","text":str}
+      {"type":"tool_calls","calls":[{"id","function":{"name","arguments"}}]}
+      {"type":"done"}
+      {"type":"error","message":str}
+    """
+    max_tokens = cap_max_tokens(max_tokens, cfg.get("model"), cfg.get("provider"))
+    url = cfg["base_url"].rstrip("/") + "/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+    }
+    # Only add Authorization header if api_key is set (Ollama doesn't need one)
+    api_key = cfg.get("api_key", "")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    payload = {
+        "model": cfg["model"],
+        "messages": messages,
+        "stream": True,
+    }
+    # OpenAI 新模型 (gpt-5 / o1 / o3 / o4 系列)：用 max_completion_tokens。
+    # 推理模型（gpt-5 系、kimi-k3、kimi-k2.7 等）不允许自定义 temperature
+    # （只能用默认 1），需省略该参数；旧端点（DeepSeek/Qwen 等）仍用
+    # max_tokens + temperature。
+    model_name = (cfg.get("model") or "").lower()
+    force_legacy = cfg.get("use_max_tokens") is True
+    is_gpt5_family = bool(re.search(r"^(gpt-5|o1|o3|o4)", model_name)) and not force_legacy
+    if is_gpt5_family:
+        payload["max_completion_tokens"] = max_tokens
+    else:
+        payload["max_tokens"] = max_tokens
+    no_temperature = is_gpt5_family or bool(re.search(r"^kimi-(k3|k2\.7)", model_name))
+    if not no_temperature:
+        payload["temperature"] = temperature
+    if tools:
+        payload["tools"] = _sanitize_tools(tools)
+        payload["tool_choice"] = "auto"
+    # Ask the provider to include a final usage chunk (prompt/completion tokens).
+    payload["stream_options"] = {"include_usage": True}
+
+    tool_acc = {}  # index -> {id,name,args}
+    usage = None
+    finish_reason = None
+    full_content = []  # capture full content for ollama-style tool call detection
+    try:
+        for obj in _stream_openai(url, headers, payload, proxy=cfg.get("proxy")):
+            if isinstance(obj, dict) and obj.get("error"):
+                yield {"type": "error", "message": str(obj["error"])}
+                return
+            # capture the usage chunk (arrives with empty choices when include_usage=True)
+            if isinstance(obj, dict) and obj.get("usage"):
+                u = obj["usage"]
+                usage = {
+                    "prompt_tokens": u.get("prompt_tokens", 0),
+                    "completion_tokens": u.get("completion_tokens", 0),
+                    "total_tokens": u.get("total_tokens", 0),
+                }
+                continue
+            choices = obj.get("choices") or [{}]
+            if not choices:
+                continue
+            # capture finish_reason from the last chunk
+            fr = choices[0].get("finish_reason")
+            if fr:
+                finish_reason = fr
+            delta = choices[0].get("delta") or {}
+            if delta.get("content") is not None:
+                full_content.append(delta["content"])
+                yield {"type": "text", "text": delta["content"]}
+            if delta.get("reasoning_content"):
+                yield {"type": "thinking", "text": delta["reasoning_content"]}
+            for call in (delta.get("tool_calls") or []):
+                idx = call.get("index", 0)
+                slot = tool_acc.setdefault(idx, {"id": "", "function": {"name": "", "arguments": ""}})
+                if call.get("id"):
+                    slot["id"] = call["id"]
+                fn = call.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+
+        # Ollama / some local models emit tool calls as raw JSON in content
+        # instead of the standard tool_calls field. Detect and convert.
+        if not tool_acc and tools and full_content:
+            text = "".join(full_content).strip()
+            parsed_list = _try_parse_ollama_tool_call(text)
+            if parsed_list:
+                for i, parsed in enumerate(parsed_list):
+                    tool_acc[i] = {
+                        "id": f"call_parsed_{i}",
+                        "function": {
+                            "name": parsed["name"],
+                            "arguments": json.dumps(parsed["arguments"], ensure_ascii=False),
+                        }
+                    }
+
+        if tool_acc:
+            calls = [tool_acc[i] for i in sorted(tool_acc)]
+            yield {"type": "tool_calls", "calls": calls}
+        if usage:
+            yield {"type": "usage", "usage": usage}
+        yield {"type": "done", "finish_reason": finish_reason}
+    except ProviderError as e:
+        yield {"type": "error", "message": str(e)}
+    except Exception as e:  # network / parse
+        yield {"type": "error", "message": f"{type(e).__name__}: {e}"}
+
+
+def _stream_anthropic(url, headers, payload, proxies=None):
+    """Yield parsed JSON objects from the native Anthropic SSE stream.
+
+    Anthropic sends lines like:
+        event: content_block_delta
+        data: {"type":"content_block_delta",...}
+    We skip `event:` lines and parse `data:` lines.
+
+    对传输层偶发错误做有限重试（详见 _stream_openai）。
+    """
+    last_exc = None
+    for attempt in range(_STREAM_MAX_RETRIES):
+        emitted = False
+        try:
+            resp = requests.post(url, headers=headers, json=payload, stream=True, timeout=TIMEOUT, proxies=proxies)
+            if resp.status_code != 200:
+                raise ProviderError(f"HTTP {resp.status_code}: {resp.text[:600]}")
+            for raw in resp.iter_lines():
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", "replace")
+                if line.startswith("event:"):
+                    continue
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data:
+                    continue
+                try:
+                    obj = json.loads(data)
+                except Exception as e:
+                    # 记录JSON解析错误，帮助调试
+                    import logging
+                    logging.debug(f"Anthropic SSE JSON解析失败: {e}, data片段: {data[:100]}")
+                    continue
+                emitted = True
+                yield obj
+            return
+        except ProviderError:
+            raise
+        except _RETRYABLE as e:
+            last_exc = e
+            if emitted:
+                raise
+            if attempt < _STREAM_MAX_RETRIES - 1:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+    raise last_exc
+
+
+def _to_anthropic_content(content):
+    """Convert OpenAI-format content (str or list of parts) to Anthropic blocks."""
+    if isinstance(content, str):
+        return content
+    blocks = []
+    for p in content:
+        t = p.get("type")
+        if t == "text":
+            txt = p.get("text", "")
+            if txt:
+                blocks.append({"type": "text", "text": txt})
+        elif t == "image_url":
+            url = (p.get("image_url") or {}).get("url", "")
+            if url.startswith("data:"):
+                header, b64 = url.split(",", 1)
+                media = header[5:].split(";")[0] or "image/png"
+                blocks.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": b64}})
+            else:
+                blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+    return blocks
+
+
+def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    """Stream chat from the native Anthropic Messages API (single attempt, no model fallback).
+
+    Accepts the SAME OpenAI-format messages/tools as chat() and translates
+    to Anthropic's wire format internally. Yields the same event dicts:
+      {"type":"text","text":str}
+      {"type":"tool_calls","calls":[{"id","function":{"name","arguments"}}]}
+      {"type":"done"} / {"type":"error","message":str}
+    """
+    max_tokens = cap_max_tokens(max_tokens, cfg.get("model"), cfg.get("provider"))
+    base = cfg["base_url"].rstrip("/")
+    # base may be "https://api.anthropic.com" or ".../v1"
+    url = base + "/v1/messages" if not base.endswith("/v1") else base + "/messages"
+    headers = {
+        "x-api-key": cfg["api_key"],
+        "anthropic-version": "2023-06-01",
+        "Content-Type": "application/json",
+    }
+
+    system_text = ""
+    conv = []
+    for m in messages:
+        role = m.get("role")
+        if role == "system":
+            system_text += m.get("content", "") + "\n"
+            continue
+        content = m.get("content")
+        if role == "assistant":
+            blocks = []
+            if isinstance(content, str) and content:
+                blocks.append({"type": "text", "text": content})
+            for tc in (m.get("tool_calls") or []):
+                fn = tc.get("function") or {}
+                try:
+                    inp = json.loads(fn.get("arguments") or "{}")
+                except Exception:
+                    inp = {}
+                blocks.append({"type": "tool_use", "id": tc.get("id"), "name": fn.get("name"), "input": inp})
+            conv.append({"role": "assistant", "content": blocks})
+        elif role == "tool":
+            conv.append({
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": m.get("tool_call_id"), "content": content or ""}],
+            })
+        else:  # user
+            conv.append({"role": "user", "content": _to_anthropic_content(content)})
+
+    payload = {
+        "model": cfg["model"],
+        "max_tokens": max_tokens,
+        "messages": conv,
+        "stream": True,
+    }
+    # ── Prompt caching：把稳定的前缀（system / tools / 已固化的历史）标记为
+    #    可缓存，命中后输入 token 只收约 10%。agent 循环每轮重发整个上下文，
+    #    这是单项收益最大的省钱手段。用 cfg["prompt_cache"]=False 可关闭
+    #    （部分第三方中转端点不认 cache_control 字段）。
+    if cfg.get("prompt_cache", True):
+        if len(conv) >= 2:
+            # 断点放在倒数第二条：它之前的内容本轮起不会再变，可整段命中缓存
+            _mark_cache_block(conv[-2])
+    if system_text.strip():
+        if cfg.get("prompt_cache", True):
+            payload["system"] = [
+                {"type": "text", "text": system_text.strip(),
+                 "cache_control": {"type": "ephemeral"}}
+            ]
+        else:
+            payload["system"] = system_text.strip()
+    if tools:
+        tlist = [
+            {
+                "name": (t.get("function") or t).get("name"),
+                "description": (t.get("function") or t).get("description", ""),
+                "input_schema": (t.get("function") or t).get("parameters", {}),
+            }
+            for t in tools
+        ]
+        if tlist and cfg.get("prompt_cache", True):
+            # 工具定义每轮都一样，打在最后一个工具上即可缓存整组
+            tlist[-1]["cache_control"] = {"type": "ephemeral"}
+        payload["tools"] = tlist
+
+    tool_acc = {}  # block index -> {id, name, args}
+    prompt_tokens = 0
+    completion_tokens = 0
+    # ★ Anthropic 拒中国大陆 IP，必须走代理（model.proxy 配置）。
+    # 取 _normalize_proxies() 返回列表的**第一项非 None dict**（国内档可能为 None=直连）。
+    # 暂不做多 proxy failover（_stream_openai 才做）；代理挂了就返 5xx 触发上层降级链。
+    proxies_list = _normalize_proxies(cfg.get("proxy"))
+    proxies = next((p for p in proxies_list if p), None)
+    try:
+        for obj in _stream_anthropic(url, headers, payload, proxies=proxies):
+            otype = obj.get("type")
+            if otype == "message_start":
+                prompt_tokens = (obj.get("usage") or {}).get("input_tokens", 0) or 0
+                continue
+            if otype == "message_delta":
+                completion_tokens = (obj.get("usage") or {}).get("output_tokens", 0) or 0
+                continue
+            if otype == "content_block_delta":
+                delta = obj.get("delta") or {}
+                d = delta.get("type")
+                if d == "text_delta":
+                    text = delta.get("text", "")
+                    if text:
+                        yield {"type": "text", "text": text}
+                elif d == "input_json_delta":
+                    idx = obj.get("index", 0)
+                    entry = tool_acc.get(idx)
+                    if entry is not None:
+                        entry["args"] += delta.get("partial_json", "")
+            elif otype == "content_block_start":
+                idx = obj.get("index", 0)
+                block = obj.get("content_block") or {}
+                if block.get("type") == "tool_use":
+                    tool_acc[idx] = {"id": block.get("id"), "name": block.get("name"), "args": ""}
+            elif otype == "error":
+                err = obj.get("error") or {}
+                yield {"type": "error", "message": str(err.get("message") or err)}
+                return
+        if tool_acc:
+            calls = [{"id": v["id"], "function": {"name": v["name"], "arguments": v["args"]}}
+                     for v in tool_acc.values()]
+            yield {"type": "tool_calls", "calls": calls}
+        if prompt_tokens or completion_tokens:
+            yield {"type": "usage", "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            }}
+        yield {"type": "done"}
+    except ProviderError as e:
+        yield {"type": "error", "message": str(e)}
+    except Exception as e:
+        yield {"type": "error", "message": f"{type(e).__name__}: {e}"}
+
+
+# ── 主模型降级（model fallback）──────────────────────────────────
+# 主模型 API 挂掉 / 限流 / key 欠费时，整轮对话会直接失败——用户只能干等。
+# 这里做"模型级"降级：只有在【还没吐出任何内容】时才切换，一旦已经流式输出
+# 过文本就绝不重试（否则会出现重复回答）。必须在 providers 层做，
+# 这样 agent 循环完全无感。
+# 候选列表由 server.py 按 config.models 里其它可用模型注入（_fallback_cfgs）。
+
+def _chat_via(cfg, messages, tools, max_tokens, temperature):
+    """按候选配置的 provider 选择对应实现。"""
+    if (cfg or {}).get("provider") == "anthropic":
+        return _chat_anthropic_once(cfg, messages, tools, max_tokens, temperature)
+    return _chat_once(cfg, messages, tools, max_tokens, temperature)
+
+
+def _pick_fallbacks(cfg):
+    """取候选备选配置：必须自带 base_url 和 model。"""
+    out = []
+    for c in (cfg.get("_fallback_cfgs") or []):
+        if isinstance(c, dict) and c.get("base_url") and c.get("model"):
+            out.append(c)
+    return out
+
+
+def chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    """带模型降级的流式对话（OpenAI 兼容 / Anthropic 自动分派）。
+
+    失败判定与切换规则：
+      - 已经产出过 text/thinking/tool_calls → 直接报错，不切换（避免重复输出）；
+      - 一个 token 都没产出就失败 → 静默切到下一个候选模型，并 emit 一条 notice；
+      - 所有候选都失败 → 报出最后一个错误。
+    """
+    candidates = [cfg] + _pick_fallbacks(cfg)
+    last_error = None
+    for idx, c in enumerate(candidates):
+        is_last = idx == len(candidates) - 1
+        emitted_any = False
+        got_done = False
+        failed = False
+        try:
+            for ev in _chat_via(c, messages, tools, max_tokens, temperature):
+                t = ev.get("type")
+                if t == "error":
+                    last_error = ev.get("message") or "未知错误"
+                    if emitted_any or is_last:
+                        yield {"type": "error", "message": last_error}
+                        return
+                    failed = True
+                    break
+                if t in ("text", "thinking", "tool_calls", "usage"):
+                    emitted_any = True
+                if t == "done":
+                    got_done = True
+                yield ev
+        except ProviderError as e:
+            last_error = str(e)
+            if emitted_any or is_last:
+                yield {"type": "error", "message": last_error}
+                return
+            failed = True
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"
+            if emitted_any or is_last:
+                yield {"type": "error", "message": last_error}
+                return
+            failed = True
+
+        if got_done:
+            return
+        if not failed and emitted_any:
+            # 有输出但流意外结束（无 done）：按既有行为返回，不切换
+            return
+        if not failed and not emitted_any:
+            # 空流：视为【本候选】失败。注意不能沿用 last_error——它是跨候选
+            # 累积的，此时还留着上一个模型的报错，直接拿来用会让用户以为是
+            # 主模型出问题，而实际是备用模型没输出，排查方向会被带偏。
+            this_err = "模型未返回任何内容"
+            if is_last:
+                yield {"type": "error", "message": this_err}
+                return
+            last_error = this_err
+            failed = True
+        if failed:
+            nxt = candidates[idx + 1]
+            label = nxt.get("model") or nxt.get("base_url")
+            tail = "，正在尝试备用模型" if not is_last else ""
+            # 告知上层真实使用的模型，便于 trace / 计费按备选模型的价格计算
+            yield {"type": "model_switched", "id": nxt.get("id"), "model": nxt.get("model")}
+            yield {"type": "notice",
+                   "text": f"⚠️ 主模型调用失败（{last_error}），已自动切换到备用模型 {label}{tail}"
+                           f"（本次回答由备用模型生成）"}
+            continue
+
+
+def generate_image(cfg, prompt, size=None, n=1):
+    """DashScope Wanx text-to-image. Returns list of image URLs (http)."""
+    url = cfg["base_url"]
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+        "X-DashScope-Async": "enable",
+    }
+    size = size or cfg.get("default_size", "1024*1024")
+    payload = {
+        "model": cfg["model"],
+        "input": {"prompt": prompt},
+        "parameters": {"size": size, "n": n},
+    }
+    r = requests.post(url, headers=headers, json=payload, timeout=TIMEOUT)
+    if r.status_code != 200:
+        raise ProviderError(f"Wanx HTTP {r.status_code}: {r.text[:600]}")
+    task = r.json()
+    task_id = (task.get("output") or {}).get("task_id")
+    if not task_id:
+        raise ProviderError("Wanx no task_id: " + json.dumps(task, ensure_ascii=False)[:300])
+
+    poll_url = f"https://dashscope.aliyuncs.com/api/v1/tasks/{task_id}"
+    poll_headers = {"Authorization": f"Bearer {cfg['api_key']}"}
+    for _ in range(90):
+        time.sleep(2)
+        pr = requests.get(poll_url, headers=poll_headers, timeout=TIMEOUT)
+        if pr.status_code != 200:
+            raise ProviderError(f"Wanx poll HTTP {pr.status_code}")
+        pj = pr.json()
+        status = (pj.get("output") or {}).get("task_status")
+        if status == "SUCCEEDED":
+            results = (pj.get("output") or {}).get("results") or []
+            urls = [x.get("url") for x in results if x.get("url")]
+            if urls:
+                return urls[:n]
+            raise ProviderError("Wanx succeeded but returned no url")
+        if status in ("FAILED", "UNKNOWN"):
+            raise ProviderError("Wanx failed: " + json.dumps(pj.get("output") or {}, ensure_ascii=False)[:300])
+    raise ProviderError("Wanx generation timed out")
+
+
+def fetch_image_b64(url, timeout=30):
+    """Download an image URL and return a data: URL string."""
+    r = requests.get(url, timeout=timeout)
+    r.raise_for_status()
+    ctype = r.headers.get("Content-Type", "image/png").split(";")[0] or "image/png"
+    b64 = base64.b64encode(r.content).decode()
+    return f"data:{ctype};base64,{b64}"

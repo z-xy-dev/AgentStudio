@@ -1,0 +1,1750 @@
+"""Agent run loop: provider routing, tool-call loop, permissions, history cap."""
+import json
+import os
+import re
+import sys
+import uuid
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from . import tools as toolmod
+from . import context
+from . import providers
+from . import memory as mem
+from . import harness
+from .checkpoint import CheckpointManager
+from .diff_engine import StagingManager
+
+
+def _log(msg):
+    """打印调试日志到 stderr，便于定位问题。"""
+    ts = time.strftime("%H:%M:%S", time.localtime())
+    print(f"[agent-loop {ts}] {msg}", file=sys.stderr, flush=True)
+
+
+def _lint_file(filepath):
+    """Lint a single file, return list of error dicts or empty list if clean.
+
+    Supports Python (py_compile), JS/TS (node --check), JSON (json.load).
+    Returns [{"line": int, "message": str, "severity": "error"}, ...]
+    """
+    if not os.path.isfile(filepath):
+        return []
+    ext = os.path.splitext(filepath)[1].lower()
+    errors = []
+    try:
+        if ext == '.py':
+            r = subprocess.run(
+                [sys.executable, "-m", "py_compile", filepath],
+                capture_output=True, text=True, timeout=10,
+                encoding="utf-8", errors="replace",
+            )
+            if r.returncode != 0:
+                for line in r.stderr.split('\n'):
+                    if 'Error' in line or 'error' in line:
+                        errors.append({"line": 0, "message": line.strip(), "severity": "error"})
+        elif ext in ('.js', '.ts', '.tsx', '.jsx', '.mjs'):
+            try:
+                r = subprocess.run(
+                    ["node", "--check", filepath],
+                    capture_output=True, text=True, timeout=10,
+                    encoding="utf-8", errors="replace",
+                )
+                if r.returncode != 0 and r.stderr:
+                    errors.append({"line": 0, "message": r.stderr.strip()[:500], "severity": "error"})
+            except Exception:
+                pass
+        elif ext == '.json':
+            try:
+                with open(filepath, 'r', encoding='utf-8') as f:
+                    json.load(f)
+            except json.JSONDecodeError as e:
+                errors.append({"line": e.lineno, "message": str(e), "severity": "error"})
+    except Exception:
+        pass
+    return errors
+
+
+def _est_tokens(text):
+    return len(text or "") // 4 + 1
+
+
+# ══════════════════════════════════════════════════════════════════
+# 上下文预算管理（省 token 的核心）
+# ──────────────────────────────────────────────────────────────────
+# 背景：agent 循环每轮都把整个 messages 重发给模型，输入量随轮次呈三角形
+# 累积（第 N 轮要重发前 N-1 轮的所有工具输出）。80 轮 × 每轮 2K token 的
+# 工具输出 ≈ 6.8M token，这是"读个项目就烧很多钱"的真正原因。
+#
+# 三级梯度压缩，绝大多数任务在第 1 级就够：
+#   1) 老化：较早的工具输出 → 只留开头摘要（免费，立省大头）
+#   2) 清除：仍超预算则把更老的工具输出整个移除
+#   3) 摘要：最后手段才调 LLM 压缩（花钱，只在极端长任务触发）
+# ══════════════════════════════════════════════════════════════════
+
+def _friendly_error(e):
+    """把异常翻译成用户看得懂的中文原因。
+
+    AI 崩溃时抛 `PermissionError: [WinError 32] ...` 这种原始信息给用户，
+    等于什么都没说——用户既不知道发生了什么，也不知道该怎么办。
+    """
+    s = f"{type(e).__name__}: {e}"
+    low = s.lower()
+    if "winerror 32" in low or "being used by another process" in low:
+        return "文件被其它程序占用，请先关闭占用它的程序后重试"
+    if "permission denied" in low or "winerror 5" in low or "eperm" in low or "eacces" in low:
+        return "权限不足（可尝试以管理员身份运行，或关闭占用文件的程序）"
+    if "filenotfound" in low or "no such file or directory" in low or "winerror 2" in low or "winerror 3" in low:
+        return "文件或目录不存在"
+    if "timed out" in low or "timeout" in low:
+        return "操作超时"
+    if "connection" in low or "ssl" in low or "proxy" in low:
+        return "网络连接失败，请检查网络或代理设置"
+    if "unicode" in low or "codec" in low or "gbk" in low:
+        return "文件编码问题（文件可能不是 UTF-8 编码）"
+    if "json" in low:
+        return "参数或返回内容的 JSON 解析失败"
+    if "memory" in low:
+        return "内存不足"
+    return s[:120]
+
+
+# ══════════════════════════════════════════════════════════════════
+# 工具调用确认策略
+# ──────────────────────────────────────────────────────────────────
+# 设计原则：不可逆 / 高风险的操作，无论 permission_mode 是什么都必须让用户点头；
+# 普通文件编辑不弹窗（已有 checkpoint + staging diff + 一键回滚兜底），
+# 否则每次写文件都弹确认会把流畅度毁掉。
+# ══════════════════════════════════════════════════════════════════
+
+# 一旦命中就必然不可逆或影响范围极大的命令
+_DESTRUCTIVE_RE = re.compile(
+    r"(\brm\s+(-rf|-fr|-r\s+-f|--recursive)\b)"
+    r"|(\bgit\s+reset\s+--hard\b)"
+    r"|(\bgit\s+clean\s+-[fdxFX]+)"
+    r"|(\bgit\s+push\s+(-f|--force|--force-with-lease))"
+    r"|(\bgit\s+checkout\s+--\s)"
+    r"|(\bgit\s+branch\s+-[dD]\b)"
+    r"|(\bdel\s+/[sfqSFQ])"
+    r"|(\brmdir\s+/s)"
+    r"|(\bformat\s+[a-zA-Z]:)"
+    r"|(\bmkfs\b)"
+    r"|(>\s*/dev/sd)",
+    re.I,
+)
+
+
+# 无人值守模式下也绝不自动放行的目标：命中即视为"不可逆且影响范围极大"。
+# 这一层是 sleep 场景的安全兜底 —— 用户睡觉时 agent 全自动跑，写文件/改代码
+# 放行无所谓（有 checkpoint + diff 可回滚），但"删掉整个盘/整个用户目录"
+# 这类操作没有回滚余地，必须硬拦。
+#
+# ⚠️ 这里最大的风险是【误判】：一旦把正常操作当成高危，夜里任务就会白停。
+#   所以每个分支都要求「目标就是那个根本身」，不能只是以它开头 ——
+#   例如 `rm -rf /tmp/x` 绝不能因为以 `/` 开头就被拦（曾写错成 `(/|...)`
+#   分支，结果 `/tmp/xxx` 命中了裸 `/` 前缀，误判成清盘）。
+_UNIX_ROOT = r"(?:/|/\*|/\.|/\*/\*)"          # /  或 /*  （必须到此为止）
+_WIN_ROOT = r"(?:[a-zA-Z]:[\\/]?\*?|/[a-d](?:/\*)?)"  # C:  C:\  C:\*  /c  /c/*
+_HOME_ROOT = r"(?:~|\$\{?HOME\}?|%USERPROFILE%)"
+# 所有"根目标"的合集，供 rm 的两个分支复用
+_TARGET = _UNIX_ROOT + r"|" + _WIN_ROOT + r"|" + _HOME_ROOT
+# 目标根之后不能紧跟路径分隔符（否则是在删子目录，不是删根）
+_ROOT_END = r"(?:\s*$|\s*[;&|)\"']|\s+2>|\s+>)"
+
+_CATASTROPHIC_RE = re.compile(
+    # ── rm -rf <root> / rm -fr <root>  （根本身，后面不能再跟 /xxx）──
+    r"\brm\s+(?:-[a-zA-Z]+\s+)*-?[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+"
+    r"(?:" + _TARGET + r")" + _ROOT_END
+    + r"|\brm\s+(?:-[a-zA-Z]+\s+)*-?[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+"
+    r"(?:" + _TARGET + r")" + _ROOT_END
+    # ── rm <root> -rf / rm <root> -fr （参数写在后面）──
+    + r"|\brm\s+(?:" + _TARGET + r")\s+(?:-[a-zA-Z]+\s+)*-?[a-zA-Z]*[rf][a-zA-Z]*"
+    + _ROOT_END
+    # ── Windows: del /s /q C:\   rd /s /q C:\   rmdir /s /q C:\ ──
+    + r"|\bdel\s+(?:/[sfqSFQ]+\s+)+[a-zA-Z]:[\\/]?" + _ROOT_END
+    + r"|\brd\s+(?:/[sqSQ]+\s+)+[a-zA-Z]:[\\/]?" + _ROOT_END
+    + r"|\brmdir\s+(?:/[sqSQ]+\s+)+[a-zA-Z]:[\\/]?" + _ROOT_END
+    # ── 不可逆的底层操作 ──
+    + r"|\bformat\s+[a-zA-Z]:"
+    + r"|\bmkfs\b"
+    + r"|>\s*/dev/sd"
+    + r"|\bdd\s+.*\bof=/dev/"
+    + r"|\bdiskpart\b"
+    + r"|\bcipher\s+/w"
+    + r"|\bvssadmin\s+delete\s+shadows"
+    + r"|\bbcdedit\b",
+    re.I,
+)
+
+# 整目录级别的危险目标（路径以这些为"根"时不允许被删除/清空）
+_PROTECTED_ROOTS = (
+    "c:\\", "d:\\", "c:\\windows", "c:\\program files", "c:\\program files (x86)",
+    "c:\\programdata", "c:\\users", "c:\\users\\zxy",
+    "/", "/etc", "/usr", "/bin", "/boot", "/system", "/library",
+)
+
+
+def _is_catastrophic(name, args):
+    """无人值守模式的最后一道闸：返回 (risk: bool, why: str)。
+
+    只拦"删根/格式化/加密覆盖"这类没有回滚余地的操作。普通 rm -rf <项目内目录>、
+    git reset --hard、删除单个文件都不算 —— 那些有 checkpoint / git 兜底，
+    夜里跑任务正需要它们能自动执行。
+    """
+    if name == "Bash":
+        cmd = (args.get("command") or "").strip()
+        if cmd and _CATASTROPHIC_RE.search(cmd):
+            return True, "高危命令（可能清空磁盘/根目录）"
+    if name == "DeleteFile":
+        p = (args.get("path") or "").strip().replace("/", "\\").lower().rstrip("\\")
+        if p:
+            # 只要目标是受保护根的本身或直接子项之一，就拦；项目内文件不受影响
+            for root in _PROTECTED_ROOTS:
+                r = root.replace("/", "\\").lower().rstrip("\\")
+                if p == r or p + "\\" == r + "\\":
+                    return True, f"受保护目录：{root}"
+    return False, ""
+
+
+def _needs_confirm(name, args, cat, perm_mode, always_confirm=True):
+    """
+    判断一次工具调用是否需要弹窗让用户确认。
+
+    返回 (need_confirm: bool, reason: str, force: bool)
+
+    三档规则：
+    1) always_confirm（默认开，配置 agent.confirm_destructive）：
+       删除文件、破坏性命令、风险命令 —— 任何权限模式下都要求确认，
+       且 force=True（前端的"总是允许"白名单也不能自动放行）。
+    2) permission_mode == "ask"：写类工具也要确认；exec 类里非风险命令放行
+       （沿用既有策略，避免每条 ls/cat 都弹窗）。此时 force=False，
+       用户勾选"总是允许"后白名单可以生效。
+    3) permission_mode == "unattended"（无人值守）：一切自动放行，
+       连上面的破坏性操作也不弹窗 —— 场景是"用户睡觉了跑长任务，没人点确认"，
+       否则任务会卡在等待授权上直到天亮。安全兜底改为 _is_catastrophic：
+       只硬拦"删盘/格式化"这类没有回滚余地的操作，返回 need_confirm=True 且
+       force=True（不可放行）。调用方看到 force=True 且无人值守时会直接拒绝执行
+       而不是弹窗，因为弹了也没人点。
+    """
+    cmd = ""
+    if name == "Bash":
+        cmd = args.get("command") or ""
+
+    if perm_mode == "unattended":
+        catastrophic, why = _is_catastrophic(name, args)
+        if catastrophic:
+            return True, f"无人值守模式安全兜底：{why}", True
+        return False, "", False
+
+    if always_confirm:
+        if name == "DeleteFile":
+            return True, "删除文件不可恢复", True
+        if cmd and _DESTRUCTIVE_RE.search(cmd):
+            return True, "破坏性命令", True
+        if cmd and toolmod.risky_command(cmd):
+            return True, "风险命令", True
+
+    if perm_mode == "ask" and cat in ("write", "exec"):
+        if cat == "exec" and not toolmod.risky_command(cmd):
+            return False, "", False
+        return True, "当前权限模式为「询问」", False
+
+    return False, "", False
+
+
+def _tool_error_text(name, e):
+    """工具抛异常时喂给模型的内容：说清原因 + 逼它换方法，而不是原地重试。"""
+    return (
+        f"[工具执行异常] 工具 {name} 执行时抛出异常：{type(e).__name__}: {e}\n"
+        f"原因推测：{_friendly_error(e)}\n"
+        "请分析根本原因后换一种方式达成目标（换工具、改参数、先创建缺失的目录等），"
+        "不要原样重复刚才这次调用。若尝试多种方式仍无法解决，"
+        "请直接向用户说明：出了什么问题、你已经试过什么、建议用户怎么做。"
+    )
+
+
+# ══════════════════════════════════════════════════════════════════
+# 只读工具并发预取
+# ──────────────────────────────────────────────────────────────────
+# 模型一轮里常一次性发 5~10 个 Read/Grep 去探索代码库，原先 `for c in tool_calls`
+# 串行执行要排队，大项目里这段等待很可感。这些工具互不依赖且只读，可以并发。
+# 写类工具（Edit/Write/MultiEdit/DeleteFile/Bash/GitCommit）保持严格串行。
+# ══════════════════════════════════════════════════════════════════
+_SAFE_PARALLEL_TOOLS = {
+    "Read", "Grep", "Glob", "SearchCodebase",
+    "GitStatus", "GitDiff", "GitLog", "WebFetch",
+}
+
+
+def prefetch_readonly_tools(tool_calls, base_ctx, enabled=True, max_workers=8):
+    """并发预取一轮里所有只读工具的结果，返回 {tool_call_id: (out, imgs)}。
+
+    这里只做"执行"，不做任何有副作用的事（不 emit 状态、不改 messages）；
+    主循环随后仍按原顺序串行消费结果，所以 checkpoint / staging diff /
+    lint / 重复调用熔断等逻辑完全不受影响。
+    任一工具抛异常都会被捕获并转成错误文本，不会让整轮崩掉。
+    """
+    if not enabled or len(tool_calls) < 2:
+        return {}
+    jobs = []
+    for c in tool_calls:
+        nm = (c.get("function") or {}).get("name", "")
+        if nm not in _SAFE_PARALLEL_TOOLS:
+            continue
+        try:
+            args = json.loads((c.get("function") or {}).get("arguments") or "{}")
+        except Exception:
+            args = {}
+        jobs.append((c.get("id"), nm, args))
+    if len(jobs) < 2:
+        return {}
+
+    results = {}
+
+    def _one(tid, nm, args):
+        ctx = dict(base_ctx)
+        ctx["tool_id"] = tid
+        try:
+            return tid, toolmod.execute(nm, args, ctx)
+        except Exception as e:
+            return tid, (_tool_error_text(nm, e), [])
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as ex:
+            futs = [ex.submit(_one, tid, nm, args) for tid, nm, args in jobs]
+            for fut in as_completed(futs):
+                try:
+                    tid, val = fut.result()
+                    results[tid] = val
+                except Exception as e:
+                    _log(f"[并行] 预取结果异常: {e}")
+    except Exception as e:
+        _log(f"[并行] 线程池不可用，回退串行: {e}")
+        return {}
+    if results:
+        _log(f"[并行] 并发执行了 {len(results)} 个只读工具")
+    return results
+
+
+# 可以并发的写工具。Bash / GitCommit / DeleteFile 不在此列：
+#   - Bash 副作用不可预测，无法静态判断它动了哪个文件；
+#   - DeleteFile 一旦与其它操作交错，误删代价过高。
+_PARALLELIZABLE_WRITE_TOOLS = {"Edit", "Write", "MultiEdit"}
+
+
+def _write_target(name, args):
+    """取写操作的目标文件（项目内相对路径，统一分隔符）。无法判断返回 None。"""
+    if name not in _PARALLELIZABLE_WRITE_TOOLS:
+        return None
+    p = args.get("path") or ""
+    if not p:
+        return None
+    return str(p).replace("\\", "/").lstrip("/")
+
+
+def _plan_parallel_writes(tool_calls, prep, agent_cfg, enabled=True):
+    """挑出本轮可以并发执行的写操作，返回 {tool_call_id}。
+
+    并发条件（全部满足才允许）：
+      1. 工具是 Edit/Write/MultiEdit（副作用可静态界定为目标文件）；
+      2. 这些操作的目标文件互不相同 —— 同一文件的两次 Edit，后者的
+         old_string 依赖前者的结果，并发会互相覆盖或匹配失败；
+      3. 都已通过权限检查（需要用户确认的一律串行，避免并发弹窗）；
+      4. 至少 2 个才值得开线程。
+    """
+    if not enabled or len(tool_calls) < 2:
+        return set()
+    by_file = {}
+    for c in tool_calls:
+        tid = c.get("id")
+        ent = prep.get(tid)
+        if not ent or not ent.get("allowed"):
+            continue
+        name = ent["name"]
+        if name not in _PARALLELIZABLE_WRITE_TOOLS:
+            continue
+        target = _write_target(name, ent["args"])
+        if target is None:
+            continue
+        # 同一文件出现两次 → 整个文件退出并发（保守但正确）
+        if target in by_file:
+            by_file[target] = None
+        else:
+            by_file[target] = tid
+    ids = {tid for tid in by_file.values() if tid}
+    if len(ids) < 2:
+        return set()
+    return ids
+
+
+def _plan_parallel_subagents(tool_calls, prep, agent_cfg, enabled=True):
+    """挑出本轮可以并发执行的 SubAgent，返回 {tool_call_id}。
+
+    并发条件：
+      1. 至少 2 个 SubAgent（1 个没必要开线程）；
+      2. 都已通过权限检查（要弹窗确认的一律串行，避免并发弹窗）；
+      3. ★ focus_files 互不重叠 —— 两个子 Agent 盯着同一个文件时，它们很可能
+         各自去改那个文件，并发写会互相覆盖。有重叠就整批退回串行。
+         这是"能用静态信息判出来的冲突"，比事后回滚便宜得多。
+    """
+    if not enabled or len(tool_calls) < 2:
+        return set()
+    entries = []
+    for c in tool_calls:
+        tid = c.get("id")
+        ent = prep.get(tid)
+        if not ent or not ent.get("allowed"):
+            continue
+        if ent.get("name") != "SubAgent":
+            continue
+        args = ent.get("args") or {}
+        ff = args.get("focus_files") or []
+        norm = set()
+        for f in ff:
+            if not f:
+                continue
+            norm.add(str(f).replace("\\", "/").lstrip("/"))
+        entries.append((tid, norm))
+    if len(entries) < 2:
+        return set()
+    owner = {}
+    for tid, norm in entries:
+        for f in norm:
+            if f in owner:
+                _log(f"[并行子Agent] 关注文件重叠（{f}），退化为串行执行")
+                return set()
+            owner[f] = tid
+    return {tid for tid, _ in entries}
+
+
+def execute_tools_parallel(jobs, base_ctx, max_workers=4):
+    """并发执行多个工具调用。jobs: [(tool_call_id, name, args)]。
+
+    调用方必须保证这些 job 之间互不冲突（写操作见 _plan_parallel_writes，
+    子 Agent 见 _plan_parallel_subagents）。
+    返回 {tool_call_id: (out, imgs, ok)}；任一失败转成错误文本，不影响其它 job。
+    """
+    if not jobs:
+        return {}
+    results = {}
+
+    def _one(tid, nm, args):
+        ctx = dict(base_ctx)
+        ctx["tool_id"] = tid
+        try:
+            out, imgs = toolmod.execute(nm, args, ctx)
+            return tid, (out, imgs, True)
+        except Exception as e:
+            return tid, (_tool_error_text(nm, e), [], False)
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as ex:
+            futs = [ex.submit(_one, tid, nm, args) for tid, nm, args in jobs]
+            for fut in as_completed(futs):
+                try:
+                    tid, val = fut.result()
+                    results[tid] = val
+                except Exception as e:
+                    _log(f"[并行写] 结果异常: {e}")
+    except Exception as e:
+        _log(f"[并行写] 线程池不可用，回退串行: {e}")
+        return {}
+    if results:
+        _log(f"[并行] 并发执行了 {len(results)} 个工具调用")
+    return results
+
+
+# 旧名保留：并发执行器本身不区分读写，写操作与 SubAgent 共用同一套实现
+execute_writes_parallel = execute_tools_parallel
+
+
+def _pick_helper_cfg(config, main_cfg):
+    """挑一个便宜的模型来干"打杂"的活（历史压缩、强制总结、lint 修复提示）。
+
+    这些任务不需要旗舰推理能力，却会在长任务里被反复调用。默认用配置里的
+    helper 槽位（建议填免费/极低价的模型）；没有配置就退回主模型。
+    """
+    h = config.get("helper")
+    if isinstance(h, dict) and h.get("api_key") and h.get("base_url") and h.get("model"):
+        return h
+    return main_cfg
+
+
+def _msg_text(m):
+    """取出一条消息的纯文本（兼容 content 为 list 的多模态格式）。"""
+    c = m.get("content")
+    if isinstance(c, list):
+        return " ".join(
+            (p.get("text", "") if isinstance(p, dict) else str(p))
+            for p in c
+        )
+    return str(c or "")
+
+
+def _context_tokens(messages):
+    """估算整个 messages 列表的 token 数。"""
+    total = 0
+    for m in messages:
+        total += _est_tokens(_msg_text(m))
+        for tc in (m.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            total += _est_tokens(str(fn.get("name", "")) + str(fn.get("arguments", "")))
+    return total
+
+
+def truncate_tool_output(out, max_chars=6000):
+    """工具输出智能截断：保留头部（多为路径/错误）与尾部（多为结果），
+    中间折叠成一行提示。避免一个 npm test / git log 塞进上万 token。"""
+    if not out or len(out) <= max_chars:
+        return out
+    head = int(max_chars * 0.65)
+    tail = max(max_chars - head, 0)
+    omitted = len(out) - head - tail
+    note = (f"\n\n…[中间省略 {omitted} 字符，内容过长已被折叠；"
+            "如需查看具体段落请缩小范围重新读取]…\n\n")
+    if tail <= 0:
+        return out[:head] + note
+    return out[:head] + note + out[-tail:]
+
+
+def _tool_call_files(messages):
+    """建立 tool_call_id -> 目标文件 的映射，用于识别"活跃文件"相关的输出。
+
+    工具结果消息本身不带文件名（只有 tool_call_id），必须回查发起它的那条
+    assistant 消息里的 arguments 才能知道它属于哪个文件。
+    """
+    mapping = {}
+    for msg in messages:
+        for tc in (msg.get("tool_calls") or []):
+            tid = tc.get("id")
+            if not tid:
+                continue
+            fn = tc.get("function") or {}
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except Exception:
+                args = {}
+            if not isinstance(args, dict):
+                continue
+            p = args.get("path")
+            if not p:
+                paths = args.get("paths") or []
+                p = paths[0] if paths else None
+            if p:
+                mapping[tid] = str(p).replace("\\", "/")
+    return mapping
+
+
+def _protected_tool_ids(messages, active_files):
+    """算出与活跃文件相关的 tool_call_id 集合——这些输出不该被压缩掉。"""
+    if not active_files:
+        return set()
+    active = {str(f).replace("\\", "/") for f in active_files if f}
+    if not active:
+        return set()
+    return {tid for tid, f in _tool_call_files(messages).items() if f in active}
+
+
+def evict_old_tool_outputs(messages, keep_recent=8, stub_chars=300, protected_ids=None):
+    """第 1 级：把较早的工具输出替换为开头摘要，只保留最近若干条完整输出。
+
+    模型一旦"消化"过某次工具结果，后续轮次几乎不再需要它的全文。
+    protected_ids 里的输出直接跳过——它们属于正在编辑/阅读的活跃文件，
+    砍掉会让模型"看不到自己刚写的代码"，反复读回反而更费 token。
+    返回被省下的字符数（用于日志/提示）。
+    """
+    idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(idxs) <= keep_recent:
+        return 0
+    saved = 0
+    for i in idxs[:-keep_recent]:
+        m = messages[i]
+        if protected_ids and m.get("tool_call_id") in protected_ids:
+            continue
+        c = m.get("content")
+        if not isinstance(c, str) or not c:
+            continue
+        if c.startswith("[输出已老化"):
+            continue  # 已处理过
+        head = c[:stub_chars]
+        m["content"] = (
+            "[输出已老化，仅保留开头摘要；如确需完整内容请重新调用该工具]\n"
+            f"{head}\n…（已省略 {max(0, len(c) - stub_chars)} 字符）"
+        )
+        saved += len(c) - len(m["content"])
+    return saved
+
+
+def drop_old_tool_outputs(messages, keep_recent=8, protected_ids=None):
+    """第 2 级：仍超预算时，把更早的工具输出整条移除（保留 assistant 文本）。
+
+    同样跳过 protected_ids（活跃文件相关输出）。
+    """
+    idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(idxs) <= keep_recent:
+        return 0
+    saved = 0
+    for i in idxs[:-keep_recent]:
+        m = messages[i]
+        if protected_ids and m.get("tool_call_id") in protected_ids:
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and c:
+            saved += len(c)
+        m["content"] = "[该工具输出已为控制上下文长度而移除]"
+    return saved
+
+
+def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
+                           compress_fn=None, abort_check=None, active_files=None):
+    """按预算逐级压缩上下文。返回 (最终估算token数, 采取的动作描述)。
+
+    active_files: 当前正在编辑/阅读的文件。与这些文件相关的工具输出会被
+    保护，优先压缩无关历史——这是"保护活跃上下文"策略的核心。
+    """
+    budget = int(agent_cfg.get("max_context_tokens", 120000) or 0)
+    if budget <= 0:
+        return _context_tokens(messages), ""
+    keep_recent = int(agent_cfg.get("tool_output_keep_recent", 8) or 8)
+    stub_chars = int(agent_cfg.get("tool_output_stub_chars", 300) or 300)
+
+    before = _context_tokens(messages)
+    if before <= budget:
+        return before, ""
+
+    protected = None
+    if active_files and agent_cfg.get("protect_active_files", True):
+        protected = _protected_tool_ids(messages, active_files)
+
+    # 第 1 级：老化
+    saved = evict_old_tool_outputs(messages, keep_recent, stub_chars, protected)
+    now = _context_tokens(messages)
+    if saved:
+        _log(f"[预算] 第1级老化工具输出，省下约 {saved // 4} token → 当前 {now}")
+    if now <= budget:
+        if emit:
+            emit({"type": "notice",
+                  "text": f"🧹 上下文已达上限，较早的 {keep_recent} 轮之前的工具输出已压缩为摘要（省约 {saved // 4} token）"})
+        return now, "evict"
+
+    # 第 2 级：移除
+    saved2 = drop_old_tool_outputs(messages, keep_recent, protected)
+    now = _context_tokens(messages)
+    _log(f"[预算] 第2级移除旧工具输出，再省约 {saved2 // 4} token → 当前 {now}")
+    if now <= budget:
+        if emit:
+            emit({"type": "notice", "text": "🧹 上下文仍然超限，更早的工具输出已移除"})
+        return now, "drop"
+
+    # 第 3 级：LLM 摘要（最后手段）
+    if compress_fn and prov_cfg:
+        try:
+            keep = min(keep_recent, max(4, len(messages) // 4))
+            head = messages[0] if messages and messages[0].get("role") == "system" else None
+            body = messages[1:] if head else list(messages)
+            if len(body) > keep + 2:
+                old = body[:-keep]
+                summary = compress_fn(old, prov_cfg, 4096, emit, abort_check)
+                if summary:
+                    new_msgs = ([head] if head else []) + [
+                        {"role": "system", "content": f"[前序对话摘要]\n{summary}"}
+                    ] + body[-keep:]
+                    messages[:] = new_msgs
+                    now = _context_tokens(messages)
+                    _log(f"[预算] 第3级 LLM 摘要压缩 → 当前 {now}")
+                    if emit:
+                        emit({"type": "notice", "text": "🧹 上下文超限，较早对话已由 AI 压缩为摘要"})
+                    return now, "summarize"
+        except Exception as e:
+            _log(f"[预算] 第3级压缩失败: {e}")
+    return _context_tokens(messages), "overflow"
+
+
+def _summarize_tools(produced):
+    """Last-resort fallback when even the forced summary call fails."""
+    tools = [m for m in produced if m.get("role") == "tool"]
+    if not tools:
+        return "（已完成处理，但未生成文字回复。可以在下方继续追问了解详情。）"
+    return f"（AI 执行了 {len(tools)} 项工具操作，但未能生成文字总结。可以在下方继续追问了解详情。）"
+
+
+def _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check):
+    """Force one more LLM call to generate a text summary when the agent loop
+    ended without producing a final text response (e.g. hit max_turns with
+    only tool calls).  Passes tools=None so the model cannot call more tools."""
+    msgs = list(messages)
+    msgs.append({"role": "user", "content":
+        "请根据你刚才完成的操作，用中文简要总结你做了什么、发现了什么结果。"
+        "不要调用任何工具，直接用文字回复。"})
+    cleaned = _sanitize(msgs, False)
+    summary_buf = []
+    try:
+        # 注意：这里必须用 helper_cfg（本函数的形参）。历史上误用了外层作用域的
+        # prov_cfg，本函数内并不存在该名字 → NameError 被下面的 except 静默吞掉，
+        # 导致"强制总结"永远返回空串，AI 跑到轮次上限后一句话都不说。
+        # providers.chat 已统一分派 anthropic / openai-compatible，不再用
+        # providers.chat_anthropic（该函数在重构后被并入 chat，旧名已删除）。
+        stream = providers.chat(helper_cfg, cleaned, tools=None, max_tokens=max_tokens)
+        for ev in stream:
+            if abort_check and abort_check():
+                break
+            if ev["type"] == "text":
+                summary_buf.append(ev["text"])
+                emit({"type": "text", "text": ev["text"]})
+            elif ev["type"] == "usage":
+                emit({"type": "usage", "model_id": mid, "usage": ev.get("usage", {})})
+    except Exception as e:
+        # 不要静默吞掉：总结失败意味着用户看不到任何结论，必须留痕便于排查
+        _log(f"[强制总结] 失败: {type(e).__name__}: {e}")
+    return "".join(summary_buf)
+
+
+def _compress_history(old_messages, prov_cfg, max_tokens, emit, abort_check):
+    """Compress older conversation history into a concise summary using LLM.
+
+    Replaces the crude 'keep last N' truncation with an LLM-generated summary
+    that preserves key decisions, tool results, and task dependencies.
+    """
+    # Build a condensed transcript of old messages
+    transcript = []
+    for m in old_messages:
+        role = m.get("role", "")
+        content = str(m.get("content", "") or "")
+        if role == "tool":
+            # 修复：tool 消息本身没有 tool_calls 字段（那是 assistant 消息的字段），
+            # 应该用 m.get("name", "") 直接获取工具名称。
+            tool_name = m.get("name", "")
+            transcript.append(f"[工具结果: {tool_name}] {content[:300]}")
+        elif role == "assistant":
+            if m.get("tool_calls"):
+                names = [tc.get("function", {}).get("name", "?") for tc in m["tool_calls"]]
+                transcript.append(f"[AI调用工具: {', '.join(names)}] {content[:200]}")
+            else:
+                transcript.append(f"[AI回复] {content[:500]}")
+        elif role == "user":
+            transcript.append(f"[用户] {content[:300]}")
+    transcript_text = "\n".join(transcript)
+    if not transcript_text.strip():
+        return ""
+
+    prompt_msgs = [
+        {"role": "system", "content": "你是一个对话历史压缩器。将以下对话历史压缩为简洁的摘要，保留关键信息：用户意图、AI的决策和操作、工具调用结果、重要发现。不要保留冗余细节。摘要用中文，300字以内。"},
+        {"role": "user", "content": f"请压缩以下对话历史：\n\n{transcript_text[:6000]}"},
+    ]
+    summary_buf = []
+    try:
+        # providers.chat 已统一分派 anthropic / openai-compatible
+        stream = providers.chat(prov_cfg, prompt_msgs, tools=None, max_tokens=1024, temperature=0.3)
+        for ev in stream:
+            if abort_check and abort_check():
+                break
+            if ev["type"] == "text":
+                summary_buf.append(ev["text"])
+            elif ev["type"] == "error":
+                return ""
+    except Exception:
+        return ""
+    return "".join(summary_buf)
+
+
+def _user_message(content, images):
+    if images:
+        parts = []
+        if content and content.strip():
+            parts.append({"type": "text", "text": content})
+        for im in images:
+            mime = im.get("type", "image/png")
+            b64 = im.get("data", "")
+            parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+        return {"role": "user", "content": parts}
+    return {"role": "user", "content": content or ""}
+
+
+def _sanitize(messages, provider_is_vision):
+    """Drop image content and custom fields when the provider cannot handle them."""
+    allowed = {"role", "content", "tool_calls", "tool_call_id", "name"}
+    if provider_is_vision:
+        msgs = [{k: v for k, v in m.items() if k in allowed} for m in messages]
+    else:
+        msgs = []
+        for m in messages:
+            c = m.get("content")
+            if isinstance(c, list):
+                text = " ".join(p.get("text", "") for p in c if p.get("type") == "text")
+                msgs.append({k: v for k, v in m.items() if k in allowed} | {"content": text or "[用户发送了图片]"})
+            else:
+                msgs.append({k: v for k, v in m.items() if k in allowed})
+    # Remove orphan tool messages (no matching assistant tool_calls) to avoid API 400 errors
+    valid_tool_ids = set()
+    for m in msgs:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            for tc in m["tool_calls"]:
+                valid_tool_ids.add(tc.get("id"))
+    cleaned = []
+    for m in msgs:
+        if m.get("role") == "tool":
+            tid = m.get("tool_call_id")
+            if tid not in valid_tool_ids:
+                # Replace orphan tool message with a regular assistant message
+                cleaned.append({"role": "assistant", "content": m.get("content", "")})
+                continue
+        cleaned.append(m)
+    return cleaned
+
+
+def _run_agent_inner(new_user, history, project_dir, config, emit,
+                     permission_callback, abort_check=None, conv_id="", plan_callback=None,
+                     trace=None, balance_watch=None):
+    """Run one conversation turn.
+
+    new_user: {"content": str, "images": [{"type","data","name"}]}
+    history:  list of stored OpenAI-format messages (no system)
+    emit:     callable(event_dict)
+    permission_callback: callable(tool_name, tool_input) -> bool
+    conv_id:  会话ID，用于 checkpoint 和 staging 目录
+    plan_callback: callable(plan_data) -> bool  (for Plan tool approval)
+    balance_watch: callable(run_cost_cny) -> (stop: bool, message: str)
+                   每轮复查余额，低于阈值时返回 stop=True 让本轮停下并提醒。
+    Returns the list of new messages to append to history.
+    """
+    agent_cfg = config.get("agent", {})
+    # 用户定义的生命周期 Hooks（post_edit / on_done），由 config.hooks 提供
+    hooks_cfg = config.get("hooks", {}) or {}
+    max_turns = int(agent_cfg.get("max_turns", 50))
+    max_tokens = int(agent_cfg.get("max_tokens", 8192))
+    perm_mode = agent_cfg.get("permission_mode", "ask")
+    threshold = int(agent_cfg.get("history_compress_threshold", 20000))
+    # 单条工具输出进上下文的字符上限（超出则头尾保留、中间折叠）
+    tool_out_max = int(agent_cfg.get("tool_output_max_chars", 6000) or 6000)
+    # helper_cfg 在下方 prov_cfg/mid 确定后再选（见 token accounting id 之后）
+
+    # 本轮任务的 token 累计（用于结束后告诉用户"这一条烧了多少"）
+    turn_usage = {"prompt": 0, "completion": 0}
+    # 本轮被 AI 修改过的文件（用于结束时的自动代码审查）
+    _turn_edited_files = set()
+    # 本轮"活跃"文件（编辑过 + 最近读过），按最近使用排序。
+    # 上下文压缩时优先保护它们的工具输出，避免模型看不到自己刚写的代码。
+    _active_files = []
+    # ── 单次任务成本熔断（单位：人民币）──
+    # max_turns 只限制轮数、不限制钱。模型一旦陷入反复重试的死循环，200 轮
+    # 足够烧掉几十块，而用户全程无感知——现存的 balance_threshold 是"事前"
+    # 拦截（余额低就不让发），既挡不住单次失控，还依赖模型支持查余额。
+    # 这里按金额设上限：到 80% 先提示并让模型自己收尾，到 100% 才真正停，
+    # 避免硬掐断导致任务半途而废、用户不知道做到哪一步。
+    # 0 或留空 = 不限制（保持旧行为）。
+    _cost_cap_cny = float(agent_cfg.get("max_cost_per_run") or 0)
+    # 可变上限：用户点「继续执行」时临时翻倍（硬停会让大任务半途而废，用户只能
+    # 反复手动发「继续」，而大上下文任务几轮就又会触顶，体验很差）。
+    _cost_cap_effective = _cost_cap_cny
+    # 触顶处理：ask=弹窗问用户是否继续（默认）/ stop=直接停止（旧行为）
+    _cost_cap_action = str(agent_cfg.get("cost_cap_action") or "ask").strip().lower()
+    _run_cost_cny = 0.0
+    _cost_warned = False
+
+    # ── 余额实时监控（回调由 server.py 注入）──
+    # 签名 balance_watch(run_cost_cny) -> (stop: bool, message: str)
+    # 由 server.py 负责：取当前主模型、查（带缓存的）余额、和阈值比较、去重。
+    # loop 层不直接查余额，保持"agent 循环不依赖 billing/网络"的分层。
+    _balance_watch = balance_watch
+
+    def _touch_file(p):
+        """记录一个活跃文件，维持"最近使用"顺序并限制数量。"""
+        if not p:
+            return
+        rp = str(p).replace("\\", "/")
+        if rp in _active_files:
+            _active_files.remove(rp)
+        _active_files.append(rp)
+        # 只保留最近若干个，否则保护范围越来越大等于没保护
+        cap = int(agent_cfg.get("active_files_max", 12) or 12)
+        while len(_active_files) > cap:
+            _active_files.pop(0)
+
+    def _emit_done(text):
+        """统一收口：先报本轮用量，再发 done，保证每条回复都能看到成本。"""
+        if turn_usage["prompt"] or turn_usage["completion"]:
+            emit({"type": "turn_usage", "model_id": mid,
+                  "prompt_tokens": turn_usage["prompt"],
+                  "completion_tokens": turn_usage["completion"]})
+        emit({"type": "done", "text": text})
+        # 任务正常结束时跑用户 on_done hooks（如跑测试）
+        _run_hooks(hooks_cfg.get("on_done"), project_dir, emit, {})
+
+    def _auto_code_review():
+        """任务结束时自动对本轮修改过的文件做一次快速审查（走廉价模型）。
+
+        对标 Cursor BugBot：问题直接作为 notice 展示给用户，不依赖 AI
+        自己想起来调 CodeReview。失败静默——审查是增值项，不能阻塞主流程。
+        """
+        files = [f for f in _turn_edited_files if f]
+        if not files:
+            return
+        review_cfg = dict(config)
+        review_cfg["main"] = helper_cfg  # 审查走廉价模型，别烧旗舰
+        report_parts = []
+        for f in files[:5]:  # 一次最多审 5 个文件，避免审查本身变成长任务
+            try:
+                out, _ = toolmod.execute("CodeReview", {
+                    "scope": "file", "file": f, "depth": "quick",
+                }, {"project_dir": project_dir, "config": review_cfg, "emit": emit})
+                if out and "⚠️" not in out[:20] and "错误" not in out[:30]:
+                    report_parts.append(out)
+            except Exception as e:
+                _log(f"[自动审查] {f} 失败: {e}")
+        if report_parts:
+            joined = "\n\n".join(report_parts)
+            if len(joined) > 3000:
+                joined = joined[:3000] + "\n…（审查报告过长已截断）"
+            emit({"type": "notice", "text": "🔍 自动代码审查完成：\n" + joined})
+            _log(f"[自动审查] 已输出 {len(report_parts)} 个文件的审查结果")
+
+    # 初始化 checkpoint 和 staging 管理器（失败则跳过，不影响主流程）
+    cp_mgr = None
+    staging_mgr = None
+    if conv_id:
+        try:
+            cp_mgr = CheckpointManager(project_dir, conv_id)
+        except Exception:
+            cp_mgr = None
+        try:
+            staging_mgr = StagingManager(project_dir, conv_id)
+        except Exception:
+            staging_mgr = None
+
+    has_images = bool(new_user.get("images"))
+    vision_key = (config.get("vision") or {}).get("api_key")
+    use_vision_provider = bool(has_images and vision_key)
+    if use_vision_provider:
+        prov_cfg = config["vision"]
+    else:
+        prov_cfg = config["main"]
+
+    # ── Model routing: pick a "planning" model for complex tasks ──
+    # If config has a "planning" provider, use it for the first turn when the
+    # user's message suggests a complex multi-step task (architecture, refactor,
+    # new feature, etc.). Fall back to main model.
+    planning_cfg = config.get("planning")
+    user_text_lower = (new_user.get("content") or "").lower()
+    _COMPLEX_SIGNALS = (
+        "重构", "refactor", "新功能", "new feature", "架构", "architect",
+        "重新设计", "redesign", "全面", "overhaul", "实现", "implement",
+        "plan", "计划", "方案", "multiple files", "多文件",
+    )
+    is_complex = any(sig in user_text_lower for sig in _COMPLEX_SIGNALS)
+    if planning_cfg and is_complex and not has_images:
+        # Use planning model for the first turn, then switch to main for execution
+        prov_cfg = planning_cfg
+
+    # whether the chosen provider actually receives the image content:
+    # - the dedicated vision provider (Qwen-VL), or
+    # - Claude, which reads images natively
+    images_to_model = bool(
+        has_images
+        and (use_vision_provider or (prov_cfg or {}).get("provider") == "anthropic")
+    )
+
+    # token accounting id
+    if use_vision_provider:
+        mid = "vision"
+    elif prov_cfg is planning_cfg:
+        mid = planning_cfg.get("id") or "planning"
+    else:
+        mid = (config.get("main") or {}).get("id") or "main"
+    # DSH trace: the harness records which model actually drove this run
+    if trace:
+        trace.model_id = mid
+
+    # 压缩/总结用的廉价模型（必须在 prov_cfg/mid 确定之后再选，
+    # 否则 UnboundLocalError——这条修复来自 03:02 的线上事故）
+    helper_cfg = _pick_helper_cfg(config, prov_cfg)
+
+    system = {"role": "system", "content": context.build_system_prompt(project_dir, config)}
+    user_msg = _user_message(new_user.get("content", ""), new_user.get("images"))
+
+    # ── Auto-Context: automatically retrieve relevant code from the codebase ──
+    # Inject top-k relevant code snippets into the user message so the agent
+    # doesn't have to manually search first. Skips for very short / non-code queries.
+    auto_context = agent_cfg.get("auto_context", True)
+    auto_top_k = int(agent_cfg.get("auto_context_top_k", 6))
+    user_text = new_user.get("content", "") or ""
+    if (auto_context
+            and not has_images
+            and len(user_text.strip()) >= 10
+            and not user_text.strip().startswith('/')):
+        # Heuristic: skip if it's clearly not a code-related request
+        _skip_patterns = (
+            "你好", "hello", "hi ", "hi,", "谢谢", "thank",
+            "再见", "bye", "好的", "ok", "明白",
+        )
+        lower_text = user_text.lower().strip()
+        is_skip = any(lower_text.startswith(p) for p in _skip_patterns)
+        if not is_skip:
+            try:
+                from .codeindex import search_codebase
+                # 传入 config，自动上下文也能用上语义向量（可用时）
+                results = search_codebase(project_dir, user_text, top_k=auto_top_k,
+                                          config=config)
+                if results:
+                    # Format auto-context snippets
+                    ctx_parts = ["\n\n═══ 自动检索的相关代码 ═══"]
+                    for i, r in enumerate(results):
+                        preview = r.get('preview', '')
+                        if len(preview) > 600:
+                            preview = preview[:600] + '...'
+                        ctx_parts.append(
+                            f"\n[{i+1}] {r['path']}:{r['start_line']} "
+                            f"(相关度 {r['score']:.2f})\n{preview}"
+                        )
+                    ctx_parts.append("\n═══ 以上为自动检索结果 ═══\n")
+                    auto_ctx = "\n".join(ctx_parts)
+                    # Inject into user message content
+                    if isinstance(user_msg.get("content"), list):
+                        # Multi-modal: find the text part and append
+                        for part in user_msg["content"]:
+                            if part.get("type") == "text":
+                                part["text"] = part["text"] + auto_ctx
+                                break
+                    else:
+                        user_msg = {"role": "user", "content": user_msg["content"] + auto_ctx}
+                    emit({"type": "notice", "text": f"🔍 自动检索到 {len(results)} 段相关代码，已注入上下文"})
+            except Exception:
+                pass  # Auto-context failure should never block the main flow
+
+    # history cap to bound memory / context — LLM summarization replaces crude truncation
+    hist = list(history)
+    flat = " ".join(str(m.get("content", "")) for m in hist)
+    if _est_tokens(flat) > threshold and len(hist) > 8:
+        # Split: summarize older messages, keep recent in full
+        keep_count = min(10, len(hist))
+        old_msgs = hist[:-keep_count]
+        recent = hist[-keep_count:]
+        summary = _compress_history(old_msgs, helper_cfg, max_tokens, emit, abort_check)
+        if summary:
+            hist = [{"role": "system", "content": f"[对话历史摘要]\n{summary}"}] + recent
+            emit({"type": "notice", "text": f"（较早的 {len(old_msgs)} 条对话已自动压缩为摘要，保留最近 {keep_count} 条）"})
+        else:
+            hist = recent
+            emit({"type": "notice", "text": f"（对话历史过长，仅保留最近 {keep_count} 条）"})
+
+    messages = [system] + hist + [user_msg]
+
+    produced = [user_msg]
+    full_text = []
+
+    # Compute full tool list: built-in + MCP tools
+    all_tool_schemas = toolmod.get_all_tool_schemas(project_dir, config)
+    _log(f"开始 agent 循环，max_turns={max_turns}, max_tokens={max_tokens}, 工具数量={len(all_tool_schemas)}")
+
+    warned_deadline = False
+    # ★ 重复调用熔断状态：连续相同 (工具名+参数) 签名计数
+    rep_sig, rep_count = None, 0
+    for turn in range(max_turns):
+        # ★ 软截止期（soft deadline）：剩余轮次 ≤3 时注入"立即总结"指令，强制模型收敛到
+        #   最终回答，而不是无限探索直到撞硬上限、以没有任何总结告终。业界标准做法。
+        remaining = max_turns - turn
+        if not warned_deadline and remaining <= 3:
+            warned_deadline = True
+            _log(f"剩余轮次仅 {remaining}，注入软截止期指令要求立即总结")
+            messages.append({"role": "user", "content":
+                f"【系统提醒】执行轮次即将用尽（仅剩 {remaining} 轮）。请立即停止探索和读文件，"
+                "基于已收集到的信息直接输出最终中文总结：做了什么、关键发现、结论与建议。"
+                "不要再调用任何工具，这一轮就必须给出完整回答。"})
+            emit({"type": "notice", "text": "⏳ 执行轮次即将用尽，已要求 AI 立即总结回答"})
+        _log(f"=== 第 {turn+1} 轮开始 ===")
+        if abort_check and abort_check():
+            _log("检测到中止信号，返回")
+            if trace:
+                trace.set_status("aborted")
+            emit({"type": "aborted"})
+            return produced
+        msgs = _sanitize(messages, images_to_model)
+        text_buf = []
+        tool_calls = None
+        got_tool = False
+        turn_finish_reason = None
+        _log(f"调用模型，消息数={len(msgs)}")
+        t0 = time.time()
+        # providers.chat 已统一分派 anthropic / openai-compatible（含模型降级），
+        # 不再需要在这里按 provider 分支。
+        stream = providers.chat(prov_cfg, msgs, tools=all_tool_schemas,
+                                max_tokens=max_tokens)
+        stream_aborted = False
+        text_count = 0
+        call_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        for ev in stream:
+            # abort_check 在单个 turn 内也可能变为 True（用户点了停止）。
+            # 必须在流式迭代途中检查，否则只能等整轮生成完才生效，
+            # 既浪费额度，又会把"已停止"的完整回复写回历史。
+            if abort_check and abort_check():
+                stream_aborted = True
+                break
+            if ev["type"] == "text":
+                text_buf.append(ev["text"])
+                full_text.append(ev["text"])
+                text_count += 1
+                emit({"type": "text", "text": ev["text"]})
+            elif ev["type"] == "thinking":
+                emit({"type": "thinking", "text": ev["text"]})
+            elif ev["type"] == "tool_calls":
+                tool_calls = ev["calls"]
+                got_tool = True
+                _log(f"收到工具调用: {[c['function']['name'] for c in tool_calls]}")
+            elif ev["type"] == "error":
+                _log(f"模型错误: {ev['message']}")
+                emit({"type": "error", "message": ev["message"]})
+                if trace:
+                    trace.set_status("error")
+                return produced
+            elif ev["type"] == "usage":
+                _u = ev.get("usage", {}) or {}
+                turn_usage["prompt"] += int(_u.get("prompt_tokens", 0) or 0)
+                turn_usage["completion"] += int(_u.get("completion_tokens", 0) or 0)
+                call_usage["prompt_tokens"] += int(_u.get("prompt_tokens", 0) or 0)
+                call_usage["completion_tokens"] += int(_u.get("completion_tokens", 0) or 0)
+                emit({"type": "usage", "model_id": mid, "usage": _u})
+            elif ev["type"] == "notice":
+                # providers 层产生的提示（如降级到备用模型）原样转给前端
+                emit({"type": "notice", "text": ev.get("text", "")})
+            elif ev["type"] == "model_switched":
+                # 主模型失败后已降级：后续 usage / trace 按备用模型记账，价格才不会算错
+                if ev.get("id"):
+                    mid = ev["id"]
+                    _log(f"模型已降级到备用模型: {ev.get('id')} ({ev.get('model')})")
+            elif ev["type"] == "done":
+                # 记录 finish_reason 用于检测是否被截断
+                turn_finish_reason = ev.get("finish_reason")
+                _log(f"流式结束，finish_reason={turn_finish_reason}, 文本块数={text_count}, 耗时={time.time()-t0:.1f}s")
+                pass
+        # ── DSH trace: record this model call (tokens / cost / latency) ──
+        if trace:
+            trace.record_model_call(
+                mid, call_usage["prompt_tokens"], call_usage["completion_tokens"],
+                time.time() - t0, turn_finish_reason,
+            )
+
+        # ── 成本熔断：本轮花了多少人民币，累计后与上限比较 ──
+        if _cost_cap_effective > 0:
+            _run_cost_cny += harness.call_cost_cny(
+                config, mid, call_usage["prompt_tokens"], call_usage["completion_tokens"])
+            if _run_cost_cny >= _cost_cap_effective:
+                _log(f"达到单次任务成本上限 ¥{_cost_cap_effective:.2f}"
+                     f"（已花费 ¥{_run_cost_cny:.2f}）")
+                # 无人值守模式：绝不能停（用户睡觉去了，没人点"继续"，
+                # 停了等于任务白跑一半）。只发一条通知说明已超上限，然后继续跑；
+                # 真正的刹车交给余额阈值（见 server.py 的余额监控），
+                # 因为"钱花超了"相对"钱花光了"是更温和的风险。
+                if perm_mode == "unattended":
+                    _log("无人值守模式：成本超上限不中断，继续执行（由余额阈值兜底）")
+                    emit({"type": "notice", "text":
+                          f"💰 本次任务已花费约 ¥{_run_cost_cny:.2f}，超过成本上限 "
+                          f"¥{_cost_cap_effective:.2f}。无人值守模式下不会中断任务，"
+                          f"继续执行；余额低于阈值时会自动停下并提醒你。"})
+                    # 把上限翻倍，避免每轮都重复发这条通知刷屏
+                    _cost_cap_effective = _run_cost_cny * 2
+                else:
+                    # 默认「问用户是否继续」，而不是直接硬停。
+                    # 硬停的问题：长任务被截断、用户还得手动发「继续」，而大上下文任务
+                    # 重新开跑几轮就又会触顶，表现为"说了继续又被截断"。改为弹窗询问，
+                    # 用户批准则把上限翻倍后继续（越来越少打扰），拒绝才收尾停止。
+                    _approved = False
+                    _can_ask = (_cost_cap_action != "stop") and (permission_callback is not None)
+                    _next_cap = _cost_cap_effective * 2
+                    if _can_ask:
+                        _reason = (
+                            f"本次任务已花费约 ¥{_run_cost_cny:.2f}，达到成本上限 "
+                            f"¥{_cost_cap_effective:.2f}。点「继续执行」将把上限临时提高到 "
+                            f"¥{_next_cap:.2f} 并接着做；点「停止并总结」则现在收尾。")
+                        try:
+                            _approved = bool(permission_callback(
+                                "__cost_cap__",
+                                {"已花费": f"¥{_run_cost_cny:.2f}",
+                                 "当前上限": f"¥{_cost_cap_effective:.2f}",
+                                 "继续后上限": f"¥{_next_cap:.2f}"},
+                                _reason, True))
+                        except TypeError:
+                            # 兼容旧的两参回调
+                            _approved = bool(permission_callback("__cost_cap__", {}))
+                    if _approved:
+                        _cost_cap_effective = _next_cap
+                        _cost_warned = False
+                        _log(f"用户批准继续，成本上限临时提高到 ¥{_cost_cap_effective:.2f}")
+                        emit({"type": "notice", "text":
+                              f"✅ 已批准继续。本次任务成本上限临时提高到 "
+                              f"¥{_cost_cap_effective:.2f}，接着执行剩余工作。"})
+                        # 不 return，继续本轮循环（下方照常执行工具/进入下一轮）
+                    else:
+                        _log("成本上限未获批准（或无法询问用户），停止执行")
+                        emit({"type": "notice", "text":
+                              f"⛔ 本次任务成本已达上限 ¥{_cost_cap_effective:.2f}"
+                              f"（实际花费约 ¥{_run_cost_cny:.2f}），已停止继续执行。"
+                              f"已完成的部分都保留了；需要接着做请发送「继续」，"
+                              f"或到设置里调高 agent.max_cost_per_run。"})
+                        if trace:
+                            trace.set_status("cost_capped")
+                        summary = _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check)
+                        if not summary:
+                            summary = _summarize_tools(produced)
+                            emit({"type": "text", "text": summary})
+                        else:
+                            produced.append({"role": "assistant", "content": summary})
+                        _emit_done(summary)
+                        return produced
+            if not _cost_warned and _run_cost_cny >= _cost_cap_effective * 0.8:
+                _cost_warned = True
+                _log(f"成本达到上限 80%（¥{_run_cost_cny:.2f} / ¥{_cost_cap_effective:.2f}）")
+                # 只做信息提示，不再"注入收尾指令逼模型立刻下结论"——
+                # 那等于在 80% 就悄悄把任务截断，用户没被问过、任务也没做完，
+                # 正是用户抱怨的点。真正的刹车改由 100% 的弹窗询问来做。
+                emit({"type": "notice", "text":
+                      f"⚠️ 本次任务已花费约 ¥{_run_cost_cny:.2f}，"
+                      f"接近成本上限 ¥{_cost_cap_effective:.2f}；到上限时会询问你是否继续。"})
+
+        # ── 余额实时监控：低于用户设的阈值就停下本任务并提醒充值 ──
+        # 以前只在一句话"发送前"查一次余额，任务一旦跑起来就没人管了，
+        # 可能出现"挂机跑一夜把余额烧穿"。这里每轮（内部有 20s 缓存+节流）复查一次，
+        # 跨过阈值时停任务、发一次提醒；同一个阈值区间内不重复提醒，
+        # 避免"一直警告、一直截断"。充值回到阈值以上后自然恢复。
+        if _balance_watch is not None:
+            _bal_stop, _bal_msg = _balance_watch(_run_cost_cny)
+            if _bal_stop:
+                _log(f"余额低于阈值，停止任务：{_bal_msg}")
+                emit({"type": "notice", "text": _bal_msg})
+                if trace:
+                    trace.set_status("balance_low")
+                _bsum = _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check)
+                if not _bsum:
+                    _bsum = _summarize_tools(produced)
+                    emit({"type": "text", "text": _bsum})
+                else:
+                    produced.append({"role": "assistant", "content": _bsum})
+                _emit_done(_bsum)
+                return produced
+        if stream_aborted:
+            # 立即释放底层 HTTP 连接，避免后端继续空跑
+            try:
+                stream.close()
+            except Exception:
+                pass
+            # 把已流式输出的 partial 文本写回历史，否则"停止后重开会话"
+            # 会看不到刚才生成的内容（此时通常还没有工具调用，可安全保存）
+            partial = "".join(text_buf)
+            if partial and not (got_tool and tool_calls):
+                produced.append({"role": "assistant", "content": partial})
+            if trace:
+                trace.set_status("aborted")
+            emit({"type": "aborted"})
+            return produced
+        assistant_content = "".join(text_buf)
+        if got_tool and tool_calls:
+            # ★ 叙述切分标记：这一轮说的话到此为止，紧接着要执行下面这些工具。
+            # 前端靠它把「说明一句 → 跟着这次动作」交错排布；没有这个标记，
+            # 前端拿到的正文只是各轮首尾相接的一整块，只能把所有工具堆到最后。
+            emit({"type": "narr_break", "tool_ids": [c["id"] for c in tool_calls]})
+            asst = {
+                "role": "assistant",
+                "content": assistant_content,
+                "tool_calls": [
+                    {"id": c["id"], "type": "function",
+                     "function": {"name": c["function"]["name"],
+                                  "arguments": c["function"]["arguments"]}}
+                    for c in tool_calls
+                ],
+            }
+            messages.append(asst)
+            produced.append(asst)
+            # ── 只读工具并发预取（互不依赖，可同时跑）──
+            # 只"执行"，不碰 messages / 不发状态事件；下面主循环照常按原顺序消费。
+            prefetched = prefetch_readonly_tools(
+                tool_calls,
+                {
+                    "project_dir": project_dir,
+                    "config": config,
+                    "emit": emit,
+                    "abort_check": abort_check,
+                    "plan_callback": plan_callback,
+                },
+                enabled=bool(agent_cfg.get("parallel_read_tools", True)),
+            )
+            # ══════════════════════════════════════════════════════
+            # 预扫描：解析参数 / 权限判定 / 快照 / checkpoint
+            # ──────────────────────────────────────────────────────
+            # 这几步都不修改被编辑的源文件（checkpoint 只是备份），先串行做完再
+            # 并发写入。并发写必须如此：若沿用"边执行边快照"，第二个 Edit 拍到
+            # 的会是第一个 Edit 改后的内容，diff 直接少算一整段改动。
+            # ══════════════════════════════════════════════════════
+            _prep = {}
+            for c in tool_calls:
+                nm = c["function"]["name"]
+                try:
+                    ag = json.loads(c["function"]["arguments"] or "{}")
+                except Exception as e:
+                    _log(f"工具参数 JSON 解析失败: {e}, 工具名={nm}, 参数字符串={c['function']['arguments'][:200]}")
+                    ag = {}
+                    if emit:
+                        emit({"type": "notice", "text": f"⚠️ 工具 '{nm}' 的参数 JSON 格式不正确: {e}\n参数已被重置为空字典，工具可能会产生意外结果。"})
+                _prep[c["id"]] = {"name": nm, "args": ag,
+                                  "cat": toolmod.get_tool_category(nm)}
+
+            # 权限判定（纯计算，无副作用）
+            for c in tool_calls:
+                ent = _prep[c["id"]]
+                nm, ag, ct = ent["name"], ent["args"], ent["cat"]
+                need_confirm, confirm_reason, force_confirm = _needs_confirm(
+                    nm, ag, ct, perm_mode,
+                    always_confirm=bool(agent_cfg.get("confirm_destructive", True)),
+                )
+                ent["allowed"] = True
+                if need_confirm:
+                    if perm_mode == "unattended" and force_confirm:
+                        # 无人值守 + 安全兜底：这里 reason 说明是"删盘/格式化"级别，
+                        # 弹窗也没人点，直接拒绝并把原因喂给模型让它换方法。
+                        ent["allowed"] = False
+                        ent["deny_reason"] = confirm_reason
+                        if emit:
+                            emit({"type": "notice", "text":
+                                  f"🛡️ 无人值守模式已拦截一个高危操作（{confirm_reason}）。"
+                                  f"这类操作没有回滚余地，不会自动执行。"})
+                    elif permission_callback is None:
+                        # 没有确认通道时，破坏性操作一律拒绝，绝不能悄悄执行
+                        ent["allowed"] = False
+                    else:
+                        try:
+                            ent["allowed"] = permission_callback(nm, ag, confirm_reason, force_confirm)
+                        except TypeError:
+                            # 兼容只接受 (name, args) 的旧回调
+                            ent["allowed"] = permission_callback(nm, ag)
+
+            # 快照 + checkpoint（必须在任何写入之前）
+            for c in tool_calls:
+                ent = _prep[c["id"]]
+                ent.setdefault("pre_contents", {})
+                ent.setdefault("cp_id", None)
+                if not ent["allowed"]:
+                    continue
+                nm, ag, ct = ent["name"], ent["args"], ent["cat"]
+                # ★ 执行前快照原文件内容（用于 diff 计算）。
+                #   必须在工具执行【前】读盘，否则 create_diff 拿到的
+                #   "原文"就是新内容，diff 永远是 +0 -0。
+                if nm in ("Edit", "Write", "MultiEdit"):
+                    _pfp = os.path.join(project_dir, ag.get("path", ""))
+                    try:
+                        if os.path.isfile(_pfp):
+                            with open(_pfp, "r", encoding="utf-8", errors="replace") as _pf:
+                                ent["pre_contents"][_pfp] = _pf.read()
+                        else:
+                            ent["pre_contents"][_pfp] = ""  # 新文件
+                    except Exception:
+                        pass
+
+                # ---- write/exec 类工具：执行前创建 checkpoint ----
+                if ct in ("write", "exec") and cp_mgr:
+                    files_to_backup = []
+                    if nm in ("Edit", "Write", "MultiEdit"):
+                        fp = os.path.join(project_dir, ag.get("path", ""))
+                        if os.path.isfile(fp):
+                            files_to_backup.append(fp)
+                    elif nm == "DeleteFile":
+                        # 修复：DeleteFile 也属于 write 类，需要备份即将被删除的文件
+                        for p in (ag.get("paths") or []):
+                            fp = os.path.join(project_dir, p)
+                            if os.path.isfile(fp):
+                                files_to_backup.append(fp)
+                    if files_to_backup:
+                        _label = f"{nm}: {ag.get('path', '') or (ag.get('paths') or [''])[0]}"
+                        ent["cp_id"] = cp_mgr.create(
+                            files_to_backup,
+                            label=_label,
+                            turn_index=turn,
+                            tool_call_id=c["id"],
+                        )
+                        emit({"type": "checkpoint_created", "checkpoint_id": ent["cp_id"], "label": _label})
+
+            # ── 并发执行互不冲突的写操作 / SubAgent ──
+            # 结果统一收进 _par_res，主循环仍按 tool_calls 原顺序消费，
+            # 所以回填给模型的顺序与串行时完全一致。
+            _par_res = {}
+            _pw_ids = _plan_parallel_writes(
+                tool_calls, _prep, agent_cfg,
+                enabled=bool(agent_cfg.get("parallel_write_tools", True)),
+            )
+            if _pw_ids:
+                _par_res.update(execute_tools_parallel(
+                    [(tid, _prep[tid]["name"], _prep[tid]["args"]) for tid in _pw_ids],
+                    {
+                        "project_dir": project_dir,
+                        "config": config,
+                        "emit": emit,
+                        "abort_check": abort_check,
+                        "plan_callback": plan_callback,
+                    },
+                    max_workers=int(agent_cfg.get("parallel_write_max_workers", 4) or 4),
+                ))
+            # SubAgent 各自跑一个完整 mini loop（最多 5/12/25 轮），串行时一轮里
+            # 派 3 个子任务就要等 3 倍时间；它们上下文独立，天然可并行。
+            _ps_ids = _plan_parallel_subagents(
+                tool_calls, _prep, agent_cfg,
+                enabled=bool(agent_cfg.get("parallel_subagents", True)),
+            )
+            if _ps_ids:
+                _par_res.update(execute_tools_parallel(
+                    [(tid, _prep[tid]["name"], _prep[tid]["args"]) for tid in _ps_ids],
+                    {
+                        "project_dir": project_dir,
+                        "config": config,
+                        "emit": emit,
+                        "abort_check": abort_check,
+                        "plan_callback": plan_callback,
+                    },
+                    max_workers=int(agent_cfg.get("parallel_subagents_max_workers", 4) or 4),
+                ))
+
+            for c in tool_calls:
+                name = c["function"]["name"]
+                args = _prep[c["id"]]["args"]
+                _log(f"执行工具: {name}, 参数长度={len(c['function']['arguments'])}")
+                emit({"type": "tool", "name": name, "input": args, "status": "running", "tool_id": c["id"]})
+                # DSH trace: time this tool call end-to-end
+                t_tool = time.time()
+                tool_status = "done"
+                tool_err = None
+                cat = _prep[c["id"]]["cat"]
+                allowed = _prep[c["id"]]["allowed"]
+                pre_contents = _prep[c["id"]]["pre_contents"]
+                cp_id = _prep[c["id"]]["cp_id"]
+                if not allowed:
+                    _why = _prep[c["id"]].get("deny_reason")
+                    if _why:
+                        # 无人值守下的安全兜底：说清"为什么没执行"，并明确要求换方法，
+                        # 否则模型会以为用户只是暂时拒绝，下一轮原样再试。
+                        out = (f"[操作被安全策略拦截] 原因：{_why}。\n"
+                               f"这不是用户拒绝了你的方案，而是该操作没有回滚余地，"
+                               f"系统不允许自动执行。请换用影响范围更小的方式达成目标"
+                               f"（例如只处理项目内的具体文件/目录，而不是整个盘或用户目录），"
+                               f"不要原样重复这次调用。")
+                    else:
+                        out = "[用户拒绝了该操作]"
+                    imgs = []
+                    tool_status = "denied"
+                    emit({"type": "tool", "name": name, "status": "denied", "output": out, "tool_id": c["id"]})
+                else:
+                    if c["id"] in _par_res:
+                        # 并发执行（写操作 / SubAgent）已在上面的线程池里跑完，这里直接取结果
+                        out, imgs, _ok = _par_res[c["id"]]
+                        if not _ok:
+                            tool_status = "error"
+                            tool_err = out
+                            emit({"type": "tool", "name": name, "status": "error",
+                                  "output": out, "tool_id": c["id"]})
+                            emit({"type": "notice",
+                                  "text": f"⚠️ 工具 {name} 执行出错：{_friendly_error(Exception(out))}。已把错误交给 AI，它会尝试换一种方法。"})
+                    elif c["id"] in prefetched:
+                        out, imgs = prefetched[c["id"]]
+                    else:
+                        # ★ 工具执行异常兜底：以前这里没有 try，工具一崩整个 run_agent
+                        #   就向上抛，上层只发一句原始异常就结束——用户看到的就是
+                        #   "AI 突然停了啥也不说"。现在：错误转成工具输出交给 AI 让它自愈，
+                        #   同时用中文人话通知用户发生了什么。
+                        try:
+                            out, imgs = toolmod.execute(name, args, {
+                                "project_dir": project_dir,
+                                "config": config,
+                                "emit": emit,
+                                "abort_check": abort_check,
+                                "tool_id": c["id"],
+                                "plan_callback": plan_callback,
+                            })
+                        except Exception as te:
+                            out = _tool_error_text(name, te)
+                            imgs = []
+                            tool_status = "error"
+                            tool_err = str(te)
+                            _log(f"工具 {name} 抛异常: {type(te).__name__}: {te}")
+                            emit({"type": "tool", "name": name, "status": "error",
+                                  "output": f"{type(te).__name__}: {te}", "tool_id": c["id"]})
+                            emit({"type": "notice",
+                                  "text": f"⚠️ 工具 {name} 执行出错：{_friendly_error(te)}。已把错误交给 AI，它会尝试换一种方法。"})
+
+                    # ---- 记录活跃文件（编辑 / 读取都算，供上下文压缩保护）----
+                    if name not in ("Bash", "WebSearch", "WebFetch", "ImageGen", "TodoWrite"):
+                        for _k in ("path", "file"):
+                            if args.get(_k):
+                                _touch_file(args[_k])
+                        for _p in (args.get("paths") or []):
+                            _touch_file(_p)
+
+                    # ---- write 类工具：记录被修改的文件（供结束时的自动审查）----
+                    if cat == "write":
+                        for _k in ("path", "file"):
+                            if args.get(_k):
+                                _turn_edited_files.add(str(args[_k]).replace("\\", "/"))
+                        for _p in (args.get("paths") or []):
+                            _turn_edited_files.add(str(_p).replace("\\", "/"))
+
+                    # ---- write 类工具：执行后创建 staging diff（不自动 accept，等用户审查）----
+                    if cat == "write" and staging_mgr:
+                        fp = os.path.join(project_dir, args.get("path", ""), )
+                        rel = args.get("path", "")
+                        if os.path.isfile(fp):
+                            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                                new_content = f.read()
+                            # original_content：执行前快照（关键，否则 diff 恒为 0）
+                            diff_id, diff_meta = staging_mgr.create_diff(
+                                fp, new_content,
+                                tool_call_id=c["id"],
+                                label=f"{name}: {rel}",
+                                kind=name.lower(),
+                                original_content=pre_contents.get(fp),
+                            )
+                            if diff_id:
+                                stats = diff_meta.get("stats", {})
+                                adds = stats.get("additions", 0)
+                                dels = stats.get("deletions", 0)
+                                # 跳过 0 行变更的无意义 diff
+                                if adds == 0 and dels == 0:
+                                    _log(f"跳过 0 行变更的 diff: {rel}")
+                                    staging_mgr.reject(diff_id)
+                                else:
+                                    # 不自动 accept，保持 pending 状态等用户审查
+                                    emit({"type": "diff_ready", "diff_id": diff_id, "diff": diff_meta, "checkpoint_id": cp_id})
+                                    emit({"type": "notice", "text": f"📝 {rel} 有 {adds} 处新增、{dels} 处删除，请在右侧 Diff 面板审查"})
+
+                    # ---- write 类工具：执行后自动 lint 检查 ----
+                    if cat == "write":
+                        fp = os.path.join(project_dir, args.get("path", ""))
+                        rel = args.get("path", "")
+                        if os.path.isfile(fp):
+                            lint_errors = _lint_file(fp)
+                            if lint_errors:
+                                emit({"type": "lint_errors", "path": rel, "errors": lint_errors})
+                                emit({"type": "notice", "text": f"⚠️ {rel} 检测到 {len(lint_errors)} 个语法错误，AI 将尝试自动修复"})
+                                # 将 lint 错误附加到工具输出中，让 Agent 知道并修复
+                                lint_note = (
+                                    f"\n\n[LINT ERROR] 检测到 {len(lint_errors)} 个语法错误：\n"
+                                    + "\n".join(
+                                        f"  - {e['message']}" for e in lint_errors[:5]
+                                    )
+                                    + "\n请立即修复这些错误，修复后再继续。"
+                                )
+                                out = out + lint_note
+
+                    # ---- write 类工具：执行后跑用户 post_edit hooks ----
+                    if cat == "write":
+                        _fp = os.path.join(project_dir, args.get("path", ""))
+                        if os.path.isfile(_fp):
+                            _run_hooks(hooks_cfg.get("post_edit"), project_dir, emit,
+                                       {"file": args.get("path", "")})
+
+                    # ★ 重复调用熔断：同一 (工具+参数) 连续出现 ≥3 次 → 截断输出并强制要求换策略。
+                    #   实测案例：模型用同一条失败的 PowerShell 命令连续重试 8 轮，每轮塞 8KB 相同
+                    #   错误进上下文，白烧大量 token。熔断后第 3 次起输出被截短 + 附带换方法指令。
+                    try:
+                        rep_sig_new = name + "::" + json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)[:500]
+                    except Exception:
+                        rep_sig_new = name + "::?"
+                    if rep_sig_new == rep_sig:
+                        rep_count += 1
+                    else:
+                        rep_sig, rep_count = rep_sig_new, 1
+                    if rep_count >= 3:
+                        out = (out or "")[:300] + (
+                            f"\n\n⛔ [系统熔断] 这是你第 {rep_count} 次提交完全相同的工具调用，结果与之前完全一致，"
+                            "继续重复没有任何意义。必须立即改变策略：\n"
+                            "1. 读取文件改用 Read 工具（原生支持 offset/limit 分页，一次可读 2000 行，"
+                            "无需 PowerShell 切片）；\n"
+                            "2. 命令报错请修正参数后重试；\n"
+                            "3. 若信息已足够，直接输出最终中文总结。")
+                        _log(f"重复调用熔断触发: {name} x{rep_count}")
+                        emit({"type": "notice", "text": f"⛔ AI 已连续 {rep_count} 次重复同一操作，系统已熔断并要求其更换方法"})
+
+                    out_display = out if out else "[无输出]"
+                    _log(f"工具 {name} 执行完成，输出长度={len(out_display) if out else 0}")
+                    emit({"type": "tool", "name": name, "status": "done", "output": out_display[:6000], "tool_id": c["id"]})
+                    if trace:
+                        trace.record_tool_call(name, tool_status, time.time() - t_tool, tool_err)
+                    # 自动捕获错误经验
+                    if name == "Bash" and out:
+                        error_patterns = ["EADDRINUSE", "EPERM", "EACCES", "Cannot find module",
+                                          "Error:", "FATAL", "TypeError", "command not found",
+                                          "Permission denied", "超时"]
+                        for pat in error_patterns:
+                            if pat.lower() in out.lower():
+                                try:
+                                    mem.increment_error_count(project_dir, f"{pat}: {out[:200]}")
+                                except Exception:
+                                    pass
+                                break
+                out_ctx = truncate_tool_output(out, tool_out_max)
+                messages.append({"role": "tool", "tool_call_id": c["id"], "content": out_ctx})
+                produced.append({"role": "tool", "tool_call_id": c["id"], "content": out_ctx})
+            # ── 上下文预算控制（每轮执行后检查，防止输入量三角形累积）──
+            budget_action = enforce_context_budget(
+                messages, agent_cfg, emit,
+                prov_cfg=helper_cfg,
+                compress_fn=_compress_history,
+                abort_check=abort_check,
+                # 活跃文件（最近编辑/读取）的工具输出优先保留
+                active_files=list(_active_files) + list(_turn_edited_files),
+            )
+            if trace and budget_action:
+                trace.record_budget_action(budget_action)
+            continue  # next turn to let model use tool results
+        else:
+            asst = {"role": "assistant", "content": assistant_content}
+            messages.append(asst)
+            produced.append(asst)
+            # ★ 模型只生成文本没调用工具：若文本很短且像"准备做"的空谈（而非已完成的工作总结），
+            #   追加一条执行提示让模型实际调用工具，而不是只描述打算做什么（业界称 "Promise Without Tools" 反模式）。
+            #   长度阈值(<300)避免误伤正常的长回答（长回答里出现"让我/我来"通常是解释性文字）。
+            #   turn 每次循环自增，因此即便模型反复空谈也最多被纠正 max_turns 次，不会死循环。
+            #   软截止期已注入后不再触发（此时要的是总结，不是工具调用）。
+            if assistant_content and len(assistant_content) < 300 and not warned_deadline:
+                _PROMISE_PATTERNS = (
+                    "let me", "i'll", "i will", "i should", "i'm going to",
+                    "让我", "我来", "我将", "我准备", "我将要",
+                    "开始探索", "开始分析", "先看", "首先",
+                )
+                text_lower = assistant_content.lower()
+                looks_like_promise = any(p in text_lower for p in _PROMISE_PATTERNS)
+                if looks_like_promise:
+                    _log("检测到空谈式回复（无工具调用），追加执行提示让模型实际调用工具")
+                    messages.append({"role": "user", "content":
+                        "请直接使用工具执行上述操作，不要只描述你打算做什么。"
+                        "用 SearchCodebase/Glob/Grep/Read 等工具实际探索代码并给出分析结果。"})
+                    continue  # 让模型重新生成，这次应该会调用工具
+            if not assistant_content:
+                _log("助手内容为空，尝试生成总结")
+                summary = _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check)
+                if not summary:
+                    summary = _summarize_tools(produced)
+                    emit({"type": "text", "text": summary})
+                else:
+                    produced.append({"role": "assistant", "content": summary})
+                _emit_done(summary)
+            else:
+                _log(f"本轮无工具调用，直接返回文本回答，长度={len(assistant_content)}")
+                # 如果输出被 token 上限截断，提示用户
+                if turn_finish_reason == "length":
+                    emit({"type": "notice", "text": "⚠️ 回答已达到输出长度上限，内容可能被截断。你可以发送「继续」让 AI 接着说。"})
+                # ★ 正常退出时自动完成所有未完成任务：模型返回文字=认为工作做完，
+                #   但 LLM 经常忘记调 TaskUpdate 标记完成。这里兜底同步。
+                try:
+                    store = getattr(toolmod, '_TODO_STORE', [])
+                    if store:
+                        changed = False
+                        for t in store:
+                            if t.get("status") in ("in_progress", "pending"):
+                                t["status"] = "completed"
+                                changed = True
+                        if changed:
+                            emit({"type": "todo_update", "todos": list(store)})
+                            _log(f"自动完成 {sum(1 for t in store if t.get('status')=='completed')}/{len(store)} 个任务")
+                except Exception:
+                    pass
+                # ── 自动代码审查（对标 Cursor BugBot）：本轮有文件修改时，
+                #    任务结束自动跑一次 quick 审查，问题直接作为提醒展示给用户，
+                #    不依赖 AI 自己想起来调 CodeReview。config 可关。
+                try:
+                    if agent_cfg.get("auto_code_review", True) and _turn_edited_files:
+                        _auto_code_review()
+                except Exception as e:
+                    _log(f"自动代码审查失败（不影响主流程）: {e}")
+                _emit_done(assistant_content)
+            return produced
+    _log(f"达到最大轮次 {max_turns}，结束循环")
+    # ★ 自动标记未完成任务为中断状态，让用户看到哪些没做完
+    try:
+        pending_tasks = getattr(toolmod, '_TODO_STORE', [])
+        if pending_tasks:
+            changed = False
+            for t in pending_tasks:
+                if t.get("status") in ("in_progress", "pending"):
+                    t["status"] = "pending"
+                    t["_interrupted"] = True
+                    changed = True
+            if changed:
+                emit({"type": "todo_update", "todos": list(pending_tasks)})
+    except Exception:
+        pass  # never block the main flow
+    final_text = "".join(full_text)
+    if not final_text:
+        final_text = _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check)
+        if final_text:
+            produced.append({"role": "assistant", "content": final_text})
+        else:
+            final_text = _summarize_tools(produced)
+            emit({"type": "text", "text": final_text})
+    # 达到最大轮次时提示用户
+    emit({"type": "notice", "text": f"⚠️ 已达到最大执行轮次（{max_turns} 轮），任务可能未完成。你可以发送「继续」让 AI 接着完成剩余工作。"})
+    # 如果最后一轮被截断，也提示
+    if len(produced) > 0 and turn_finish_reason == "length":
+        emit({"type": "notice", "text": "⚠️ 回答已达到输出长度上限，内容可能被截断。你可以发送「继续」让 AI 接着说。"})
+    _emit_done(final_text)
+    return produced
+
+
+def _run_hooks(hooks, project_dir, emit, ctx):
+    """Run user-defined lifecycle hooks (shell commands) at agent boundaries.
+
+    Hooks are opt-in and explicitly configured under ``config.hooks``. They are
+    strictly non-fatal: any error, timeout, or non-zero exit becomes a notice and
+    never blocks or breaks the main agent flow. ``ctx`` carries context such as the
+    edited file path so hook commands can reference it via env if they wish.
+    """
+    if not hooks:
+        return
+    import subprocess as _sp
+    for h in hooks:
+        if not isinstance(h, dict):
+            continue
+        cmd = h.get("run")
+        if not cmd:
+            continue
+        name = h.get("name") or cmd
+        timeout = int(h.get("timeout", 30))
+        try:
+            _log(f"[hooks] running {name}: {cmd}")
+            r = _sp.run(cmd, shell=True, cwd=project_dir, capture_output=True,
+                        text=True, timeout=timeout, encoding="utf-8", errors="replace")
+            out = (r.stdout or "").strip()[:1500]
+            if r.returncode == 0:
+                emit({"type": "notice", "text": f"🪝 Hook「{name}」完成" + (f"：{out}" if out else "")})
+            else:
+                emit({"type": "notice", "text": f"⚠️ Hook「{name}」返回非零 {r.returncode}：{(r.stderr or '').strip()[:300]}"})
+        except _sp.TimeoutExpired:
+            emit({"type": "notice", "text": f"⚠️ Hook「{name}」超时（>{timeout}s），已跳过"})
+        except Exception as e:
+            emit({"type": "notice", "text": f"⚠️ Hook「{name}」执行异常：{_friendly_error(e)}"})
+
+
+def run_agent(new_user, history, project_dir, config, emit,
+              permission_callback, abort_check=None, conv_id="", plan_callback=None,
+              balance_watch=None):
+    """Public entry — wraps the inner loop with a DSH-style run trace.
+
+    This is the "Harness" in the DSH formula ``Agent = Model + Harness``:
+    it creates a :class:`TraceRecorder`, runs the inner agent loop, and always
+    persists the trajectory in a ``finally`` block so that **every** run —
+    completed, aborted, or errored — is traceable ("Every run is traceable").
+    """
+    run_id = uuid.uuid4().hex[:12]
+    user_text = (new_user or {}).get("content", "")
+    trace = harness.TraceRecorder(conv_id, config, user_text=user_text, run_id=run_id)
+    try:
+        produced = _run_agent_inner(
+            new_user, history, project_dir, config, emit,
+            permission_callback, abort_check=abort_check, conv_id=conv_id,
+            plan_callback=plan_callback, trace=trace, balance_watch=balance_watch,
+        )
+        if trace.status == "running":
+            trace.set_status("done")
+        return produced
+    except Exception:
+        trace.set_status("error")
+        raise
+    finally:
+        try:
+            trace.finish()
+        except Exception:
+            pass
+

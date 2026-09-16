@@ -1,0 +1,163 @@
+/* ===== DSH Trace 运行轨迹面板（Every run is traceable） ===== */
+.trace-box { max-width: 920px; width: 92vw; }
+
+.trace-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 6px;
+}
+
+.trace-layout {
+  display: flex;
+  gap: 14px;
+  align-items: stretch;
+  min-height: 420px;
+}
+
+.trace-list-col {
+  width: 280px;
+  flex: 0 0 280px;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  padding-right: 12px;
+}
+
+.trace-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 8px;
+}
+
+.trace-list {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trace-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  background: var(--panel);
+  transition: border-color .15s, background .15s;
+}
+.trace-item:hover { border-color: var(--primary); }
+.trace-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.trace-run-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--text);
+}
+.trace-item-meta {
+  font-size: 11px;
+  color: var(--muted);
+  margin: 2px 0 4px;
+}
+.trace-item-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.trace-err-badge { color: var(--danger); font-weight: 600; }
+
+.trace-detail-col {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+}
+
+.trace-status {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+.trace-status.tr-ok { background: #e7f7ec; color: #1a9e4b; }
+.trace-status.tr-err { background: #ffeaea; color: #d23f3f; }
+.trace-status.tr-abort { background: #fff3e0; color: #e08600; }
+.trace-status.tr-deny { background: #eef0f3; color: #8a9099; }
+[data-theme="dark"] .trace-status.tr-ok { background: #143324; color: #4ad07e; }
+[data-theme="dark"] .trace-status.tr-err { background: #3a1c1c; color: #ff6b6b; }
+[data-theme="dark"] .trace-status.tr-abort { background: #3a2c14; color: #ffb454; }
+[data-theme="dark"] .trace-status.tr-deny { background: #2a2f37; color: #c9ced6; }
+
+.tr-detail-head {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: var(--panel);
+}
+.tr-dh-row {
+  display: flex;
+  gap: 10px;
+  font-size: 12px;
+  padding: 2px 0;
+}
+.tr-dh-label { color: var(--muted); width: 64px; flex: 0 0 64px; }
+.tr-user { color: var(--text); white-space: pre-wrap; word-break: break-word; }
+
+.tr-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 8px 0 12px;
+  border-bottom: 1px dashed var(--border);
+  margin-bottom: 10px;
+}
+.tr-totals b { color: var(--text); }
+
+.tr-steps-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 8px;
+}
+
+.tr-steps { display: flex; flex-direction: column; gap: 8px; }
+
+.tr-step {
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: 6px;
+  padding: 7px 10px;
+  background: var(--panel);
+}
+.tr-step-model { border-left-color: var(--primary); }
+.tr-step-tool { border-left-color: #2b6cff; }
+.tr-step-budget { border-left-color: var(--warn); }
+[data-theme="dark"] .tr-step-tool { border-left-color: #5a9bff; }
+
+.tr-step-head { font-size: 12px; color: var(--text); margin-bottom: 3px; }
+.tr-step-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.tr-err-text { color: var(--danger); }
+
+.trace-empty, .trace-loading {
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+  padding: 28px 10px;
+}
