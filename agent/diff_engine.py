@@ -99,6 +99,101 @@ def compute_line_stats(diff_text):
     }
 
 
+def parse_diff_hunks(diff_text):
+    """
+    把 unified diff 文本解析为 hunk 列表。
+
+    返回 list[dict]，每个 hunk 包含：
+      - header: 原始 @@ 行（含上下文说明）
+      - old_start: int, 原文件起始行号（1-based）
+      - old_count: int, 原文件行数
+      - new_start: int, 新文件起始行号（1-based）
+      - new_count: int, 新文件行数
+      - lines: list[(type, content)]，type ∈ {'add', 'del', 'ctx'}
+    """
+    hunks = []
+    current_hunk = None
+    for line in diff_text.splitlines():
+        if line.startswith("@@"):
+            # @@ -old_start,old_count +new_start,new_count @@ [context]
+            m = __import__("re").match(r"@@ -(\d+),?(\d*) \+(\d+),?(\d*) @@", line)
+            if not m:
+                continue
+            old_start = int(m.group(1))
+            old_count = int(m.group(2)) if m.group(2) else 1
+            new_start = int(m.group(3))
+            new_count = int(m.group(4)) if m.group(4) else 1
+            current_hunk = {
+                "header": line,
+                "old_start": old_start,
+                "old_count": old_count,
+                "new_start": new_start,
+                "new_count": new_count,
+                "lines": [],
+            }
+            hunks.append(current_hunk)
+        elif current_hunk is not None:
+            if line.startswith("+"):
+                current_hunk["lines"].append(("add", line[1:]))
+            elif line.startswith("-"):
+                current_hunk["lines"].append(("del", line[1:]))
+            elif line.startswith(" "):
+                current_hunk["lines"].append(("ctx", line[1:]))
+            elif line.startswith("\\"):
+                # "\ No newline at end of file" 之类的元信息，跳过
+                pass
+            else:
+                # 不以 +/-/空格开头，说明已经出了 hunk 范围
+                current_hunk = None
+    return hunks
+
+
+def apply_hunks_to_content(original_content, hunks):
+    """
+    把指定的 hunks 应用到 original_content 上，返回应用后的内容。
+
+    原理：按行号顺序把 hunks 的改动叠加到原文上。
+    hunks 必须按 old_start 升序排列（unified diff 本身就是这样的）。
+    """
+    orig_lines = original_content.splitlines()
+    result_lines = []
+    orig_idx = 0  # 下一个要复制的原文件行索引（0-based）
+
+    for hunk in hunks:
+        # hunk.old_start 是 1-based，转成 0-based 的起始索引
+        hunk_start = hunk["old_start"] - 1
+        # 先复制 hunk 之前的原文行
+        while orig_idx < hunk_start and orig_idx < len(orig_lines):
+            result_lines.append(orig_lines[orig_idx])
+            orig_idx += 1
+        # 应用 hunk 内部的行
+        for line_type, content in hunk["lines"]:
+            if line_type == "add":
+                result_lines.append(content)
+            elif line_type == "del":
+                # 删除：跳过原文件对应的一行
+                if orig_idx < len(orig_lines):
+                    orig_idx += 1
+            elif line_type == "ctx":
+                # 上下文：原文件和新文件都有这行
+                if orig_idx < len(orig_lines):
+                    result_lines.append(orig_lines[orig_idx])
+                    orig_idx += 1
+                else:
+                    result_lines.append(content)
+
+    # 复制剩余的原文行
+    while orig_idx < len(orig_lines):
+        result_lines.append(orig_lines[orig_idx])
+        orig_idx += 1
+
+    # 保留末尾换行：如果原文末尾有换行，结果也加
+    if original_content.endswith("\n"):
+        return "\n".join(result_lines) + "\n"
+    else:
+        return "\n".join(result_lines)
+
+
 class StagingManager:
     """暂存区管理器"""
 
@@ -310,6 +405,162 @@ class StagingManager:
             return True, "已拒绝并回滚文件"
         return True, "已拒绝" + note
         return True, "已拒绝"
+
+    # ==================== Hunk 级操作（逐块接受/拒绝） ====================
+
+    def get_hunks(self, diff_id):
+        """
+        获取 diff 的所有 hunk 及其状态。
+        返回 (hunks, hunk_statuses)
+          - hunks: parse_diff_hunks 的结果
+          - hunk_statuses: list[str]，每个 hunk 的状态（pending/accepted/rejected）
+        """
+        meta = self.get(diff_id)
+        if not meta:
+            return [], []
+        diff_text = self.get_diff_text(diff_id)
+        hunks = parse_diff_hunks(diff_text)
+        # 从 metadata 读取 hunk 状态，没有则全部默认为 pending
+        statuses = meta.get("hunk_statuses", [])
+        if len(statuses) != len(hunks):
+            statuses = ["pending"] * len(hunks)
+        return hunks, statuses
+
+    def _save_hunk_statuses(self, diff_id, statuses):
+        """保存 hunk 状态到 metadata"""
+        diff_dir = os.path.join(self.base_dir, diff_id)
+        meta_path = os.path.join(diff_dir, "metadata.json")
+        if not os.path.isfile(meta_path):
+            return None
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+        except Exception:
+            return None
+        meta["hunk_statuses"] = statuses
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        return meta
+
+    def _recompute_file_from_hunks(self, diff_id):
+        """
+        根据当前 hunk 状态重新计算文件内容：
+        原始内容 + 所有未被 reject 的 hunks = 当前文件应有的内容
+        写入磁盘，并更新 modified.bak 和 diff.txt
+        """
+        meta = self.get(diff_id)
+        if not meta:
+            return False, "diff 不存在"
+
+        original = self.get_original_content(diff_id)
+        hunks, statuses = self.get_hunks(diff_id)
+
+        # 收集所有未被拒绝的 hunk
+        active_hunks = [h for h, s in zip(hunks, statuses) if s != "rejected"]
+        # 应用到原始内容
+        new_content = apply_hunks_to_content(original, active_hunks)
+
+        # 写入磁盘
+        target_path = os.path.join(self.project_dir, meta["file_path"])
+        try:
+            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            with open(target_path, "w", encoding="utf-8") as f:
+                f.write(new_content)
+        except Exception as e:
+            return False, f"写入文件失败: {e}"
+
+        # 更新 modified.bak
+        diff_dir = os.path.join(self.base_dir, diff_id)
+        with open(os.path.join(diff_dir, "modified.bak"), "w", encoding="utf-8") as f:
+            f.write(new_content)
+
+        # 重新计算 diff（只包含 pending 的 hunks，用于显示）
+        new_diff = compute_unified_diff(original, new_content, meta["file_path"])
+        with open(os.path.join(diff_dir, "diff.txt"), "w", encoding="utf-8") as f:
+            f.write(new_diff)
+
+        # 更新 stats
+        stats = compute_line_stats(new_diff)
+        meta["stats"] = stats
+
+        return True, new_content
+
+    def accept_hunk(self, diff_id, hunk_index):
+        """
+        接受单个 hunk：只标记状态，文件内容不变（hunk 本来就已经应用了）。
+        如果所有 hunk 都已处理，把整个 diff 标记为 accepted。
+        返回 (success, message, updated_meta)
+        """
+        hunks, statuses = self.get_hunks(diff_id)
+        if not hunks:
+            return False, "diff 不存在或没有 hunk", None
+        if hunk_index < 0 or hunk_index >= len(hunks):
+            return False, f"hunk 索引越界（共 {len(hunks)} 个 hunk）", None
+
+        if statuses[hunk_index] == "accepted":
+            meta = self.get(diff_id)
+            return True, "该 hunk 已接受", meta
+
+        statuses[hunk_index] = "accepted"
+        meta = self._save_hunk_statuses(diff_id, statuses)
+        if not meta:
+            return False, "保存状态失败", None
+
+        # 检查是否所有 hunk 都已处理
+        all_resolved = all(s != "pending" for s in statuses)
+        if all_resolved:
+            # 如果全部 accepted，整个 diff 标记为 accepted
+            all_accepted = all(s == "accepted" for s in statuses)
+            if all_accepted:
+                meta["status"] = "accepted"
+                meta["accepted_at"] = int(time.time())
+                diff_dir = os.path.join(self.base_dir, diff_id)
+                with open(os.path.join(diff_dir, "metadata.json"), "w", encoding="utf-8") as f:
+                    json.dump(meta, f, ensure_ascii=False, indent=2)
+
+        return True, "已接受此 hunk", meta
+
+    def reject_hunk(self, diff_id, hunk_index):
+        """
+        拒绝单个 hunk：从文件中移除该 hunk 的改动，更新 diff。
+        如果所有 hunk 都已被拒绝，整个 diff 标记为 rejected。
+        返回 (success, message, updated_meta)
+        """
+        hunks, statuses = self.get_hunks(diff_id)
+        if not hunks:
+            return False, "diff 不存在或没有 hunk", None
+        if hunk_index < 0 or hunk_index >= len(hunks):
+            return False, f"hunk 索引越界（共 {len(hunks)} 个 hunk）", None
+
+        if statuses[hunk_index] == "rejected":
+            meta = self.get(diff_id)
+            return True, "该 hunk 已拒绝", meta
+
+        statuses[hunk_index] = "rejected"
+
+        # 重新计算文件内容（去掉被拒绝的 hunk）
+        ok, result = self._recompute_file_from_hunks(diff_id)
+        if not ok:
+            # 回滚状态
+            statuses[hunk_index] = "pending"
+            return False, result, None
+
+        # 保存 hunk 状态
+        meta = self._save_hunk_statuses(diff_id, statuses)
+        if not meta:
+            return False, "保存状态失败", None
+
+        # 检查是否所有 hunk 都被拒绝
+        all_rejected = all(s == "rejected" for s in statuses)
+        if all_rejected:
+            meta["status"] = "rejected"
+            meta["rejected_at"] = int(time.time())
+            meta["file_restored"] = True
+            diff_dir = os.path.join(self.base_dir, diff_id)
+            with open(os.path.join(diff_dir, "metadata.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=2)
+
+        return True, "已拒绝此 hunk 并回滚对应改动", meta
 
     def list_pending(self):
         """列出所有 pending 状态的 diff"""

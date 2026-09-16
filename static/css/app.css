@@ -638,6 +638,7 @@ body.panel-resizing iframe { pointer-events: none; }
   flex-direction: column;
   max-height: 50%;
   flex-shrink: 0;
+  position: relative;
 }
 .fp-head {
   display: flex;
@@ -717,6 +718,48 @@ body.panel-resizing iframe { pointer-events: none; }
 .fp-btn.dirty { background: #b8862d; }
 .fp-btn.dirty:hover { background: #c89328; }
 .fp-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ===== 行内快速操作工具栏（选中代码时弹出） ===== */
+.inline-quick-bar {
+  position: absolute;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  background: #252526;
+  border: 1px solid #3e3e42;
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+  font-size: 12px;
+  user-select: none;
+  animation: iqb-fadein 0.15s ease-out;
+}
+@keyframes iqb-fadein {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.iqb-btn {
+  background: transparent;
+  color: #cccccc;
+  border: 0;
+  border-radius: 4px;
+  padding: 4px 8px;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
+}
+.iqb-btn:hover {
+  background: #094771;
+  color: #fff;
+}
+.iqb-divider {
+  width: 1px;
+  height: 18px;
+  background: #3e3e42;
+  margin: 0 2px;
+}
 .fp-body {
   flex: 1;
   overflow: auto;
@@ -1234,7 +1277,62 @@ body.panel-resizing iframe { pointer-events: none; }
   opacity: .6;
 }
 .diff-line-empty { background: var(--surface-muted); opacity: .4; }
-.diff-line-hunk { color: var(--muted); font-weight: 600; font-style: italic; }
+.diff-line-hunk { color: var(--muted); font-weight: 600; font-style: italic; position: relative; }
+
+/* ===== Hunk 级操作按钮（逐块接受/拒绝） ===== */
+.hunk-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 0.15s;
+  z-index: 5;
+}
+.diff-line-hunk:hover .hunk-actions { opacity: 1; }
+
+.hunk-btn {
+  background: #2d2d30;
+  color: #cccccc;
+  border: 1px solid #3e3e42;
+  border-radius: 3px;
+  padding: 1px 6px;
+  font-size: 11px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.hunk-btn:hover { background: #094771; border-color: #094771; color: #fff; }
+.hunk-btn.hunk-accept:hover { background: #2d7d46; border-color: #2d7d46; }
+.hunk-btn.hunk-reject:hover { background: #b83028; border-color: #b83028; }
+
+.hunk-status-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 3px;
+  font-style: normal;
+}
+.hunk-status-accepted {
+  color: #3fb950;
+  background: rgba(63,185,80,0.15);
+}
+.hunk-status-rejected {
+  color: #f85149;
+  background: rgba(248,81,73,0.15);
+}
+
+/* 已拒绝的 hunk 内容变灰 */
+.diff-hunk-rejected .diff-line-del,
+.diff-hunk-rejected .diff-line-add {
+  opacity: 0.35;
+  text-decoration: line-through;
+}
+.diff-hunk-rejected .diff-line-ctx {
+  opacity: 0.5;
+}
 .diff-chunk { margin-bottom: 0; }
 
 /* 行内字符级差异高亮 */
@@ -4918,6 +5016,53 @@ kbd {
 }
 
 /* ====== 终端 AI 命令生成 ====== */
+/* ===== 终端错误修复提示条 ===== */
+.term-debug-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: linear-gradient(135deg, rgba(248,81,73,0.15), rgba(248,81,73,0.05));
+  border-bottom: 1px solid rgba(248,81,73,0.3);
+  font-size: 12px;
+  animation: tdb-slidein 0.25s ease-out;
+}
+@keyframes tdb-slidein {
+  from { opacity: 0; max-height: 0; padding-top: 0; padding-bottom: 0; }
+  to { opacity: 1; max-height: 40px; padding-top: 6px; padding-bottom: 6px; }
+}
+.tdb-icon { font-size: 14px; }
+.tdb-text {
+  flex: 1;
+  color: #f85149;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tdb-btn {
+  background: #f85149;
+  color: #fff;
+  border: 0;
+  border-radius: 4px;
+  padding: 3px 10px;
+  cursor: pointer;
+  font-size: 12px;
+  flex-shrink: 0;
+  transition: background 0.15s;
+}
+.tdb-btn:hover { background: #ff6b64; }
+.tdb-close {
+  background: transparent;
+  border: 0;
+  color: #8a8a8a;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+.tdb-close:hover { background: rgba(255,255,255,0.1); color: #fff; }
+
 .term-ai-bar {
   display: flex;
   gap: 6px;
