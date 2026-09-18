@@ -1400,7 +1400,19 @@
 
 <div id="toastContainer" class="toast-container"></div>
 
-<script src="/static/js/app.js?v=20260917v2"></script>
+<!-- 前端已拆分为按依赖顺序加载的模块化 classic script（共享全局词法作用域，零构建）。
+     改前端后必须升 ?v= 强制刷新；APP_VER 在 app.bootstrap.js 内同步。-->
+<script src="/static/js/app.core.js?v=20260918v1"></script>
+<script src="/static/js/app.usage.js?v=20260918v1"></script>
+<script src="/static/js/app.editor.js?v=20260918v1"></script>
+<script src="/static/js/app.diff.js?v=20260918v1"></script>
+<script src="/static/js/app.filetree.js?v=20260918v1"></script>
+<script src="/static/js/app.render.js?v=20260918v1"></script>
+<script src="/static/js/app.events.js?v=20260918v1"></script>
+<script src="/static/js/app.plan.js?v=20260918v1"></script>
+<script src="/static/js/app.conv.js?v=20260918v1"></script>
+<script src="/static/js/app.ui.js?v=20260918v1"></script>
+<script src="/static/js/app.bootstrap.js?v=20260918v1"></script>
 <script src="/static/js/panels.js?v=20260916v57"></script>
 </body>
 </html>

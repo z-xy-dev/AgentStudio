@@ -3538,20 +3538,33 @@ _APP_VER_CACHE = {"ver": "", "ts": 0.0}
 
 @app.route("/api/version", methods=["GET"])
 def api_version():
-    """服务端当前的前端版本号（从 static/js/app.js 里读 APP_VER）。
+    """服务端当前的前端版本号（从 static/js/app.bootstrap.js 里读 APP_VER）。
 
     用途：前端拿它跟自己比对，不一致就提示"页面是旧的，点此刷新"。
     起因是"刷新了没用"这类问题——页面被浏览器缓存住时，用户根本看不出来
     自己跑的是旧代码，只会觉得"改了没生效"。
+
+    APP_VER 在 2026-09-18 的拆分后只存在于 app.bootstrap.js（原 app.js 已拆成
+    11 个模块化 classic script）；这里读取时优先 bootstrap，回退到 app.js.bak。
     """
     try:
         now = time.time()
         cached = _APP_VER_CACHE.get("ver")
         if cached and now - _APP_VER_CACHE.get("ts", 0) < 10:
             return jsonify({"ok": True, "ver": cached})
-        path = os.path.join(BASE_DIR, "static", "js", "app.js")
-        with open(path, encoding="utf-8", errors="replace") as f:
-            src = f.read()
+        candidates = [
+            os.path.join(BASE_DIR, "static", "js", "app.bootstrap.js"),
+            os.path.join(BASE_DIR, "static", "js", "app.js"),
+            os.path.join(BASE_DIR, "static", "js", "app.js.bak"),
+        ]
+        src = None
+        for path in candidates:
+            if os.path.exists(path):
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    src = f.read()
+                break
+        if not src:
+            return jsonify({"ok": False, "ver": "", "msg": "frontend source not found"})
         m = re.search(r"const\s+APP_VER\s*=\s*'([^']+)'", src)
         ver = m.group(1) if m else ""
         _APP_VER_CACHE["ver"] = ver
