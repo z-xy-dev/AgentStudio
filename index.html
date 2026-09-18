@@ -38,7 +38,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/css/app.css?v=20260916v57">
+  <link rel="stylesheet" href="/static/css/app.css?v=20260917v6">
   <link rel="stylesheet" href="/static/css/trace.css?v=20260914v16">
 </head>
 <body>
@@ -101,6 +101,11 @@
           <div class="mdp-section" id="mdpNoteSection">
             <div class="mdp-label">说明</div>
             <div class="mdp-note" id="mdpNote"></div>
+          </div>
+          <div class="mdp-section mdp-companion">
+            <div class="mdp-label">配套模型</div>
+            <div class="mdp-companion-row"><span class="mdp-comp-icon">👁</span><span class="mdp-comp-label">视觉</span><span class="mdp-comp-val" id="mdpVision">—</span></div>
+            <div class="mdp-companion-row"><span class="mdp-comp-icon">🎨</span><span class="mdp-comp-label">生图</span><span class="mdp-comp-val" id="mdpImage">—</span></div>
           </div>
         </div>
       </div>
@@ -361,9 +366,17 @@
         <div class="rp-toolbar">
           <span id="termStatus" class="term-status term-idle">空闲</span>
           <div class="rp-actions">
+            <button id="btnTermDebugFix" class="icon-btn-sm" title="AI 分析终端报错并自动修复">🔧 修复</button>
             <button id="btnTermAI" class="icon-btn-sm" title="AI 生成命令">🤖</button>
             <button id="btnTermClear" class="icon-btn-sm" title="清空">🗑</button>
           </div>
+        </div>
+        <!-- 错误修复提示条：命令失败时显示 -->
+        <div id="termDebugBanner" class="term-debug-banner" hidden>
+          <span class="tdb-icon">⚠️</span>
+          <span class="tdb-text">检测到命令执行错误</span>
+          <button id="btnTermDebugBannerFix" class="tdb-btn">🔧 让 AI 分析并修复</button>
+          <button id="btnTermDebugBannerClose" class="tdb-close" title="关闭">✕</button>
         </div>
         <div id="termAIBar" class="term-ai-bar" hidden>
           <input id="termAIInput" type="text" placeholder="用自然语言描述你想做的事，AI 生成命令…" class="term-ai-input">
@@ -435,6 +448,15 @@
           <div class="fp-body">
             <div id="fpEditor" class="fp-editor"></div>
             <textarea id="fpFallback" class="fp-fallback" hidden spellcheck="false"></textarea>
+          </div>
+          <!-- 行内快速操作工具栏：选中代码时弹出 -->
+          <div id="inlineQuickBar" class="inline-quick-bar" hidden>
+            <button class="iqb-btn" data-action="explain" title="解释这段代码">💡 解释</button>
+            <button class="iqb-btn" data-action="optimize" title="优化这段代码">⚡ 优化</button>
+            <button class="iqb-btn" data-action="fix" title="查找并修复问题">🐛 修复</button>
+            <button class="iqb-btn" data-action="test" title="生成测试用例">🧪 测试</button>
+            <div class="iqb-divider"></div>
+            <button class="iqb-btn" data-action="edit" title="自定义修改（填入输入框）">✏️ 改改</button>
           </div>
         </div>
       </div>
@@ -1378,7 +1400,7 @@
 
 <div id="toastContainer" class="toast-container"></div>
 
-<script src="/static/js/app.js?v=20260916v57"></script>
+<script src="/static/js/app.js?v=20260917v2"></script>
 <script src="/static/js/panels.js?v=20260916v57"></script>
 </body>
 </html>

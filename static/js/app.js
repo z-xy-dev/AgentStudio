@@ -103,6 +103,10 @@ const el = {
   btnTheme: $('#btnTheme'),
   // right panel
   termOutput: document.getElementById('terminalOutput'),
+  termDebugBanner: document.getElementById('termDebugBanner'),
+  btnTermDebugFix: document.getElementById('btnTermDebugFix'),
+  btnTermDebugBannerFix: document.getElementById('btnTermDebugBannerFix'),
+  btnTermDebugBannerClose: document.getElementById('btnTermDebugBannerClose'),
   termStatus: document.getElementById('termStatus'),
   btnTermClear: document.getElementById('btnTermClear'),
   fileList: document.getElementById('fileList'),
@@ -116,6 +120,7 @@ const el = {
   fpClose: document.getElementById('fpClose'),
   fpTabs: document.getElementById('fpTabs'),
   fpAiEdit: document.getElementById('fpAiEdit'),
+  inlineQuickBar: document.getElementById('inlineQuickBar'),
   // diff panel
   diffPanel: document.getElementById('diffPanel'),
   diffPanelHeader: document.getElementById('diffPanelHeader'),
@@ -203,6 +208,15 @@ function estCost(t, pricing) {
   const outT = Number(t.completion_tokens) || 0;
   const unit = Number(pricing.unit) || 1000000;
   return (inT * (pricing.input || 0) + outT * (pricing.output || 0)) / unit;
+}
+
+// 统一以人民币展示花费：USD 单价按汇率折算，CNY 单价直接用。
+// 用途：让气泡、会话徽标、用量弹窗、成本上限提示都用同一种货币（¥），消除"虚高"错觉。
+function estCostCny(t, pricing) {
+  const c = estCost(t, pricing);
+  if (c == null) return null;
+  if (String((pricing || {}).currency || '').toUpperCase() === 'CNY') return c;
+  return c * USD_CNY_RATE;
 }
 
 // ===================== 模型价格 / 消耗倍率 =====================
@@ -456,7 +470,8 @@ function renderUsageBadge() {
     const t = usageState.totals[mid] || {};
     let estTitle = '';
     if (b && b.pricing && t && (Number(t.total_tokens) || 0) > 0) {
-      estTitle = ' · 预估花费 ' + curSymbol(b.pricing.currency) + Number(estCost(t, b.pricing)).toFixed(4);
+      const cny = estCostCny(t, b.pricing);
+      if (cny != null) estTitle = ' · 预估花费 ¥' + Number(cny).toFixed(2);
     }
     badge.title = (b && !b.supported ? '该服务商无余额 API（请在控制台查看）· ' : '') +
       `本次会话 ${fmtTokens(s.total)} tok（提示 ${fmtTokens(s.prompt)} / 补全 ${fmtTokens(s.completion)} / ${s.requests || 0} 次请求）` + estTitle;
@@ -542,8 +557,8 @@ function renderUsageModal() {
     // 估算花费（token 用量 × 单价），只要有单价且产生过用量就显示
     let estHtml = '';
     if (b.pricing && t && (Number(t.total_tokens) || 0) > 0) {
-      const c = estCost(t, b.pricing);
-      estHtml = '<div class="ub-est">预估花费 ' + curSymbol(b.pricing.currency) + Number(c).toFixed(4) + '</div>';
+      const cny = estCostCny(t, b.pricing);
+      if (cny != null) estHtml = '<div class="ub-est">预估花费 ¥' + Number(cny).toFixed(2) + '</div>';
     }
     // 悬浮详情：价格 + 简要标签
     let detailHtml = '';
@@ -885,10 +900,85 @@ function parseAnsi(text) {
   return result;
 }
 
+// ===================== 终端 Debug 一键修复 =====================
+// 收集终端最近的错误输出，交给 AI 分析并自动修复
+
+function showDebugBanner(exitCode) {
+  if (!el.termDebugBanner) return;
+  const textEl = el.termDebugBanner.querySelector('.tdb-text');
+  if (textEl) {
+    textEl.textContent = `检测到命令执行失败（退出码 ${exitCode}）`;
+  }
+  el.termDebugBanner.hidden = false;
+}
+
+function hideDebugBanner() {
+  if (el.termDebugBanner) el.termDebugBanner.hidden = true;
+}
+
+// 从终端输出中提取错误信息（最近 N 行，优先取错误行）
+function collectTerminalErrorContext(maxLines) {
+  if (!el.termOutput) return '';
+  const lines = el.termOutput.querySelectorAll('.term-line');
+  if (!lines.length) return '';
+
+  maxLines = maxLines || 80;
+  const total = lines.length;
+  const start = Math.max(0, total - maxLines);
+
+  const result = [];
+  for (let i = start; i < total; i++) {
+    const line = lines[i];
+    // 获取纯文本（去掉 ANSI 颜色标签）
+    const text = line.textContent || line.innerText || '';
+    if (text.trim()) result.push(text);
+  }
+  return result.join('\n');
+}
+
+// 执行 AI 修复：收集终端错误 → 发送给 AI → AI 分析并应用修复
+async function runDebugFix() {
+  hideDebugBanner();
+  const errorOutput = collectTerminalErrorContext(100);
+  if (!errorOutput.trim()) {
+    showToast('终端没有输出内容', 'error');
+    return;
+  }
+
+  const prompt = `终端命令执行失败了，请分析下面的错误输出，找出原因并自动修复：
+
+\`\`\`
+${errorOutput.slice(0, 4000)}
+\`\`\`
+
+请按以下步骤处理：
+1. 分析错误原因，定位到具体文件和代码行
+2. 如果能确定修复方案，直接修改对应文件并生成 diff
+3. 如果信息不足无法确定，请说明还需要什么信息
+
+项目目录：${state.projectDir || '(未设置)'}`;
+
+  await sendMessage(prompt, null, { debug_fix: true });
+}
+
+// 初始化终端 Debug 修复功能
+function initTermDebugFix() {
+  if (el.btnTermDebugFix) {
+    el.btnTermDebugFix.addEventListener('click', () => runDebugFix());
+  }
+  if (el.btnTermDebugBannerFix) {
+    el.btnTermDebugBannerFix.addEventListener('click', () => runDebugFix());
+  }
+  if (el.btnTermDebugBannerClose) {
+    el.btnTermDebugBannerClose.addEventListener('click', () => hideDebugBanner());
+  }
+}
+
 function clearTerminal() {
   if (!el.termOutput) return;
   el.termOutput.innerHTML = '<div class="term-welcome"><span class="term-info">💡 终端已就绪</span><br><span class="term-hint">Agent 执行的命令会在这里实时显示输出</span></div>';
   setTerminalStatus('idle', '空闲');
+  hideDebugBanner();
 }
 
 // ===================== 文件面板 =====================
@@ -1249,6 +1339,16 @@ function mountEditor(path, content) {
     const updateListener = mods.view.EditorView.updateListener.of((u) => {
       if (u.docChanged) markDirty();
       if (u.docChanged || u.selectionSet) scheduleEditorGhost();
+      if (u.selectionSet) {
+        // 选区变化时显示/隐藏行内快速操作栏
+        const sel = u.state.selection.main;
+        if (sel.from !== sel.to) {
+          // 延迟一帧确保坐标准确
+          requestAnimationFrame(() => showInlineQuickBar());
+        } else {
+          hideInlineQuickBar();
+        }
+      }
     });
     const kit = buildGhostKit(mods);   // 编辑器内 Tab 补全（ghost text）
     const state = mods.state.EditorState.create({
@@ -1444,6 +1544,133 @@ function aiEditSelection() {
   showToast('已将选区填入输入框，写完修改要求后发送即可', 'ok');
 }
 
+// ===================== 行内快速操作工具栏 =====================
+// 选中代码时在选区上方弹出，提供 解释/优化/修复/测试/改改 等快捷操作
+let _iqbHideTimer = null;
+
+function showInlineQuickBar() {
+  if (!el.inlineQuickBar || !cmView || !currentFile) return;
+  const sel = cmView.state.selection.main;
+  if (sel.from === sel.to) { hideInlineQuickBar(); return; }
+
+  // 获取选区的屏幕坐标（取首行位置，显示在上方）
+  const coords = cmView.coordsAtPos(sel.from);
+  if (!coords) return;
+
+  const editorRect = el.fpEditor.getBoundingClientRect();
+  const bar = el.inlineQuickBar;
+  bar.hidden = false;
+
+  // 先显示以便测量宽度
+  bar.style.visibility = 'hidden';
+  const barWidth = bar.offsetWidth;
+  const barHeight = bar.offsetHeight;
+
+  // 计算水平位置：选区左对齐，但不能超出编辑器右边界
+  let left = coords.left - editorRect.left;
+  left = Math.max(4, Math.min(left, editorRect.width - barWidth - 4));
+
+  // 垂直位置：选区上方，如果上方空间不够则显示在下方
+  let top = coords.top - editorRect.top - barHeight - 6;
+  if (top < 4) {
+    top = coords.bottom - editorRect.top + 6;
+  }
+
+  bar.style.left = left + 'px';
+  bar.style.top = top + 'px';
+  bar.style.visibility = 'visible';
+
+  if (_iqbHideTimer) { clearTimeout(_iqbHideTimer); _iqbHideTimer = null; }
+}
+
+function hideInlineQuickBar() {
+  if (!el.inlineQuickBar) return;
+  if (_iqbHideTimer) { clearTimeout(_iqbHideTimer); _iqbHideTimer = null; }
+  el.inlineQuickBar.hidden = true;
+}
+
+// 构建各种快速操作的 prompt
+function buildQuickActionPrompt(action, filePath, code, lang) {
+  const langLabel = lang || '代码';
+  const fence = '```';
+  switch (action) {
+    case 'explain':
+      return `请详细解释下面这段${langLabel}的作用、逻辑和关键实现：\n\n**文件**：${filePath}\n${fence}\n${code}\n${fence}\n\n请用通俗的语言解释，包括：\n1. 这段代码整体在做什么\n2. 核心逻辑/算法是什么\n3. 有哪些需要注意的细节或边界情况`;
+    case 'optimize':
+      return `请优化下面这段${langLabel}，使其性能更好、代码更简洁、更易维护：\n\n**文件**：${filePath}\n${fence}\n${code}\n${fence}\n\n请给出优化后的完整代码，并说明每处优化的原因。如果有多种优化方案，对比说明。`;
+    case 'fix':
+      return `请检查下面这段${langLabel}是否有 bug、潜在问题或可以改进的地方：\n\n**文件**：${filePath}\n${fence}\n${code}\n${fence}\n\n请逐一列出发现的问题，并给出修复后的完整代码。`;
+    case 'test':
+      return `请为下面这段${langLabel}生成全面的单元测试用例：\n\n**文件**：${filePath}\n${fence}\n${code}\n${fence}\n\n请给出完整的测试代码，覆盖正常情况、边界情况和异常情况。`;
+    case 'edit':
+      return buildAiEditPrompt(filePath, code);
+    default:
+      return code;
+  }
+}
+
+// 执行行内快速操作
+async function runInlineQuickAction(action) {
+  const sel = getEditorSelection();
+  if (!sel || sel.from === sel.to) { showToast('没有选中内容', 'error'); return; }
+  if (!currentFile) { showToast('没有打开的文件', 'error'); return; }
+
+  const lang = langFromExt(currentFile.path);
+  const prompt = buildQuickActionPrompt(action, currentFile.path, sel.text, lang);
+
+  hideInlineQuickBar();
+
+  if (action === 'edit') {
+    // 「改改」按钮：填入输入框，让用户补充修改要求
+    if (!el.input) { showToast('找不到输入框', 'error'); return; }
+    el.input.value = prompt;
+    const len = el.input.value.length;
+    el.input.focus();
+    try { el.input.setSelectionRange(len, len); } catch (_) {}
+    showToast('已填入输入框，补充修改要求后发送即可', 'ok');
+    return;
+  }
+
+  // 其他操作：直接发送
+  await sendMessage(prompt, null, { quick_action: action });
+}
+
+// 初始化行内快速操作栏
+function initInlineQuickBar() {
+  if (!el.inlineQuickBar) return;
+
+  // 按钮点击
+  el.inlineQuickBar.querySelectorAll('.iqb-btn').forEach(btn => {
+    btn.addEventListener('mousedown', (e) => {
+      // mousedown 时阻止编辑器失焦
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const action = btn.getAttribute('data-action');
+      if (action) runInlineQuickAction(action);
+    });
+  });
+
+  // 鼠标离开工具栏后延迟隐藏（给点击留时间）
+  el.inlineQuickBar.addEventListener('mouseenter', () => {
+    if (_iqbHideTimer) { clearTimeout(_iqbHideTimer); _iqbHideTimer = null; }
+  });
+  el.inlineQuickBar.addEventListener('mouseleave', () => {
+    _iqbHideTimer = setTimeout(() => hideInlineQuickBar(), 300);
+  });
+
+  // 点击编辑器外部隐藏
+  document.addEventListener('mousedown', (e) => {
+    if (!el.inlineQuickBar || el.inlineQuickBar.hidden) return;
+    if (!el.inlineQuickBar.contains(e.target) && !el.fpEditor.contains(e.target)) {
+      hideInlineQuickBar();
+    }
+  });
+}
+
 // ---- Cmd+K 文件快速打开：把文件树扁平化为路径列表 ----
 function flattenTree(nodes) {
   const out = [];
@@ -1588,6 +1815,7 @@ function getFileIcon(filename) {
 
 function showDiffDetail(diffId) {
   diffPanelState.selectedId = diffId;
+  _currentDiffId = diffId;
   const d = diffPanelState.diffs[diffId];
   if (!d) return;
 
@@ -1614,28 +1842,31 @@ function showDiffDetail(diffId) {
   const stats = d.stats || {};
   el.diffViewerStats.textContent = `+${stats.additions || 0} -${stats.deletions || 0}`;
 
-  // 加载 diff 内容
+  // 先加载 hunk 状态，再加载 diff 内容
+  // 重置 hunk 状态
+  diffHunkStatuses = [];
   const unifiedContent = document.getElementById('diffUnifiedContent');
   if (unifiedContent) unifiedContent.textContent = '加载中…';
-  fetch(`/api/diffs/${state.convId}/${diffId}?project_dir=${encodeURIComponent(state.projectDir)}`)
-    .then(r => r.json())
-    .then(data => {
-      if (data.diff_text) {
-        currentDiffText = data.diff_text;
-        renderDiffText(data.diff_text);
-      } else {
-        if (unifiedContent) unifiedContent.textContent = data.error || '无 diff 内容';
-      }
-    })
-    .catch(() => {
-      if (unifiedContent) unifiedContent.textContent = '加载失败';
-    });
+  loadHunkStatuses(diffId).then(() => {
+    return fetch(`/api/diffs/${state.convId}/${diffId}?project_dir=${encodeURIComponent(state.projectDir)}`);
+  }).then(r => r.json()).then(data => {
+    if (data.diff_text) {
+      currentDiffText = data.diff_text;
+      renderDiffText(data.diff_text);
+    } else {
+      if (unifiedContent) unifiedContent.textContent = data.error || '无 diff 内容';
+    }
+  }).catch(() => {
+    if (unifiedContent) unifiedContent.textContent = '加载失败';
+  });
 }
 
 // diff 视图模式 & diff 块索引（用于上一处/下一处导航）
 let diffViewMode = 'split';
 let diffHunks = [];
 let diffCurrentHunk = -1;
+let diffHunkStatuses = [];  // 每个 hunk 的状态：pending/accepted/rejected
+let _currentDiffId = null;  // 当前查看的 diff ID
 
 function renderDiffText(text) {
   // 统一模式
@@ -1670,38 +1901,40 @@ function renderSplitDiff(text) {
   let leftLineNo = 0;
   let rightLineNo = 0;
   let inHunk = false;
+  let hunkIdx = -1;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line.startsWith('@@')) {
+      hunkIdx++;
       const m = line.match(/@@ -(\d+),?(\d*) \+(\d+),?(\d*) @@/);
       if (m) {
         leftLineNo = parseInt(m[1]) - 1;
         rightLineNo = parseInt(m[3]) - 1;
       }
-      leftLines.push({ type: 'hunk', no: '', content: line });
-      rightLines.push({ type: 'hunk', no: '', content: line });
+      leftLines.push({ type: 'hunk', no: '', content: line, hunkIndex: hunkIdx });
+      rightLines.push({ type: 'hunk', no: '', content: line, hunkIndex: hunkIdx });
       inHunk = false;
       continue;
     }
     if (line.startsWith('---') || line.startsWith('+++')) {
-      leftLines.push({ type: 'hdr', no: '', content: line });
-      rightLines.push({ type: 'hdr', no: '', content: line });
+      leftLines.push({ type: 'hdr', no: '', content: line, hunkIndex: -1 });
+      rightLines.push({ type: 'hdr', no: '', content: line, hunkIndex: -1 });
       continue;
     }
     if (line.startsWith('-')) {
       leftLineNo++;
-      leftLines.push({ type: 'del', no: leftLineNo, content: line.substring(1) });
-      if (!inHunk) { diffHunks.push({ leftIdx: leftLines.length - 1, rightIdx: rightLines.length }); inHunk = true; }
+      leftLines.push({ type: 'del', no: leftLineNo, content: line.substring(1), hunkIndex: hunkIdx });
+      if (!inHunk) { diffHunks.push({ leftIdx: leftLines.length - 1, rightIdx: rightLines.length, hunkIndex: hunkIdx }); inHunk = true; }
     } else if (line.startsWith('+')) {
       rightLineNo++;
-      rightLines.push({ type: 'add', no: rightLineNo, content: line.substring(1) });
-      if (!inHunk) { diffHunks.push({ leftIdx: leftLines.length, rightIdx: rightLines.length - 1 }); inHunk = true; }
+      rightLines.push({ type: 'add', no: rightLineNo, content: line.substring(1), hunkIndex: hunkIdx });
+      if (!inHunk) { diffHunks.push({ leftIdx: leftLines.length, rightIdx: rightLines.length - 1, hunkIndex: hunkIdx }); inHunk = true; }
     } else {
       leftLineNo++;
       rightLineNo++;
-      leftLines.push({ type: 'ctx', no: leftLineNo, content: line.substring(1) || line });
-      rightLines.push({ type: 'ctx', no: rightLineNo, content: line.substring(1) || line });
+      leftLines.push({ type: 'ctx', no: leftLineNo, content: line.substring(1) || line, hunkIndex: hunkIdx });
+      rightLines.push({ type: 'ctx', no: rightLineNo, content: line.substring(1) || line, hunkIndex: hunkIdx });
       inHunk = false;
     }
   }
@@ -1722,21 +1955,51 @@ function renderSplitDiff(text) {
     </div>`;
   }).join('');
 
-  const rightHtml = rightLines.map(l => {
+  const rightHtml = rightLines.map((l, lineIdx) => {
     const cls = l.type === 'del' ? 'diff-line-del'
       : l.type === 'add' ? 'diff-line-add'
       : l.type === 'hunk' ? 'diff-line-hunk'
       : l.type === 'hdr' ? 'diff-line-hdr' : '';
     const content = l.wordHtml || escapeHtml(l.content);
-    return `<div class="diff-line ${cls}">
+
+    // Hunk 头：渲染操作按钮或状态标记
+    let actionsHtml = '';
+    if (l.type === 'hunk' && typeof l.hunkIndex === 'number' && l.hunkIndex >= 0) {
+      const status = diffHunkStatuses[l.hunkIndex] || 'pending';
+      const hunkInfo = diffHunks.find(h => h.hunkIndex === l.hunkIndex);
+      const adds = hunkInfo ? 0 : 0; // 统计信息从后端获取
+      if (status === 'accepted') {
+        actionsHtml = `<span class="hunk-status-badge hunk-status-accepted">✓ 已接受</span>`;
+      } else if (status === 'rejected') {
+        actionsHtml = `<span class="hunk-status-badge hunk-status-rejected">✕ 已拒绝</span>`;
+      } else {
+        actionsHtml = `
+          <div class="hunk-actions">
+            <button class="hunk-btn hunk-accept" data-hunk-index="${l.hunkIndex}" data-action="accept" title="接受此块改动">✓ 接受</button>
+            <button class="hunk-btn hunk-reject" data-hunk-index="${l.hunkIndex}" data-action="reject" title="拒绝此块改动（回滚）">✕ 拒绝</button>
+          </div>`;
+      }
+    }
+
+    // 已拒绝的 hunk 加上淡化 class
+    let hunkRejectedClass = '';
+    if (typeof l.hunkIndex === 'number' && l.hunkIndex >= 0 && diffHunkStatuses[l.hunkIndex] === 'rejected') {
+      hunkRejectedClass = ' diff-hunk-rejected';
+    }
+
+    return `<div class="diff-line ${cls}${hunkRejectedClass}" data-hunk-index="${l.hunkIndex ?? -1}">
       <span class="diff-lineno">${l.no || ''}</span>
       <span class="diff-line-content">${content}</span>
+      ${actionsHtml}
     </div>`;
   }).join('');
 
   document.getElementById('diffLeftContent').innerHTML = leftHtml;
   document.getElementById('diffRightContent').innerHTML = rightHtml;
   diffCurrentHunk = -1;
+
+  // 绑定 hunk 操作按钮
+  bindHunkActionButtons();
 
   // 同步滚动
   const leftBody = document.querySelector('.diff-col-left .diff-col-body');
@@ -1757,6 +2020,124 @@ function renderSplitDiff(text) {
       leftBody.scrollLeft = rightBody.scrollLeft;
       requestAnimationFrame(() => { syncing = false; });
     };
+  }
+}
+
+// ===================== Hunk 级操作（逐块接受/拒绝） =====================
+
+// 加载 diff 的 hunk 状态
+async function loadHunkStatuses(diffId) {
+  if (!state.convId || !diffId) return;
+  try {
+    const r = await fetch(`/api/diffs/${state.convId}/${diffId}/hunks?project_dir=${encodeURIComponent(state.projectDir)}`);
+    const data = await r.json();
+    if (data.ok && data.hunks) {
+      diffHunkStatuses = data.hunks.map(h => h.status);
+    } else {
+      diffHunkStatuses = [];
+    }
+  } catch (e) {
+    diffHunkStatuses = [];
+  }
+}
+
+// 绑定 hunk 操作按钮点击事件
+function bindHunkActionButtons() {
+  const rightContent = document.getElementById('diffRightContent');
+  if (!rightContent) return;
+
+  rightContent.querySelectorAll('.hunk-btn').forEach(btn => {
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      const hunkIndex = parseInt(btn.getAttribute('data-hunk-index'));
+      const action = btn.getAttribute('data-action');
+      if (isNaN(hunkIndex) || !action || !_currentDiffId) return;
+
+      if (action === 'accept') {
+        await acceptSingleHunk(hunkIndex);
+      } else if (action === 'reject') {
+        await rejectSingleHunk(hunkIndex);
+      }
+    };
+  });
+}
+
+// 接受单个 hunk
+async function acceptSingleHunk(hunkIndex) {
+  if (!_currentDiffId || !state.convId) return;
+  try {
+    const r = await fetch(`/api/diffs/${state.convId}/${_currentDiffId}/hunks/${hunkIndex}/accept?project_dir=${encodeURIComponent(state.projectDir)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_dir: state.projectDir })
+    });
+    const data = await r.json();
+    if (data.ok) {
+      showToast(data.message || '已接受此 hunk', 'ok');
+      // 更新本地状态
+      diffHunkStatuses[hunkIndex] = 'accepted';
+      // 更新 diff 元数据（stats 等可能变了）
+      if (data.meta && diffPanelState.diffs[_currentDiffId]) {
+        diffPanelState.diffs[_currentDiffId].status = data.meta.status || diffPanelState.diffs[_currentDiffId].status;
+        diffPanelState.diffs[_currentDiffId].stats = data.meta.stats || diffPanelState.diffs[_currentDiffId].stats;
+      }
+      renderDiffPanel();
+      // 重新渲染 diff 视图（刷新按钮状态）
+      refreshDiffView();
+    } else {
+      showToast(data.message || '操作失败', 'error');
+    }
+  } catch (e) {
+    showToast('网络错误', 'error');
+  }
+}
+
+// 拒绝单个 hunk
+async function rejectSingleHunk(hunkIndex) {
+  if (!_currentDiffId || !state.convId) return;
+  if (!confirm('确定要拒绝这一块改动吗？对应的代码变更会被回滚。')) return;
+  try {
+    const r = await fetch(`/api/diffs/${state.convId}/${_currentDiffId}/hunks/${hunkIndex}/reject?project_dir=${encodeURIComponent(state.projectDir)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_dir: state.projectDir })
+    });
+    const data = await r.json();
+    if (data.ok) {
+      showToast(data.message || '已拒绝此 hunk', 'ok');
+      // 更新本地状态
+      diffHunkStatuses[hunkIndex] = 'rejected';
+      // 更新 diff 元数据
+      if (data.meta && diffPanelState.diffs[_currentDiffId]) {
+        diffPanelState.diffs[_currentDiffId].status = data.meta.status || diffPanelState.diffs[_currentDiffId].status;
+        diffPanelState.diffs[_currentDiffId].stats = data.meta.stats || diffPanelState.diffs[_currentDiffId].stats;
+      }
+      renderDiffPanel();
+      // 重新加载 diff 内容（因为文件被修改了，diff 也变了）
+      refreshDiffView();
+    } else {
+      showToast(data.message || '操作失败', 'error');
+    }
+  } catch (e) {
+    showToast('网络错误', 'error');
+  }
+}
+
+// 刷新 diff 视图（重新拉取 diff 文本并渲染）
+async function refreshDiffView() {
+  if (!_currentDiffId || !state.convId) return;
+  try {
+    const r = await fetch(`/api/diffs/${state.convId}/${_currentDiffId}?project_dir=${encodeURIComponent(state.projectDir)}`);
+    const data = await r.json();
+    if (data.diff_text) {
+      currentDiffText = data.diff_text;
+      // 重新加载 hunk 状态（可能变了）
+      await loadHunkStatuses(_currentDiffId);
+      renderDiffText(data.diff_text);
+    }
+  } catch (e) {
+    console.error('刷新 diff 失败', e);
   }
 }
 
@@ -2786,6 +3167,10 @@ function forkConversation(msgIndex) {
 
 function showToast(text, kind) {
   kind = kind || 'info';
+  // 防抖：相同内容 1 秒内不重复弹
+  const now = Date.now();
+  if (showToast._last && showToast._last.text === text && now - showToast._last.time < 1000) return;
+  showToast._last = { text, time: now };
   let container = document.getElementById('toastContainer');
   if (!container) {
     container = document.createElement('div');
@@ -4039,13 +4424,20 @@ function handleEvent(ev) {
         const code = ev.exit_code;
         if (code === 0) {
           setTerminalStatus('done', '已完成');
+          hideDebugBanner();
         } else if (code === -1) {
           setTerminalStatus('error', '已停止');
+          hideDebugBanner();
         } else if (code === -2) {
           setTerminalStatus('error', '超时');
+          showDebugBanner('TIMEOUT');
         } else {
           setTerminalStatus('error', `退出码 ${code}`);
+          showDebugBanner(code);
         }
+      } else if (ev.line && !ev.is_end) {
+        // 命令开始有输出时，隐藏上一次的错误提示条
+        hideDebugBanner();
       }
       break;
     case 'error':
@@ -4092,19 +4484,30 @@ function handleEvent(ev) {
       if (m) {
         const p = Number(ev.prompt_tokens) || 0;
         const c = Number(ev.completion_tokens) || 0;
+        const hit = Number(ev.cache_hit_tokens) || 0;
         if (p || c) {
           const b = usageState.balances[ev.model_id || activeModelId()];
           let costTxt = '';
-          if (b && b.pricing) {
+          // 优先用后端下发的权威人民币成本（与成本上限提示、trace 同源，
+          // 已按"缓存命中/未命中"分档计价），旧字段缺失时回退到前端估算。
+          if (ev.cost_cny != null) {
+            costTxt = ' · 约 ¥' + Number(ev.cost_cny).toFixed(2);
+          } else if (b && b.pricing) {
             const cost = estCost({ prompt_tokens: p, completion_tokens: c }, b.pricing);
             if (cost != null) {
               costTxt = ' · 约 ' + curSymbol(b.pricing.currency) + cost.toFixed(4);
             }
           }
+          // 缓存命中率：Agent 每轮重发相同前缀，命中率就是省钱率（DeepSeek 命中价约为全价 1/30）。
+          let hitTxt = '';
+          if (hit > 0 && p > 0) {
+            const pct = Math.round((hit / p) * 100);
+            hitTxt = ' · 缓存命中 ' + pct + '%（' + fmtTokens(hit) + ' token 走了低价档）';
+          }
           m._turnUsage = {
             prompt: p, completion: c,
             text: '📊 本条任务消耗：输入 ' + fmtTokens(p) + ' + 输出 ' + fmtTokens(c)
-              + ' token（' + fmtTokens(p + c) + ' 合计）' + costTxt,
+              + ' token（' + fmtTokens(p + c) + ' 合计）' + costTxt + hitTxt,
           };
           try { renderActive(); } catch (e) { /* ignore */ }
         }
@@ -5990,7 +6393,16 @@ function renderConvSearchResults(q) {
     item.innerHTML = '<span class="title">' + highlightMatch(escapeHtml(c.title || '对话'), q) + '</span>'
       + '<span class="conv-time">' + time + '</span>'
       + '<span class="del" title="删除">×</span>' + snip;
-    item.querySelector('.title').onclick = () => loadConversation(c.id);
+    item.querySelector('.title').onclick = () => {
+      if (c.id === state.convId) {
+        // 就是当前会话：滚动到底部，给点反馈
+        const msgs = document.getElementById('messages');
+        if (msgs) msgs.scrollTop = msgs.scrollHeight;
+        showToast('已经在这条对话中', 'ok');
+        return;
+      }
+      loadConversation(c.id);
+    };
     item.querySelector('.del').onclick = (e) => { e.stopPropagation(); deleteConversation(c.id); };
     el.convList.appendChild(item);
   });
@@ -6084,7 +6496,15 @@ function renderConvList() {
       badge.title = '这条对话是从手机企业微信发起的（由「手机远程控制」接入）';
       item.insertBefore(badge, item.querySelector('.conv-time'));
     }
-    item.querySelector('.title').onclick = () => loadConversation(c.id);
+    item.querySelector('.title').onclick = () => {
+      if (c.id === state.convId) {
+        const msgs = document.getElementById('messages');
+        if (msgs) msgs.scrollTop = msgs.scrollHeight;
+        showToast('已经在这条对话中', 'ok');
+        return;
+      }
+      loadConversation(c.id);
+    };
     item.querySelector('.del').onclick = (e) => { e.stopPropagation(); deleteConversation(c.id); };
     // Double-click to inline rename
     item.querySelector('.title').ondblclick = (e) => {
@@ -6203,7 +6623,7 @@ async function loadConversation(id) {
   } catch (e) {
     // 修复: 添加错误处理
     console.error('加载会话失败:', e);
-    showToast('加载会话失败', 'error');
+    showToast('加载会话失败: ' + (e.message || e), 'error');
   }
 }
 // ===================== 确认弹窗 =====================
@@ -7181,6 +7601,8 @@ function loadBadge() {
     state.models = models;
     state.modelRateBaseId = cfg.model_rate_base_id || 'auto';
     state.activeModelId = activeId;
+    state.visionModel = vis;
+    state.imageModel = img;
     fillModelSelect(models, activeId, cfg.model_rate_base_id);
   }).catch((e) => {
     // 修复: 添加错误处理
@@ -7285,6 +7707,12 @@ function showModelDetailPopover() {
   } else {
     el.mdpNoteSection.style.display = 'none';
   }
+
+  // 配套模型（视觉 / 生图）
+  const mdpVision = document.getElementById('mdpVision');
+  const mdpImage = document.getElementById('mdpImage');
+  if (mdpVision) mdpVision.textContent = state.visionModel || '—';
+  if (mdpImage) mdpImage.textContent = state.imageModel || '—';
 
   el.modelDetailPopover.hidden = false;
 }
@@ -8166,7 +8594,7 @@ function bind() {
 
 async function init() {
   // ★ 版本标识：标题栏会显示 v9，方便确认浏览器加载的是最新前端代码
-  const APP_VER = 'v20260916v57';
+  const APP_VER = 'v20260917v2';
   document.title = 'AgentStudio ' + APP_VER;
   console.log('%c[AgentStudio] 前端版本 ' + APP_VER + '（工具卡片默认折叠）', 'color:#4a9eff;font-weight:bold');
   // ★ 陈旧版本自检：解决"刷新了没用"——页面被浏览器缓存住时用户根本无从判断。
@@ -8211,6 +8639,8 @@ async function init() {
   initTheme();
   initShortcuts();
   initCmdPaletteInput();
+  initInlineQuickBar();
+  initTermDebugFix();
   newChat();
   refreshConvList();
   loadFileTree();
