@@ -57,6 +57,9 @@
     "max_cost_per_run": 5.0,
     "cost_cap_action": "ask",
     "usd_to_cny": 7.2,
+    "_comment_trace": "运行轨迹保留策略：每个会话最多保留多少次 run（按最新保留），0=不限制。",
+    "trace_max_runs_per_conv": 200,
+    "trace_max_total_runs": 3000,
     "auto_code_review": false
   },
   "background": {
