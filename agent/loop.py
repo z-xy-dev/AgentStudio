@@ -904,7 +904,12 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     emit:     callable(event_dict)
     permission_callback: callable(tool_name, tool_input) -> bool
     conv_id:  会话ID，用于 checkpoint 和 staging 目录
-    plan_callback: callable(plan_data) -> bool  (for Plan tool approval)
+    plan_callback: callable(plan_data) -> True | False | None
+                   ★ 三态，别压成布尔：
+                     True  = 用户批准计划；
+                     False = 用户**显式**拒绝（看过计划后点了拒绝）；
+                     None  = 无法确认（超时未表态 / 该通道没有审批弹窗）。
+                   None 绝不可当成"用户拒绝"，否则 agent 会去索要不存在的用户反馈。
     balance_watch: callable(run_cost_cny) -> (stop: bool, message: str)
                    每轮复查余额，低于阈值时返回 stop=True 让本轮停下并提醒。
     Returns the list of new messages to append to history.

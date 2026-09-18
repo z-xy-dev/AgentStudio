@@ -57,12 +57,19 @@ def test_rejected_text_asks_to_revise():
 
 
 def test_none_text_says_channel_limited():
-    """None → 必须说明是"通道没有审批能力"，而不是"用户拒绝"。"""
+    """None → 必须说清是"未能获得审批"，而不是"用户拒绝"。
+
+    2026-09-18 措辞修正：None 的成因不止"通道没有审批弹窗"一种，
+    还包括"计划已下发但用户超时没表态"。原文案只讲前者，会在用户
+    离开一会儿回来时给出错误归因。现在统一说"未能获得审批"并并列两种成因。
+    """
     out = _plan(lambda p: None)
-    assert "不支持计划审批" in out, out[:120]
+    assert "未能获得审批" in out, out[:160]
     assert "用户拒绝" not in out.replace("这不是用户拒绝了你的方案", ""), \
         "除了澄清句，不应再出现'用户拒绝'的表述：" + out[:200]
-    assert "不要再重复提交计划" in out, "必须明确禁止再空转一轮"
+    # 必须明确禁止 agent 再空转一轮去重做计划
+    assert ("不要" in out and ("重新提交" in out or "重复提交" in out)), \
+        "必须明确禁止再空转一轮：" + out[:200]
     print("PASS none_text_says_channel_limited")
 
 

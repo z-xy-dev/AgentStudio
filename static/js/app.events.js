@@ -288,6 +288,19 @@ function handleEvent(ev) {
       break;
     case 'plan_ready':
       // Agent 提交了实施计划，等待用户审批
+      // ★ 必须把气泡相位切到 awaiting_plan：agent 此刻正阻塞在 plan_callback
+      //   里（最长 plan_approval_timeout 秒），本轮并没有结束。若不切相位，
+      //   后面任何一个 done 事件都会把它标成"回答完成"，用户以为跑完了，
+      //   实际是卡在等自己点批准（2026-09-18 实测踩到）。
+      if (m) {
+        m._phase = 'awaiting_plan';
+        m._awaitingPlan = true;
+        // 顺手把卡在 running 的 Plan 活动标成等待，别让它一直转圈
+        (m.activities || []).forEach(a => {
+          if (a && a.name === 'Plan' && a.status === 'running') a.status = 'waiting';
+        });
+        try { renderActive(); } catch (e) { /* ignore */ }
+      }
       setStatus('📋 等待计划审批…', 'tool');
       showPlan(ev);
       break;
@@ -448,7 +461,12 @@ function handleEvent(ev) {
       }
       // ★ 检测是否因为达到最大执行轮次而结束（注意与软截止期"即将用尽"区分）
       const turnsExhausted = m && m._notices && m._notices.some(n => /已达到最大执行轮次/.test(n));
-      if (turnsExhausted) {
+      // ★ 待审批保护：agent 提交了 Plan 且仍在等用户表态时，绝不能标成"回答完成"。
+      //   把 done 降级为"计划待审批"的补充说明即可，相位保持 awaiting_plan。
+      const awaitingPlan = m && (m._awaitingPlan || m._phase === 'awaiting_plan');
+      if (awaitingPlan) {
+        setStatus('📋 计划已提交，等待你审批（批准/拒绝）', 'tool');
+      } else if (turnsExhausted) {
         m._turnsExhausted = true;
         m._stopped = true;
         setStatus('⏳ 执行轮次已用尽，可发送「继续」继续', 'stopped');
@@ -457,7 +475,8 @@ function handleEvent(ev) {
         setStatus('✅ 已回答完成', 'done');
       }
       if (m) {
-        m._phase = turnsExhausted ? 'exhausted' : 'done';
+        m._phase = awaitingPlan ? 'awaiting_plan'
+                 : (turnsExhausted ? 'exhausted' : 'done');
         // ★ 关键修复：done 事件携带模型完整最终文本，始终作为权威来源同步到 content。
         //   原来只有 m.content 为空时才用 ev.text，但此时 content 已包含 notice/初始文本，
         //   导致最终回复被丢弃。现在无条件覆盖，保证用户一定看到完整回答。
@@ -466,10 +485,16 @@ function handleEvent(ev) {
         }
         // 最终兜底：后端 _force_summary 也失败时，前端显示简短提示
         if (!m.content) {
+          // ★ 三种"没正文"的原因必须分开说，别一律"（已完成处理）"糊过去：
+          //   ① 在等计划审批 → 告诉用户去看那个弹窗；
+          //   ② 有工具调用但没总结 → 说明操作已执行；
+          //   ③ 真的什么都没有 → 如实说没有内容。
           const count = (m.tools || []).length;
-          m.content = count
-            ? `AI 执行了 ${count} 项操作但未能生成文字总结。可以在下方继续追问了解详情。`
-            : '（已完成处理）';
+          m.content = awaitingPlan
+            ? '📋 AI 已分析完毕并提交了一份实施计划，正在等待你审批。请在上方的计划面板中选择「批准」或「拒绝」。'
+            : (count
+               ? `AI 执行了 ${count} 项操作但未能生成文字总结。可以在下方继续追问了解详情。`
+               : '（本轮没有产生可显示的内容）');
         }
         // 全量重建气泡，确保状态栏从"正在生成回答"切换为"回答完成"
         try { renderActive(); } catch (e) { console.error('renderActive in done:', e); }
@@ -1084,32 +1109,47 @@ function renderBubbleStatusBar(msg) {
     badgeText = '生成回答';
     badgeClass = 'badge-writing';
     iconHtml = '<span class="typing-dots"><span></span><span></span><span></span></span>';
+  } else if (phase === 'awaiting_plan') {
+    // ★ 计划待审批：agent 正阻塞在 plan_callback 里等用户点批准/拒绝。
+    //   必须自成一个高优先级的展示态，绝不能落进下面 done/working 的兜底，
+    //   否则用户看到的是"回答完成"，而实际上什么都没有完成（2026-09-18 实测踩到）。
+    statusText = '📋 等待你审批计划';
+    badgeText = '待审批';
+    badgeClass = 'badge-working';
+    iconHtml = '<span class="spin"></span>';
+  } else if (phase === 'done' || phase === 'stopped' || phase === 'exhausted' || phase === 'error') {
+    // ★ 终态优先于 running：旧写法把 `phase === 'done'` 放在
+    //   `(? ... || running.status === 'running')` 之后，而终态到达时 activities
+    //   里常常还留着一条卡在 running 的记录（例如 Plan 工具），于是永远命中
+    //   前一个分支、走不到 done —— 状态栏显示"使用工具中"或错乱。
+    //   这里把四个终态提到 running 判断之前，一举修掉。
+    if (phase === 'done') {
+      statusText = '回答完成';
+      badgeText = '已完成';
+      badgeClass = 'badge-done';
+      iconHtml = '✓';
+    } else if (phase === 'stopped') {
+      statusText = '已停止生成';
+      badgeText = '已停止';
+      badgeClass = 'badge-stopped';
+      iconHtml = '⏹';
+    } else if (phase === 'exhausted') {
+      statusText = '执行轮次已用尽';
+      badgeText = '可继续';
+      badgeClass = 'badge-stopped';
+      iconHtml = '⏳';
+    } else {
+      statusText = '出错了';
+      badgeText = '错误';
+      badgeClass = 'badge-stopped';
+      iconHtml = '✕';
+    }
   } else if (phase === 'working' || (running && running.status === 'running')) {
     const meta = activityMeta(running || { name: 'tool', input: {}, status: 'running' });
     statusText = meta.label;
     badgeText = '使用工具中';
     badgeClass = 'badge-working';
     iconHtml = '<span class="spin"></span>';
-  } else if (phase === 'done') {
-    statusText = '回答完成';
-    badgeText = '已完成';
-    badgeClass = 'badge-done';
-    iconHtml = '✓';
-  } else if (phase === 'stopped') {
-    statusText = '已停止生成';
-    badgeText = '已停止';
-    badgeClass = 'badge-stopped';
-    iconHtml = '⏹';
-  } else if (phase === 'exhausted') {
-    statusText = '执行轮次已用尽';
-    badgeText = '可继续';
-    badgeClass = 'badge-stopped';
-    iconHtml = '⏳';
-  } else if (phase === 'error') {
-    statusText = '出错了';
-    badgeText = '错误';
-    badgeClass = 'badge-stopped';
-    iconHtml = '✕';
   }
 
   const progressHtml = total > 1 ? `<span class="bubble-status-progress">（${done}/${total} 步）</span>` : '';
@@ -1260,9 +1300,15 @@ function finishStream() {
 
   const wasStopped = state.activeMsg && (state.activeMsg._stopped || state.activeMsg._phase === 'stopped' || state.activeMsg._phase === 'exhausted');
   const turnsExhausted = state.activeMsg && state.activeMsg._turnsExhausted;
+  // ★ 待审批优先于一切终态：agent 正阻塞在 plan_callback 里等用户点批准。
+  //   SSE 流可能已因超时/缓冲而结束（finishStream 被调用），但任务并没有完成。
+  //   不特判的话，这一整套"安全网"会把它刷成"✅ 已回答完成"（2026-09-18 实测踩到）。
+  const awaitingPlan = !!(state.activeMsg && state.activeMsg._awaitingPlan);
 
   // ★ 先更新底部状态栏（无论渲染是否出错，状态栏必须正确）
-  if (wasStopped) {
+  if (awaitingPlan) {
+    setStatus('📋 计划已提交，等待你审批（批准/拒绝）', 'tool');
+  } else if (wasStopped) {
     if (turnsExhausted) {
       setStatus('⏳ 执行轮次已用尽，可发送「继续」继续', 'stopped');
     } else {
@@ -1272,7 +1318,18 @@ function finishStream() {
     setStatus('✅ 已回答完成', 'done');
   }
 
-  if (wasStopped) {
+  if (awaitingPlan) {
+    // 保持"停止"按钮可见可用：用户随时可以中止这个等待
+    el.btnAbort.hidden = false;
+    el.btnAbort.disabled = false;
+    el.btnAbort.innerHTML = '<span class="abort-icon"></span>停止';
+    el.btnAbort.classList.remove('btn-continue');
+    if (state.activeMsg) {
+      state.activeMsg._phase = 'awaiting_plan';
+      try { renderActive(); } catch (e) { console.error('renderActive(awaitingPlan):', e); }
+      try { _finalizeBubbleStatus(state.activeRow, 'awaiting_plan'); } catch (e) { /* ignore */ }
+    }
+  } else if (wasStopped) {
     el.btnAbort.hidden = false;
     el.btnAbort.disabled = false;
     el.btnAbort.innerHTML = '▶ 继续生成';
@@ -1300,11 +1357,17 @@ function finishStream() {
     if (bubble && state.activeMsg && state.activeMsg.content) {
       bubble.innerHTML = '<div class="msg-content">' + renderMarkdown(state.activeMsg.content) + '</div>';
     } else if (bubble) {
-      bubble.innerHTML = '<div class="msg-content">' + (wasStopped ? '⏹ 已停止生成' : '（已完成处理）') + '</div>';
+      // ★ 待审批时绝不能糊成"（已完成处理）"：agent 此刻正阻塞在 plan_callback
+      //   里等用户点批准，什么都没完成。要说清在等什么（2026-09-18 实测踩到）。
+      const _phTxt = (state.activeMsg && state.activeMsg._awaitingPlan)
+        ? '📋 AI 已提交实施计划，正在等待你审批。'
+        : (wasStopped ? '⏹ 已停止生成' : '（本轮没有产生可显示的内容）');
+      bubble.innerHTML = '<div class="msg-content">' + _phTxt + '</div>';
     }
   });
 
   // ★ 安全网：100ms 后扫描所有气泡，修复任何卡在"正在生成回答"的状态
+  //   ★ 但如果气泡在等计划审批，跳过它 —— 那是个合法的中间态，不是"卡住"。
   _fixAllStuckBubbles(turnsExhausted ? 'exhausted' : (wasStopped ? 'stopped' : 'done'));
 
   // ★ 二次安全网：500ms 后再扫一遍（防止 RAF 或其他回调在 100ms 后覆盖）
@@ -1329,8 +1392,14 @@ function finishStream() {
   state.abortCtrl = null;
   state.activeBubble = null;
   state.activeRow = null;
-  state.activeMsg = null;
-  if (turnsExhausted) {
+  // ★ 待审批时不能把 activeMsg 置空：resolvePlan 还要靠它清掉 _awaitingPlan 标记。
+  //   其它分支照旧置空。
+  if (!awaitingPlan) {
+    state.activeMsg = null;
+  }
+  if (awaitingPlan) {
+    // 计划待审批：保持提示可见，不要自动清除（用户可能过一会儿才回来看）
+  } else if (turnsExhausted) {
     // 轮次用尽时保持提示可见，不自动清除
   } else if (el.statusPill && !el.statusPill.textContent.includes('已停止')) {
     setStatus('✅ 已回答完成', 'done');
@@ -1352,6 +1421,10 @@ function _fixAllStuckBubbles(targetPhase) {
   document.querySelectorAll('.bubble-status-text').forEach((txtEl) => {
     const bar = txtEl.closest('.bubble-status-bar');
     if (!bar) return;
+    // ★ 待审批是个**合法的中间态**，不是"卡住"：agent 正阻塞在 plan_callback
+    //   里等用户点批准。这里必须跳过，否则这套安全网会把"等待你审批计划"
+    //   强刷成"回答完成" —— 用户以为跑完了，实际什么都没完成（2026-09-18 实测踩到）。
+    if (bar.classList.contains('awaiting_plan')) return;
     // 如果已经是目标状态，跳过
     if (bar.classList.contains(targetPhase)) return;
     // 只修复活跃状态（writing/thinking/working）
@@ -1383,15 +1456,23 @@ function _finalizeBubbleStatus(rowEl, phase) {
   if (!rowEl) return;
   const bar = rowEl.querySelector('.bubble-status-bar');
   if (!bar) return;
-  bar.classList.remove('thinking', 'writing', 'working');
+  bar.classList.remove('thinking', 'writing', 'working', 'awaiting_plan');
   bar.classList.add(phase);
   const textEl = bar.querySelector('.bubble-status-text');
   if (textEl) {
-    if (phase === 'done') textEl.textContent = '回答完成';
+    if (phase === 'awaiting_plan') textEl.textContent = '📋 等待你审批计划';
+    else if (phase === 'done') textEl.textContent = '回答完成';
     else if (phase === 'stopped') textEl.textContent = '已停止生成';
     else if (phase === 'exhausted') textEl.textContent = '执行轮次已用尽';
   }
-  if (phase === 'done') {
+  if (phase === 'awaiting_plan') {
+    // 合法中间态：agent 阻塞在 plan_callback 里等用户点批准。
+    // 图标用 spinner（还在等），徽标单独给一个"待审批"，视觉上区别于"已完成"。
+    const badge = bar.querySelector('.bubble-status-badge');
+    if (badge) { badge.textContent = '待审批'; badge.className = 'bubble-status-badge badge-working'; }
+    const icon = bar.querySelector('.bubble-status-icon');
+    if (icon) icon.innerHTML = '<span class="spin"></span>';
+  } else if (phase === 'done') {
     const badge = bar.querySelector('.bubble-status-badge');
     if (badge) { badge.textContent = '已完成'; badge.className = 'bubble-status-badge badge-done'; }
     const icon = bar.querySelector('.bubble-status-icon');

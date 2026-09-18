@@ -1153,18 +1153,42 @@ def chat_agent():
         return d is True
 
     def plan_callback(plan_data):
-        """Submit a plan for user approval. Blocks until user decides."""
+        """Submit a plan for user approval. Blocks until user decides.
+
+        ★ 三态返回（与 agent/tools/task.py 的 _plan 契约一致）：
+          True  → 用户点了批准；
+          False → 用户**显式**点了拒绝（他看到了计划）；
+          None  → 等待超时，或事件没能送达（页面刷新/SSE 断连）——
+                  这**不是**用户拒绝了方案，绝不能伪装成 False。
+
+        旧实现是 `return d is True`，把「超时」和「显式拒绝」压成同一个
+        False，agent 于是收到"❌ 计划被用户拒绝，请根据用户反馈调整方案"，
+        在一个压根没人看过计划的情况下，跑去向用户索要"调整意见"——
+        白烧一轮 token，用户还一头雾水（2026-09-18 实测踩到）。
+        """
         plan_id = uuid.uuid4().hex
         # 加锁创建 PLAN_APPROVAL 条目
+        # plan 内容一并存进来：plan_ready 是一次性 SSE 事件，页面刷新后就丢了，
+        # 留着内容才能让前端重连/刷新后通过 /api/plan/pending 把它捞回来。
         with _LOCK:
-            PLAN_APPROVAL[plan_id] = {"event": threading.Event(), "decision": None}
+            PLAN_APPROVAL[plan_id] = {"event": threading.Event(), "decision": None,
+                                      "plan": plan_data, "conv_id": conv["id"],
+                                      "created_at": time.time()}
         q.put({"type": "plan_ready", "plan_id": plan_id, "plan": plan_data})
         # event.wait 不需要锁（阻塞操作）
-        PLAN_APPROVAL[plan_id]["event"].wait(timeout=600)
+        # ★ 超时给了 3600s（原 600s）：用户可能在长任务里离开一会儿再回来，
+        #   10 分钟就判「无人审批」太急；wakeup 由 plan_ready 驱动，长一点无成本。
+        _timeout = float((config.get("agent") or {}).get("plan_approval_timeout", 3600) or 3600)
+        got = PLAN_APPROVAL[plan_id]["event"].wait(timeout=_timeout)
         # 加锁读取结果并清理条目
         with _LOCK:
-            d = PLAN_APPROVAL[plan_id].get("decision")
-            del PLAN_APPROVAL[plan_id]
+            ent = PLAN_APPROVAL.get(plan_id) or {}
+            d = ent.get("decision")
+            PLAN_APPROVAL.pop(plan_id, None)
+        if not got or d is None:
+            # 超时 / 通道没送达：明确告诉上层"这次没人审批"，由 _plan 决定怎么措辞
+            _log(f"[Plan] 未在 {int(_timeout)}s 内收到审批（plan_id={plan_id}），按“通道无法确认”返回")
+            return None
         return d is True
 
     def abort_check():
@@ -1679,6 +1703,34 @@ def api_permission():
             pend["event"].set()
             return jsonify({"ok": True})
     return jsonify({"ok": False, "error": "unknown perm_id"})
+
+@app.route("/api/plan/pending", methods=["GET"])
+def api_plan_pending():
+    """列出当前所有"等待用户审批"的计划。
+
+    存在的理由：`plan_ready` 是随聊天 SSE 一次性下发的事件，用户刷新页面、
+    切标签或断线重连之后，那个弹窗就再也回不来了 —— 而 agent 正在
+    plan_callback 里阻塞等待（最长 plan_approval_timeout 秒）。结果是两边
+    互相干等：agent 等审批，用户不知道有东西在等他。
+    前端在启动 / 重连 / 切换会话时拉这个接口，把漏掉的计划补弹出来。
+
+    可选 query: conversation_id —— 只看某个会话的待审批计划。
+    """
+    cid = (request.args.get("conversation_id") or "").strip()
+    with _LOCK:
+        items = []
+        for pid, ent in PLAN_APPROVAL.items():
+            if cid and ent.get("conv_id") != cid:
+                continue
+            items.append({
+                "plan_id": pid,
+                "plan": ent.get("plan") or {},
+                "conversation_id": ent.get("conv_id"),
+                "created_at": ent.get("created_at"),
+            })
+    # 新的排前面
+    items.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
+    return jsonify({"ok": True, "plans": items})
 
 @app.route("/api/plan", methods=["POST"])
 def api_plan_approve():

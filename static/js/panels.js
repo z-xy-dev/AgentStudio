@@ -2302,6 +2302,18 @@
     initPorts();
     initWf();
     initGit();
+    // ★ 补齐"刷新/重连后丢失的待审批计划"：plan_ready 是随 SSE 一次性下发的事件，
+    //   页面一刷新就永远收不到了，而 agent 还在后端阻塞等审批。启动时主动拉一次。
+    try { if (typeof checkPendingPlans === 'function') checkPendingPlans(true); } catch (e) { /* ignore */ }
+    // 切回标签页 / 网络恢复时再查一次：这两个时刻最容易漏事件
+    try {
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && typeof checkPendingPlans === 'function') checkPendingPlans();
+      });
+      window.addEventListener('online', () => {
+        if (typeof checkPendingPlans === 'function') checkPendingPlans();
+      });
+    } catch (e) { /* ignore */ }
   }
 
   if (document.readyState === 'loading') {

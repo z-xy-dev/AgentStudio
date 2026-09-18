@@ -22,6 +22,17 @@ async function resolvePlan(decision) {
   const pid = state.planId;
   state.planId = null;
   closeModal('planModal');
+  // ★ 用户已表态：清掉待审批标记，让气泡相位回到正常轨道
+  try {
+    const m = state.activeMsg;
+    if (m && m._awaitingPlan) {
+      m._awaitingPlan = false;
+      if (m._phase === 'awaiting_plan') m._phase = decision ? 'working' : 'thinking';
+      renderActive();
+    }
+  } catch (e) { /* ignore */ }
+  // 无论本地状态如何，都不要让"待审批"提示留在界面上
+  _hidePendingPlanHint();
   if (pid) {
     await fetch('/api/plan', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -33,6 +44,55 @@ async function resolvePlan(decision) {
       setStatus('❌ 计划已拒绝，等待调整…', 'tool');
     }
   }
+}
+
+// ============ 待审批计划的"可回看"入口 ============
+// plan_ready 是随聊天 SSE 一次性下发的事件：用户刷新页面、切标签或断线重连后，
+// 那个弹窗就再也回不来了 —— 而 agent 正在后端 plan_callback 里阻塞等待。
+// 结果是两边互相干等。这里在启动 / 重连 / 切会话时主动拉一次，把漏掉的补弹出来。
+let _pendingPlanHintEl = null;
+
+function _hidePendingPlanHint() {
+  if (_pendingPlanHintEl && _pendingPlanHintEl.parentNode) {
+    _pendingPlanHintEl.parentNode.removeChild(_pendingPlanHintEl);
+  }
+  _pendingPlanHintEl = null;
+}
+
+function _showPendingPlanHint(count) {
+  _hidePendingPlanHint();
+  if (!count) return;
+  const bar = document.createElement('div');
+  bar.className = 'pending-plan-hint';
+  bar.textContent = `📋 有 ${count} 份计划正在等待你审批，点此查看`;
+  bar.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:84px;z-index:9999;' +
+    'padding:8px 16px;border-radius:20px;cursor:pointer;font-size:13px;' +
+    'background:#f59e0b;color:#fff;box-shadow:0 4px 14px rgba(0,0,0,.18)';
+  bar.addEventListener('click', () => checkPendingPlans(true));
+  document.body.appendChild(bar);
+  _pendingPlanHintEl = bar;
+}
+
+async function checkPendingPlans(force) {
+  try {
+    const qs = state.convId ? `?conversation_id=${encodeURIComponent(state.convId)}` : '';
+    const r = await fetch('/api/plan/pending' + qs);
+    if (!r.ok) return;
+    const data = await r.json();
+    const plans = (data && data.plans) || [];
+    if (!plans.length) {
+      _hidePendingPlanHint();
+      return;
+    }
+    // 只有当前没有弹窗在展示时才自动弹，避免打断用户正在做的事
+    if (!state.planId || force) {
+      const p = plans[0];
+      showPlan({ plan_id: p.plan_id, plan: p.plan });
+      if (plans.length > 1) _showPendingPlanHint(plans.length);
+    } else {
+      _showPendingPlanHint(plans.length);
+    }
+  } catch (e) { /* 网络失败静默：这只是补漏，不阻塞主流程 */ }
 }
 
 // ===================== Todo 列表 =====================
