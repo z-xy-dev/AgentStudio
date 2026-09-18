@@ -1,0 +1,590 @@
+"""AgentStudio agent tools - fs."""
+import os
+import re
+import json
+import subprocess
+import glob as globlib
+import time
+import tempfile
+import threading
+import queue
+import uuid
+import sys
+import difflib
+from collections import OrderedDict
+
+from .. import providers
+from ..ignore import load_ignore
+from .helpers import (
+    _tool_log,
+    _smart_decode,
+    _strip_ansi,
+    _extract_preview_url,
+)
+def _resolve(project_dir, path, require_allowed=True):
+    """Resolve a path and check access permissions.
+
+    - Absolute paths are used directly
+    - Relative paths are joined with project_dir
+    - Paths are validated against the access whitelist
+
+    Returns the resolved absolute path, or None if access is denied.
+    """
+    from .. import fs_access
+    resolved, error = fs_access.resolve_path(path, project_dir, require_allowed=require_allowed)
+    if error:
+        return None, error
+    return resolved, None
+
+def _resolve_or_error(path, project_dir, tool_name="Tool"):
+    """Helper: resolve path, return (full_path, error_msg_or_None)."""
+    full, err = _resolve(project_dir, path)
+    if err:
+        return None, f"[{tool_name}] {err}"
+    return full, None
+
+def _read(path, project_dir, offset, limit, abort_check=None):
+    full, err = _resolve_or_error(path, project_dir, "Read")
+    if err:
+        return err
+    if not os.path.isfile(full):
+        return f"[Read] 文件不存在: {path}"
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as f:
+            # 检查文件大小，大文件逐行读取以便及时响应中止
+            if abort_check:
+                f.seek(0, 2)
+                file_size = f.tell()
+                f.seek(0)
+                # 大文件读取前检查中止
+                if file_size > 1024 * 1024:  # >1MB
+                    if abort_check():
+                        return "[Read] 操作已被中止"
+                    # 逐行读取以便检查中止
+                    lines = []
+                    for line_num, line in enumerate(f):
+                        lines.append(line)
+                        if line_num % 100 == 0 and abort_check():
+                            return f"[Read] 操作已被中止（已读取 {line_num+1} 行）"
+                else:
+                    lines = f.readlines()
+            else:
+                lines = f.readlines()
+    except Exception as e:
+        return f"[Read] 无法读取: {e}"
+    total = len(lines)
+    offset = max(1, int(offset or 1))
+    limit = int(limit or 2000)
+    chunk = lines[offset - 1: offset - 1 + limit]
+    body = "".join(chunk)
+    head = f"（文件 {path}，共 {total} 行，显示第 {offset}–{min(offset - 1 + limit, total)} 行）\n"
+    if len(body) > 12000:
+        body = body[:12000] + "\n... (内容过长已截断)"
+    return head + body
+
+EDIT_FUZZY_THRESHOLD = 0.70  # 模糊匹配接受阈值
+
+def _norm_for_edit(s):
+    """归一化文本以便容错匹配。
+
+    返回 (norm_text, offsets)，offsets[i] = norm_text[i] 对应的原始下标（末尾带哨兵）。
+    处理：CRLF/CR → LF、制表符 → 空格、删除行尾空白。
+    """
+    out, offsets = [], []
+    i, n = 0, len(s)
+    at_line_start = True  # 行首缩进统一成一个空格（tab 与任意数量空格等价）
+    while i < n:
+        ch = s[i]
+        if ch == "\r":
+            out.append("\n")
+            offsets.append(i)
+            i += 2 if (i + 1 < n and s[i + 1] == "\n") else 1
+            at_line_start = True
+            continue
+        if ch == "\n":
+            out.append("\n")
+            offsets.append(i)
+            i += 1
+            at_line_start = True
+            continue
+        if ch in " \t":
+            j = i
+            while j < n and s[j] in " \t":
+                j += 1
+            if j >= n or s[j] in "\r\n":
+                i = j  # 行尾空白，丢弃
+                continue
+            if at_line_start:
+                out.append(" ")
+                offsets.append(i)
+                i = j  # 整段缩进只记一个空格
+            else:
+                out.append(" ")
+                offsets.append(i)
+                i += 1
+            continue
+        out.append(ch)
+        offsets.append(i)
+        i += 1
+        at_line_start = False
+    offsets.append(n)
+    return "".join(out), offsets
+
+def _line_no(text, idx):
+    """下标 → 行号（1 起）。"""
+    return text.count("\n", 0, idx) + 1
+
+def _fuzzy_candidates(content_lines, old_lines, limit=300):
+    """挑出值得比较的窗口起点：先用首行/最长行快速筛选，避免 O(n×m) 全扫。"""
+    n = len(old_lines)
+    first = old_lines[0].strip()
+    cands = []
+    if first:
+        cands = [i for i, ln in enumerate(content_lines) if ln.strip() == first]
+    if not cands:
+        key = max(old_lines, key=lambda x: len(x.strip())).strip()
+        if key:
+            cands = [i for i, ln in enumerate(content_lines) if key in ln]
+    if not cands:
+        cands = list(range(max(0, len(content_lines) - n + 1)))
+    return cands[:limit]
+
+def _locate_old_string(content, old):
+    """在 content 中定位 old，带三级容错。
+
+    返回 dict：
+      status : 'ok' | 'multiple' | 'notfound'
+      mode   : 'exact' | 'normalized' | 'fuzzy'   (仅 ok)
+      start / end / matched                        (仅 ok)
+      count / occurrences [(行号, 片段)]           (仅 multiple)
+      best {'start_line','end_line','similarity','snippet'}  (仅 notfound)
+    """
+    # 1) 精确匹配
+    idx = content.find(old)
+    if idx >= 0:
+        if content.find(old, idx + 1) < 0:
+            return {"status": "ok", "mode": "exact", "start": idx,
+                    "end": idx + len(old), "matched": old}
+        occ, pos = [], idx
+        while pos >= 0 and len(occ) < 5:
+            occ.append((_line_no(content, pos), content[pos:pos + len(old)].split("\n")[0][:80]))
+            pos = content.find(old, pos + 1)
+        return {"status": "multiple", "count": content.count(old), "occurrences": occ}
+
+    # 2) 归一化匹配（行尾空白 / 制表符 / CRLF）
+    norm_content, offsets = _norm_for_edit(content)
+    norm_old = _norm_for_edit(old)[0]
+    if norm_old:
+        nidx = norm_content.find(norm_old)
+        if nidx >= 0:
+            if norm_content.find(norm_old, nidx + 1) < 0:
+                start, end = offsets[nidx], offsets[nidx + len(norm_old)]
+                return {"status": "ok", "mode": "normalized", "start": start,
+                        "end": end, "matched": content[start:end]}
+            return {"status": "multiple", "count": norm_content.count(norm_old),
+                    "occurrences": [(_line_no(content, offsets[nidx]),
+                                     content[offsets[nidx]:offsets[nidx] + 80].split("\n")[0])]}
+
+    # 3) 行级模糊匹配
+    content_lines = content.split("\n")
+    old_lines = old.replace("\r\n", "\n").split("\n")
+    while old_lines and not old_lines[0].strip():
+        old_lines.pop(0)
+    while old_lines and not old_lines[-1].strip():
+        old_lines.pop()
+    if not old_lines:
+        return {"status": "notfound", "best": None}
+
+    n = len(old_lines)
+    target = "\n".join(old_lines)
+    scored = []
+    for i in _fuzzy_candidates(content_lines, old_lines):
+        window = "\n".join(content_lines[i:i + n])
+        if not window.strip():
+            continue
+        scored.append((difflib.SequenceMatcher(None, window, target).ratio(), i))
+    if not scored:
+        return {"status": "notfound", "best": None}
+
+    scored.sort(reverse=True)
+    best_ratio, best_i = scored[0]
+    snippet = "\n".join(content_lines[best_i:best_i + n])
+    if best_ratio < EDIT_FUZZY_THRESHOLD:
+        return {"status": "notfound", "best": {
+            "start_line": best_i + 1, "end_line": best_i + n,
+            "similarity": best_ratio, "snippet": snippet}}
+
+    runner_ratio, runner_i = scored[1] if len(scored) > 1 else (0.0, -1)
+    if runner_ratio >= EDIT_FUZZY_THRESHOLD and best_ratio - runner_ratio < 0.03:
+        # 两处都高度相似 → 有歧义，宁可让模型补上下文也不要替它乱选
+        return {"status": "multiple", "count": 2, "occurrences": [
+            (best_i + 1, content_lines[best_i][:80]),
+            (runner_i + 1, content_lines[runner_i][:80])]}
+
+    start = len("\n".join(content_lines[:best_i])) + (1 if best_i > 0 else 0)
+    return {"status": "ok", "mode": "fuzzy", "start": start,
+            "end": start + len(snippet), "matched": snippet,
+            "similarity": best_ratio}
+
+def _edit_multiple_message(path, old, loc):
+    """old_string 不唯一时的提示：给出位置，让模型补上下文。"""
+    occ = loc.get("occurrences") or []
+    pos = "、".join(f"第 {ln} 行" for ln, _ in occ[:5])
+    extra = "（仅列出前 5 处）" if len(occ) >= 5 else ""
+    return (f"[Edit] old_string 在 {path} 中出现 {loc.get('count', '多')} 次，无法确定改哪一处：{pos}{extra}\n"
+            f"  请在 old_string 前后多带几行上下文让它唯一，或改用 MultiEdit 一次性改多处。")
+
+def _edit_notfound_message(path, content, old, best):
+    """未命中时的自纠提示：指出最接近的位置和差异，而不是干巴巴一句"未找到"。"""
+    head = (f"[Edit] 未在 {path} 中找到 old_string。已尝试容错匹配"
+            f"（忽略行尾空白/制表符/换行符差异、模糊匹配）仍未命中。\n")
+    if not best:
+        return head + "  该文件可能不含你描述的内容，请先用 Read 查看真实内容再改。"
+
+    sim = f"{best['similarity'] * 100:.0f}%"
+    snippet = best["snippet"]
+    if len(snippet) > 800:
+        snippet = snippet[:800] + "\n  ...(已截断)"
+    quoted = "\n".join("  | " + l for l in snippet.split("\n")[:20])
+    old_first = old.replace("\r\n", "\n").split("\n")[0]
+    return (head
+            + f"  最接近的位置：第 {best['start_line']}–{best['end_line']} 行（相似度 {sim}）\n"
+            + "  文件里该处实际是：\n"
+            + quoted + "\n"
+            + f"  你给出的原文首行是：{old_first[:80]}\n"
+            + f"  请重新 Read {path} 的第 {max(1, best['start_line'] - 3)}–{best['end_line'] + 3} 行，"
+              "然后完全照抄文件里的原文（含缩进与空行）作为 old_string 再改一次；"
+              "不要凭记忆复述原文。")
+
+def _edit(path, project_dir, old, new, abort_check=None):
+    full, err = _resolve_or_error(path, project_dir, "Edit")
+    if err:
+        return err
+    if not os.path.isfile(full):
+        return f"[Edit] 文件不存在: {path}"
+    if old == new:
+        return "[Edit] old_string 与 new_string 相同，未改动"
+    
+    # 检查中止信号
+    if abort_check and abort_check():
+        return "[Edit] 操作已被中止"
+    
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+    except Exception as e:
+        return f"[Edit] 读取失败: {e}"
+    
+    # 再次检查中止信号
+    if abort_check and abort_check():
+        return "[Edit] 操作已被中止"
+    
+    loc = _locate_old_string(content, old)
+    if loc["status"] == "multiple":
+        return _edit_multiple_message(path, old, loc)
+    if loc["status"] == "notfound":
+        return _edit_notfound_message(path, content, old, loc.get("best"))
+
+    start, end = loc["start"], loc["end"]
+    matched = loc["matched"]
+    mode = loc["mode"]
+
+    # 计算起始行号和行数变化
+    old_lines = matched.count("\n") + 1
+    new_lines = new.count("\n") + 1
+    start_line = _line_no(content, start)
+    end_line_old = start_line + old_lines - 1
+    end_line_new = start_line + new_lines - 1
+    line_diff = new_lines - old_lines
+    diff_str = f"+{line_diff}" if line_diff > 0 else str(line_diff)
+    # 写入前检查中止信号
+    if abort_check and abort_check():
+        return "[Edit] 操作已被中止"
+    
+    content = content[:start] + new + content[end:]
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(content)
+
+    note = ""
+    if mode == "normalized":
+        note = "\n  ⚠️ 容错匹配：原文与文件存在行尾空白/制表符/换行符差异，已按文件实际内容定位"
+    elif mode == "fuzzy":
+        note = (f"\n  ⚠️ 容错匹配：原文与文件不完全一致（相似度 "
+                f"{loc.get('similarity', 0) * 100:.0f}%），已按最接近位置替换，请确认结果符合预期")
+
+    return (f"[Edit] 已在 {path} 完成替换{note}\n"
+            f"  位置：第 {start_line} 行\n"
+            f"  原内容：{old_lines} 行（第 {start_line}–{end_line_old} 行）\n"
+            f"  新内容：{new_lines} 行（第 {start_line}–{end_line_new} 行）\n"
+            f"  行数变化：{diff_str} 行\n"
+            f"  影响 {old_lines}→{new_lines} 行")
+
+def _write(path, project_dir, content, abort_check=None):
+    full, err = _resolve_or_error(path, project_dir, "Write")
+    if err:
+        return err
+    
+    # 检查中止信号
+    if abort_check and abort_check():
+        return "[Write] 操作已被中止"
+    try:
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        is_new = not os.path.isfile(full)
+
+        old_lines = old_chars = 0
+        enc = "utf-8"
+        if not is_new:
+            with open(full, "rb") as f:
+                raw = f.read()
+            old_chars = len(raw)
+            old_lines = raw.count(b"\n") + (1 if raw else 0)
+            # 原文件不是 UTF-8（多为 GBK）时按其原编码写回，避免整文件变乱码
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                enc = "gbk"
+            # 整文件清空不可逆：宁可拒绝，也不要让一次误调用抹掉内容
+            if old_chars > 0 and not (content or "").strip():
+                return (f"[Write] 拒绝执行：{path} 已存在且非空（{old_lines} 行），"
+                        f"而新内容为空。整文件清空无法从 diff 里找回，"
+                        f"请提供真实内容；若确实要删除请改用 DeleteFile。")
+
+        with open(full, "w", encoding=enc) as f:
+            f.write(content)
+        lines = content.count("\n") + 1 if content else 0
+        action = "创建" if is_new else "覆盖写入"
+        msg = f"[Write] 已{action}文件: {path} ({lines} 行, {len(content)} 字符)"
+        if not is_new:
+            msg += f"\n  原文件: {old_lines} 行, {old_chars} 字符"
+            # 模型用 Write 重写大文件时很容易只吐出一部分，这里显式告警
+            if old_lines >= 30 and lines < old_lines * 0.4:
+                msg += (f"\n  ⚠️ 内容大幅减少（{old_lines} → {lines} 行），"
+                        f"请确认没有漏写；如有问题可用快照回滚。")
+            if enc != "utf-8":
+                msg += f"\n  ⚠️ 原文件非 UTF-8，已按 {enc} 编码写回，避免整文件乱码。"
+        return msg
+    except Exception as e:
+        return f"[Write] 写入失败: {e}"
+
+def _glob(pattern, subpath, project_dir):
+    base = project_dir
+    if subpath:
+        base, err = _resolve_or_error(subpath, project_dir, "Glob")
+        if err:
+            return err
+    # Check that pattern doesn't escape via .. etc.
+    # Resolve the first match and verify it's allowed (we filter results)
+    matches = []
+    for m in globlib.glob(os.path.join(base, pattern), recursive=True):
+        # Check each match against whitelist
+        from .. import fs_access
+        allowed, _ = fs_access.is_path_allowed(m, project_dir)
+        if not allowed:
+            continue
+        if os.path.isfile(m):
+            try:
+                rel = os.path.relpath(m, project_dir)
+            except ValueError:
+                rel = m  # On different drive, show full path
+            matches.append(rel)
+        if len(matches) >= 200:
+            break
+    if not matches:
+        return f"（Glob '{pattern}' 无匹配）"
+    return "\n".join(matches[:200])
+
+def _grep(pattern, glob_filter, subpath, project_dir):
+    try:
+        rx = re.compile(pattern, re.IGNORECASE)
+    except Exception as e:
+        return f"[Grep] 正则错误: {e}"
+    base = project_dir
+    if subpath:
+        base, err = _resolve_or_error(subpath, project_dir, "Grep")
+        if err:
+            return err
+    is_ignored = load_ignore(project_dir)
+    from .. import fs_access
+    results = []
+    for root, dirs, files in os.walk(base):
+        # Filter directories by whitelist
+        allowed_dirs = []
+        for d in dirs:
+            dp = os.path.join(root, d)
+            allowed, _ = fs_access.is_path_allowed(dp, project_dir)
+            if allowed:
+                allowed_dirs.append(d)
+        dirs[:] = allowed_dirs
+        for fn in files:
+            fp = os.path.join(root, fn)
+            # Check file is in allowed path
+            allowed, _ = fs_access.is_path_allowed(fp, project_dir)
+            if not allowed:
+                continue
+            try:
+                rel = os.path.relpath(fp, project_dir)
+            except ValueError:
+                rel = fp
+            if is_ignored(rel):
+                continue
+            if glob_filter and not fn.lower().endswith(glob_filter.lower().lstrip("*")):
+                continue
+            try:
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                    for i, line in enumerate(f, 1):
+                        if rx.search(line):
+                            results.append(f"{rel}:{i}: {line.rstrip()}")
+                            if len(results) >= 100:
+                                break
+            except Exception:
+                continue
+            if len(results) >= 100:
+                break
+        if len(results) >= 100:
+            break
+    if not results:
+        return f"（Grep '{pattern}' 无匹配）"
+    return "\n".join(results[:100])
+
+def _multi_edit(path, project_dir, edits, atomic=True, abort_check=None):
+    """MultiEdit: apply multiple edits to the same file in one call.
+
+    atomic=True（默认）：先把所有替换在一个副本上试算，只有全部命中才落盘。
+    否则模型常常一次发 5 处改，其中 2 处没匹配上，结果文件被改成"改了一半"的
+    不一致状态，人类还不一定看得出来。部分成功必须显式要求（atomic=false）。
+    """
+    # 检查中止信号
+    if abort_check and abort_check():
+        return "[MultiEdit] 操作已被中止"
+    
+    full, err = _resolve_or_error(path, project_dir, "MultiEdit")
+    if err:
+        return err
+    if not os.path.isfile(full):
+        return f"[MultiEdit] 文件不存在: {path}"
+    
+    # 再次检查中止信号
+    if abort_check and abort_check():
+        return "[MultiEdit] 操作已被中止"
+    
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+    except Exception as e:
+        return f"[MultiEdit] 读取失败: {e}"
+    if not isinstance(edits, list) or not edits:
+        return "[MultiEdit] 错误：edits 不能为空"
+
+    results = []
+    success_count = 0
+    failure_count = 0
+    work = content  # 在副本上试算，成功才写回
+    for i, edit in enumerate(edits):
+        # 检查中止信号（每处理几个编辑检查一次）
+        if abort_check and (i % 5 == 0) and abort_check():
+            return f"[MultiEdit] 操作已被中止（已处理 {i} 个编辑）"
+        if not isinstance(edit, dict):
+            results.append(f"  编辑{i+1}: ❌ 格式错误（应为含 old_string / new_string 的对象）")
+            failure_count += 1
+            continue
+        old = edit.get("old_string", "")
+        new = edit.get("new_string", "")
+        if old == new:
+            results.append(f"  编辑{i+1}: ⏭️ 跳过（新旧相同）")
+            continue
+        loc = _locate_old_string(work, old)
+        if loc["status"] == "multiple":
+            results.append(f"  编辑{i+1}: ❌ 原文不唯一（{loc.get('count', '多')} 处匹配），请多带几行上下文")
+            failure_count += 1
+            continue
+        if loc["status"] == "notfound":
+            best = loc.get("best")
+            where = (f"，最接近第 {best['start_line']} 行"
+                     f"（相似度 {best['similarity'] * 100:.0f}%）") if best else ""
+            results.append(f"  编辑{i+1}: ❌ 未找到原文{where}")
+            failure_count += 1
+            continue
+        start, end = loc["start"], loc["end"]
+        start_line = _line_no(work, start)
+        work = work[:start] + new + work[end:]
+        success_count += 1
+        tag = "✅" if loc["mode"] == "exact" else "✅（容错）"
+        results.append(f"  编辑{i+1}: {tag} 已替换（第 {start_line} 行起）")
+
+    head = f"[MultiEdit] 在 {path} 完成 {success_count}/{len(edits)} 处编辑："
+    if atomic and failure_count:
+        return (head + "\n" + "\n".join(results)
+                + f"\n  ⛔ atomic 模式：有 {failure_count} 处未命中，文件未做任何改动。"
+                  f"请修正上面的失败项后重试；若这些改动互不相关、确实可以只应用一部分，"
+                  f"可再次调用并传 atomic=false。")
+    if atomic:
+        head = f"[MultiEdit] 在 {path} 完成 {success_count}/{len(edits)} 处编辑（atomic，全部成功）："
+
+    # 写入前检查中止信号
+    if abort_check and abort_check():
+        return "[MultiEdit] 操作已被中止（编辑已计算但未写入文件）"
+    
+    with open(full, "w", encoding="utf-8") as f:
+        f.write(work)
+    return head + "\n" + "\n".join(results)
+
+def _delete_file(paths, project_dir, recursive=True, abort_check=None):
+    """DeleteFile: delete files or directories (batch).
+
+    Each path is validated against the access whitelist before deletion.
+    Returns a summary of results.
+    """
+    # 检查中止信号
+    if abort_check and abort_check():
+        return "[DeleteFile] 操作已被中止"
+    
+    if not paths:
+        return "[DeleteFile] 错误：paths 不能为空"
+
+    results = []
+    success_count = 0
+    fail_count = 0
+
+    for i, path in enumerate(paths):
+        # 检查中止信号
+        if abort_check and (i % 5 == 0) and abort_check():
+            return f"[DeleteFile] 操作已被中止（已处理 {i} 个路径）"
+        full, err = _resolve_or_error(path, project_dir, "DeleteFile")
+        if err:
+            results.append(f"❌ {path}: 访问被拒绝")
+            fail_count += 1
+            continue
+
+        if not os.path.exists(full):
+            results.append(f"⚠️  {path}: 路径不存在")
+            fail_count += 1
+            continue
+
+        try:
+            if os.path.isfile(full) or os.path.islink(full):
+                os.remove(full)
+                results.append(f"✅ {path}: 已删除文件")
+                success_count += 1
+            elif os.path.isdir(full):
+                if recursive:
+                    shutil.rmtree(full)
+                    results.append(f"✅ {path}: 已删除目录（递归）")
+                    success_count += 1
+                else:
+                    # Non-recursive: only delete if empty
+                    try:
+                        os.rmdir(full)
+                        results.append(f"✅ {path}: 已删除空目录")
+                        success_count += 1
+                    except OSError:
+                        results.append(f"❌ {path}: 目录非空，需 recursive=true")
+                        fail_count += 1
+            else:
+                results.append(f"❌ {path}: 未知文件类型")
+                fail_count += 1
+        except Exception as e:
+            results.append(f"❌ {path}: 删除失败 - {type(e).__name__}: {e}")
+            fail_count += 1
+
+    header = f"[DeleteFile] 完成：成功 {success_count}，失败 {fail_count}"
+    return header + "\n" + "\n".join(results)

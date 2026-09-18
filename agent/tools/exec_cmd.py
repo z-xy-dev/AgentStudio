@@ -1,0 +1,497 @@
+"""AgentStudio agent tools - exec_cmd."""
+import os
+import re
+import json
+import subprocess
+import glob as globlib
+import time
+import tempfile
+import threading
+import queue
+import uuid
+import sys
+import difflib
+from collections import OrderedDict
+
+from .. import providers
+from ..ignore import load_ignore
+from .helpers import (
+    _tool_log,
+    _smart_decode,
+    _strip_ansi,
+    _extract_preview_url,
+)
+def _bash_background(command, project_dir, cwd=None, abort_check=None, emit=None, tool_id=""):
+    """Start a long-running command in the background.
+
+    Uses the BackgroundTaskManager for tracking. Output goes to a persistent
+    log file under .agentstudio/tasks/ so it can be queried later.
+    """
+    task_id = f"bg-{uuid.uuid4().hex[:12]}"
+    tasks_dir = os.path.join(project_dir, ".agentstudio", "tasks")
+    os.makedirs(tasks_dir, exist_ok=True)
+    log_path = os.path.join(tasks_dir, f"{task_id}.log")
+    work_dir = cwd or project_dir
+
+    try:
+        if emit:
+            emit({"type": "bash_output", "tool_id": tool_id,
+                  "line": f"$ {command}  [后台运行 · task_id={task_id}]"})
+
+        # Open log file for writing
+        log_file = open(log_path, "w", encoding="utf-8", errors="replace")
+
+        if os.name == 'nt':
+            proc = subprocess.Popen(
+                command,
+                shell=True,
+                cwd=work_dir,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                # CREATE_NO_WINDOW 阻止 Windows 为每个 cmd.exe /c 分配新控制台
+                # （否则会弹出空白 cmd 窗口）；保留 NEW_PROCESS_GROUP 以便整套 kill。
+                creationflags=(getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                               | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)),
+            )
+        else:
+            proc = subprocess.Popen(
+                command,
+                shell=True,
+                cwd=work_dir,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                preexec_fn=os.setsid if hasattr(os, 'setsid') else None,
+            )
+
+        # Register with the task manager
+        bg_manager().register(task_id, proc, command, log_path, project_dir)
+
+        # Wait a few seconds for startup output
+        start = time.time()
+        wait_secs = 6
+        while time.time() - start < wait_secs:
+            if abort_check and abort_check():
+                break
+            time.sleep(0.4)
+            if proc.poll() is not None:
+                break
+
+        # Flush and read startup output
+        try:
+            log_file.flush()
+        except Exception:
+            pass
+
+        out = ""
+        try:
+            with open(log_path, "rb") as f:
+                raw = f.read()
+            out = _smart_decode(raw).strip()
+        except Exception:
+            pass
+
+        if out and emit:
+            for line in out.split("\n")[:50]:
+                if line.strip():
+                    emit({"type": "bash_output", "tool_id": tool_id, "line": line.rstrip()})
+
+        rc = proc.poll()
+        if rc is not None:
+            if emit:
+                emit({"type": "bash_output", "tool_id": tool_id, "line": "", "is_end": True, "exit_code": rc})
+            try: log_file.close()
+            except Exception: pass
+            if rc != 0:
+                return f"[后台命令已退出，退出码 {rc} · task_id={task_id}]\n{out[:4000]}\n\n请分析上述错误输出，修复问题后重试。"
+            return f"[后台命令已正常退出，退出码 {rc} · task_id={task_id}]\n{out[:2000]}"
+
+        # Check for startup errors
+        error_patterns = ["EADDRINUSE", "EPERM", "EACCES", "Cannot find module",
+                          "Error:", "FATAL", "TypeError", "ReferenceError",
+                          "command not found", "No such file", "Permission denied"]
+        found_errors = [p for p in error_patterns if p.lower() in out.lower()]
+
+        if found_errors:
+            bg_manager().stop_task(task_id)
+            try: log_file.close()
+            except Exception: pass
+
+            hints = []
+            if "EADDRINUSE" in out or "already in use" in out.lower():
+                hints.append("端口被占用：用 `netstat -ano | findstr :端口号` 查找占用进程，用 `taskkill /PID <PID> /F` 终止后重试")
+            if "EPERM" in out or "EACCES" in out or "Permission denied" in out:
+                hints.append("权限不足：文件可能被其他进程锁定，先 `taskkill /F /IM node.exe` 杀掉所有 Node 进程，删除锁文件后重试")
+            if "Cannot find module" in out or "command not found" in out:
+                hints.append("依赖缺失：运行 `npm install` 或 `pip install` 安装依赖后重试")
+
+            hint_text = "\n".join(f"  - {h}" for h in hints) if hints else "请分析上述错误信息，找到根因并修复后重试。"
+            return f"[后台命令检测到错误，进程已终止 · task_id={task_id}]\n{out[:4000]}\n\n检测到错误: {', '.join(found_errors)}\n建议修复方案:\n{hint_text}"
+
+        # Process is running cleanly
+        if emit:
+            emit({"type": "bash_output", "tool_id": tool_id,
+                  "line": f"[后台命令正在运行中 · task_id={task_id} · PID={proc.pid}]",
+                  "is_end": True, "exit_code": None})
+        # ★ 从启动输出里识别本地服务地址（dev server 都会打印 http://localhost:PORT），
+        #   推给前端自动填进「🌐 预览」面板，打通"改完代码立刻看到页面"的闭环。
+        #   用 _extract_preview_url 剥掉 ANSI 转义并去掉查询/片段，避免地址"乱码"。
+        if emit:
+            _pv_url = _extract_preview_url(out or "")
+            if _pv_url:
+                emit({"type": "preview_url", "url": _pv_url})
+        return (f"[后台命令已启动 · task_id={task_id} · PID={proc.pid}]\n"
+                f"运行 {wait_secs} 秒后未检测到错误。\n\n"
+                f"启动输出：\n{out[:2000] if out else '（无输出）'}\n\n"
+                f"可通过任务管理面板查看实时输出、停止任务。")
+
+    except Exception as e:
+        return f"[后台命令错误] {type(e).__name__}: {e}"
+
+class BackgroundTaskManager:
+    """Global registry of background tasks for tracking, querying, and stopping.
+
+    Tasks are stored per-project_dir. Each task has:
+      - id: unique task id
+      - command: the shell command
+      - proc: subprocess.Popen object (if still running)
+      - log_path: path to the log file capturing stdout+stderr
+      - status: running / exited / killed / error
+      - exit_code: int or None
+      - started_at: timestamp
+      - ended_at: timestamp or None
+      - pid: process id
+    """
+    _instance = None
+    _lock = threading.Lock()
+
+    def __init__(self):
+        self.tasks = OrderedDict()  # task_id -> task_info
+        self._watchers = {}  # task_id -> watcher thread
+
+    @classmethod
+    def get(cls):
+        if cls._instance is None:
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = cls()
+        return cls._instance
+
+    def register(self, task_id, proc, command, log_path, project_dir):
+        """Register a newly started background task."""
+        with self._lock:
+            self.tasks[task_id] = {
+                "id": task_id,
+                "command": command,
+                "proc": proc,
+                "log_path": log_path,
+                "status": "running",
+                "exit_code": None,
+                "started_at": time.time(),
+                "ended_at": None,
+                "pid": proc.pid,
+                "project_dir": project_dir,
+            }
+        # Start a watcher thread to detect when the process exits
+        self._start_watcher(task_id)
+
+    def _start_watcher(self, task_id):
+        def watch():
+            task = self.tasks.get(task_id)
+            if not task:
+                return
+            proc = task["proc"]
+            try:
+                rc = proc.wait()
+                with self._lock:
+                    t = self.tasks.get(task_id)
+                    if t and t["status"] == "running":
+                        t["status"] = "exited"
+                        t["exit_code"] = rc
+                        t["ended_at"] = time.time()
+            except Exception:
+                with self._lock:
+                    t = self.tasks.get(task_id)
+                    if t and t["status"] == "running":
+                        t["status"] = "error"
+                        t["ended_at"] = time.time()
+            # Clean up watcher entry
+            self._watchers.pop(task_id, None)
+
+        t = threading.Thread(target=watch, daemon=True)
+        self._watchers[task_id] = t
+        t.start()
+
+    def list_tasks(self, project_dir=None):
+        """List all tasks, optionally filtered by project_dir."""
+        with self._lock:
+            result = []
+            for tid, task in self.tasks.items():
+                if project_dir and task.get("project_dir") != project_dir:
+                    continue
+                # Refresh status from proc if still running
+                if task["status"] == "running" and task["proc"]:
+                    rc = task["proc"].poll()
+                    if rc is not None:
+                        task["status"] = "exited"
+                        task["exit_code"] = rc
+                        task["ended_at"] = task.get("ended_at") or time.time()
+                # Return a copy without the proc object
+                info = {k: v for k, v in task.items() if k != "proc"}
+                result.append(info)
+            return list(reversed(result))  # newest first
+
+    def get_task(self, task_id):
+        """Get task info (without proc object)."""
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if not task:
+                return None
+            if task["status"] == "running" and task["proc"]:
+                rc = task["proc"].poll()
+                if rc is not None:
+                    task["status"] = "exited"
+                    task["exit_code"] = rc
+                    task["ended_at"] = task.get("ended_at") or time.time()
+            return {k: v for k, v in task.items() if k != "proc"}
+
+    def get_output(self, task_id, tail_lines=200, offset=0):
+        """Read task output from log file.
+
+        Returns dict with lines and total count.
+        """
+        task = self.tasks.get(task_id)
+        if not task:
+            return None
+        log_path = task["log_path"]
+        if not os.path.isfile(log_path):
+            return {"lines": [], "total": 0, "offset": 0}
+        try:
+            with open(log_path, "rb") as f:
+                raw = f.read()
+            text = _smart_decode(raw)
+            lines = text.split("\n")
+            total = len(lines)
+            if offset > 0:
+                lines = lines[offset:]
+            if tail_lines and len(lines) > tail_lines:
+                lines = lines[-tail_lines:]
+            return {"lines": lines, "total": total, "offset": offset}
+        except Exception as e:
+            return {"error": str(e), "lines": [], "total": 0, "offset": 0}
+
+    def stop_task(self, task_id):
+        """Stop (kill) a running task. Returns True if stopped."""
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if not task:
+                return False, "任务不存在"
+            if task["status"] != "running":
+                return False, f"任务已处于 {task['status']} 状态"
+            proc = task["proc"]
+            if not proc:
+                return False, "无进程句柄"
+        try:
+            if os.name == "nt":
+                # Windows: use taskkill to kill the process tree
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True, timeout=5,
+                )
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            with self._lock:
+                task["status"] = "killed"
+                task["ended_at"] = time.time()
+                if task["exit_code"] is None:
+                    task["exit_code"] = -1
+            return True, "已终止"
+        except Exception as e:
+            return False, str(e)
+
+    def cleanup(self, task_id):
+        """Remove a finished task from the registry and delete its log file."""
+        with self._lock:
+            task = self.tasks.pop(task_id, None)
+        if task:
+            try:
+                if os.path.isfile(task["log_path"]):
+                    os.unlink(task["log_path"])
+            except Exception:
+                pass
+            return True
+        return False
+
+# Module-level singleton accessor
+def bg_manager():
+    return BackgroundTaskManager.get()
+
+def _bash(command, project_dir, cwd=None, timeout=30, abort_check=None, emit=None, tool_id=""):
+    """Execute shell command. Uses thread-based non-blocking output reading so that
+    abort and timeout can be detected promptly even when the command produces no output."""
+    if not command.strip():
+        return "（空命令）"
+    work_dir = cwd or project_dir
+    _tool_log(f"Bash 开始执行: timeout={timeout}s, 目录={work_dir}, 命令={command[:100]}")
+    try:
+        # Windows: 使用更可靠的UTF-8编码方案
+        is_windows = sys.platform.startswith("win")
+        if is_windows:
+            # 改进方案：对于简单的命令，尝试不使用 chcp 65001
+            # 复杂的命令或需要读取文件时，才添加编码处理
+            if "powershell" in command.lower():
+                # PowerShell 命令：处理编码问题
+                full_cmd = command
+                # 避免在命令中直接使用 chcp 65001
+                # 改为使用编码参数和环境变量
+                if "Get-Content" in command or "type " in command or "cat " in command:
+                    # 对于读取文件内容的命令，添加编码处理
+                    full_cmd = re.sub(
+                        r'Get-Content\s+(?!-Encoding)',
+                        'Get-Content -Encoding UTF8 ',
+                        command, flags=re.IGNORECASE)
+            elif any(keyword in command.lower() for keyword in ["type ", "cat ", "findstr", "find ", "dir "]):
+                # 对于可能涉及中文字符的cmd命令，使用chcp方案但要更小心
+                full_cmd = f"chcp 65001 >nul 2>&1 && {command}"
+            else:
+                # 其他命令直接执行
+                full_cmd = command
+        else:
+            full_cmd = command
+
+        env = os.environ.copy()
+        if is_windows:
+            env["PYTHONIOENCODING"] = "utf-8"
+        # 禁止 npx/npm 交互式提示安装包，避免卡死等待用户输入 y/n
+        env["npm_config_yes"] = "true"
+        env["CI"] = "true"
+
+        proc = subprocess.Popen(
+            full_cmd,
+            shell=True,
+            cwd=work_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=1,
+            env=env,
+            # Windows 下隐藏控制台窗口（无控制台父进程时 cmd.exe /c 会被分配新窗口）
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+
+        # ── 修复：用线程+队列实现非阻塞输出读取 ──
+        # proc.stdout.readline() 是阻塞的，若命令长时间无输出，
+        # 超时和 abort 检测都会被卡住。改用后台线程把输出行写入队列，
+        # 主线程循环检查队列+超时+abort，响应更及时。
+        output_queue = queue.Queue()
+        reader_done = threading.Event()
+
+        def _reader_thread():
+            """后台线程：持续读取子进程 stdout，逐行放入队列。"""
+            try:
+                while True:
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        break
+                    output_queue.put(raw)
+            except Exception:
+                pass
+            finally:
+                reader_done.set()
+
+        t = threading.Thread(target=_reader_thread, daemon=True)
+        t.start()
+
+        all_output = b""
+        start = time.time()
+        output_overflow = False
+
+        while True:
+            # 检查 abort（每次循环都检查，响应更及时）
+            if abort_check and abort_check():
+                try:
+                    proc.terminate()
+                    proc.kill()
+                except Exception:
+                    pass
+                t.join(timeout=2)
+                if emit:
+                    emit({"type": "bash_output", "tool_id": tool_id, "line": "[命令已被停止]", "is_end": True, "exit_code": -1})
+                return f"[命令已被停止]"
+
+            # 检查超时
+            elapsed = time.time() - start
+            if elapsed > timeout:
+                try:
+                    proc.terminate()
+                    proc.kill()
+                except Exception:
+                    pass
+                t.join(timeout=2)
+                captured = _smart_decode(all_output).strip()
+                timeout_msg = f"[命令超时（>{timeout}s）被终止]"
+                if captured:
+                    timeout_msg += f"\n\n--- 超时前捕获的输出 ---\n{captured[:4000]}\n--- 输出结束 ---\n\n请分析上述输出中的错误信息，尝试修复问题后重试。常见原因：端口被占用(用 netstat -ano | findstr :端口号 查找并 taskkill)、依赖缺失、权限不足等。"
+                if emit:
+                    emit({"type": "bash_output", "tool_id": tool_id, "line": f"[命令超时（>{timeout}s）被终止]", "is_end": True, "exit_code": -2})
+                return timeout_msg
+
+            # 从队列中读取可用的输出行（短超时，避免阻塞太久）
+            try:
+                raw = output_queue.get(timeout=0.1)
+            except queue.Empty:
+                # 队列空：检查进程是否已结束
+                if reader_done.is_set() and proc.poll() is not None:
+                    break
+                continue
+
+            all_output += raw
+            text_line = _smart_decode(raw).rstrip("\n\r")
+            if text_line.strip():
+                if emit:
+                    emit({"type": "bash_output", "tool_id": tool_id, "line": text_line})
+
+            # 输出超限：先终止进程再跳出，避免进程泄漏
+            if len(all_output) > 16000:
+                output_overflow = True
+                try:
+                    proc.terminate()
+                    proc.kill()
+                except Exception:
+                    pass
+                t.join(timeout=2)
+                break
+
+        # 进程结束后，排空队列中剩余的输出
+        while not output_queue.empty():
+            try:
+                raw = output_queue.get_nowait()
+                all_output += raw
+            except queue.Empty:
+                break
+
+        # 确保进程已结束并读取退出码
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+        exit_code = proc.returncode if proc.returncode is not None else -1
+
+        if output_overflow:
+            if emit:
+                emit({"type": "bash_output", "tool_id": tool_id, "line": "[输出过长，已截断]", "is_end": True, "exit_code": exit_code})
+
+        out = _smart_decode(all_output)
+        if not out.strip():
+            out = f"（命令执行完毕，退出码 {exit_code}，无输出）"
+        if len(out) > 8000:
+            out = out[:8000] + "\n... (输出过长，已截断)"
+        _tool_log(f"Bash 执行完成: 退出码={exit_code}, 输出长度={len(out)}")
+        return out
+    except Exception as e:
+        _tool_log(f"Bash 执行异常: {type(e).__name__}: {e}")
+        return f"[Bash 错误] {type(e).__name__}: {e}"
