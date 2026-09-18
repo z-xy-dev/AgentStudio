@@ -150,8 +150,85 @@ def run(rel):
         return 124, "超时（>600s）"
 
 
+def _parse_jobs(argv):
+    """解析并行度。
+
+    默认 = CPU 核数，夹在 2~8 之间。这组边界是有依据的：
+      · 下界 2：脚本里 90% 的耗时是"等子进程"（Python/node 启动 + 网络 timeout），
+        并行 2 路就能拿到接近一半的收益，且对资源几乎无压力。
+      · 上界 8：这些测试里有若干会真起进程、真扫端口、真读写临时目录，
+        并发过高会互相争抢（尤其端口类测试）反而更慢，还可能诱发偶发失败。
+    `--serial` / `-s` 强制串行（排障时用，输出与旧版逐行一致）；
+    `--jobs N` / `-j N` 显式指定。显式值不受 2~8 夹取，只兜底到 >=1。
+    """
+    jobs = None
+    serial = False
+    args = list(argv)
+    for i, a in enumerate(args):
+        if a in ("--serial", "-s"):
+            serial = True
+        elif a in ("--jobs", "-j") and i + 1 < len(args):
+            try:
+                jobs = int(args[i + 1])
+            except ValueError:
+                pass
+        elif a.startswith("--jobs=") or a.startswith("-j="):
+            try:
+                jobs = int(a.split("=", 1)[1])
+            except ValueError:
+                pass
+    if serial:
+        return 1
+    if jobs is not None:
+        return max(1, jobs)
+    try:
+        n = os.cpu_count() or 4
+    except Exception:
+        n = 4
+    return max(2, min(8, n))
+
+
+def _run_parallel(files, jobs):
+    """并行跑，但**返回结果严格保持 files 的原顺序**。
+
+    为什么要保序：回归输出是要跟历史日志逐行对比的（找"哪个脚本从 OK 变 FAIL"），
+    顺序一乱这个对比就废了。所以并行只影响执行，不影响呈现。
+
+    另一个要点：并行度靠 semaphore 限流，不用"切片分批"——切片会让慢脚本
+    （port_doctor 56s）拖住整批末尾，而限流是"谁先完谁先领下一个"，更趋近最优。
+    """
+    import threading
+    out = [None] * len(files)
+    sem = threading.Semaphore(jobs)
+    lock = threading.Lock()
+
+    def worker(idx, rel):
+        with sem:
+            try:
+                code, summary = run(rel)
+            except Exception as e:  # 子进程层意外，别拖垮整批
+                code, summary = 1, "运行器异常：%s" % type(e).__name__
+            with lock:
+                out[idx] = (rel, code, summary)
+
+    threads = []
+    for i, rel in enumerate(files):
+        t = threading.Thread(target=worker, args=(i, rel), daemon=False)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join()
+    # 兜底：极端情况下某条没落值，标成失败而不是静默丢失
+    for i, rel in enumerate(files):
+        if out[i] is None:
+            out[i] = (rel, 1, "（未收集到结果）")
+    return out
+
+
 def main():
     kw = [a for a in sys.argv[1:] if not a.startswith("-")]
+    # 并行度：默认 CPU 核数（夹在 2~8），--serial / -s 强制串行，--jobs N / -j N 指定
+    jobs = _parse_jobs(sys.argv[1:])
     files = discover(kw)
     if not files:
         print("没有匹配的测试脚本")
@@ -161,11 +238,17 @@ def main():
     print("  解释器     : %s" % PY)
     print("  node       : %s" % (NODE or "（未找到，JS 测试将跳过）"))
     print("  NODE_PATH  : %s" % (NODE_PATH or "（未设置，jsdom 测试可能失败）"))
+    print("  并行度     : %s" % (jobs if jobs > 1 else "1（串行）"))
     print()
+
+    if jobs <= 1:
+        results = [(f,) + run(f) for f in files]
+    else:
+        results = _run_parallel(files, jobs)
+
     bad = []
     skipped = []
-    for f in files:
-        code, summary = run(f)
+    for f, code, summary in results:
         if code == 127:
             skipped.append(f)
             print("  [SKIP] %-30s %s" % (f, summary))

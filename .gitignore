@@ -29,8 +29,8 @@ log/
 *.orig
 *.rej
 *.py.[0-9]*
-_probe_*.html
-_tc_*.html
+_probe_*
+_tc_*
 _pd_*.out
 # 测试用的临时沙盒目录（tests/_test_*.py 会在里面建临时工作目录）
 tests/_tmp_*/

@@ -24,37 +24,80 @@ from agent.wechat_bridge import WeChatBridge
 # "敏感目录能被拦下"，测试自己的工作目录必须在一个**明确安全**的位置，否则会与
 # 黑名单语义纠缠（实测：黑名单一度覆盖整个 ~\AppData，导致所有"应放行"用例被误拦）。
 #
-# 跑完自动清空（见 atexit），避免每跑一次就堆一批空目录。
+# ★ 清理性能（2026-09-19 实测修复）：
+#   本机 `C:\Users\ZXY\Desktop\` 下的**目录删除**固定要 ~0.4~0.9 秒/次
+#   （对比系统 temp 里是 0.008 秒）—— 桌面目录被实时监控（OneDrive / 杀软索引），
+#   每次 unlink/rmdir 都要过一道拦截。**慢的是 syscall 次数，不是文件数**：
+#     一次 rmtree 删「含 20 个子目录的父目录」= 0.53s
+#     分 20 次 rmtree 删 20 个独立目录    = 7.9s（每次 0.395s）
+#   旧实现逐个删 47 个沙盒目录 → 清理环节白烧 18.85 秒（占该脚本总时长 73%）。
+#   现在改成：**本次运行只建一个「运行容器目录」，所有沙盒都塞在它下面，
+#   退出时一次 rmtree 掉容器** —— 47 次删除降为 1 次。
 #
-# ⚠️ 清理要**留余地**：宿主有"单回合批量删除额度"，一键回归里几十个脚本同时在删
+# ⚠️ 清理仍要**留余地**：宿主有"单回合批量删除额度"，一键回归里几十个脚本同时在删
 # 临时文件，很容易把额度用完 → 报 SAFE_DELETE_BULK_CONFIRM_REQUIRED。
-# 所以 ① 只清本轮自己造的那一层（不碰别人的目录），② 单轮造得太多就整体跳过：
-# 宁可留一点垃圾，也别去撞那道闸门。
-_SANDBOX_ROOT = None
-_SANDBOX_DIRS = []          # 本轮新建的沙盒目录（**只**清这些）
-_CLEANUP_BUDGET = 60        # 单轮最多删多少个目录
+# 改成一次删容器后，单脚本只消耗 1 次删除额度，反而更安全。
+_SANDBOX_ROOT = None        # 所有运行容器都放在这里（项目内，测试目录下）
+_RUN_CONTAINER = None       # 本次运行专属容器；退出时一次删掉它
+_CONTAINER_CREATED = False
+_STALE_AGE_SEC = 120        # 超过这个年龄的历史容器视为"上轮遗留"，顺手回收
+
+
+def _reap_stale_containers(base):
+    """回收上一次遗留下来的容器目录。
+
+    为什么需要：一键回归用 `capture_output` 抓子进程输出，退出阶段的 atexit
+    不一定能跑完（管道先关），于是容器会残留。本机桌面路径下每个目录删除要
+    ~0.4s，残留累积会让后续运行越来越慢。
+
+    安全性：**只删"名字像容器 + 年龄超过 _STALE_AGE_SEC"的**，绝不碰当前进程
+    刚建的、也不碰目录里的其他东西。
+    """
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    now = time.time()
+    for n in names:
+        if not n.startswith("run_"):
+            continue
+        p = os.path.join(base, n)
+        if not os.path.isdir(p):
+            continue
+        try:
+            parts = n.split("_")
+            if len(parts) < 3:
+                continue
+            if int(parts[2]) > now - _STALE_AGE_SEC:   # 太新，可能是并发的兄弟进程在用
+                continue
+            shutil.rmtree(p, ignore_errors=True)
+        except (ValueError, OSError):
+            continue
 
 
 def _sandbox():
     """返回一个位于项目内的安全临时目录（不落在 AppData 下）。"""
-    global _SANDBOX_ROOT
-    if _SANDBOX_ROOT is None:
+    global _SANDBOX_ROOT, _RUN_CONTAINER, _CONTAINER_CREATED
+    if _RUN_CONTAINER is None:
         base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp_wechat")
         os.makedirs(base, exist_ok=True)
         _SANDBOX_ROOT = base
+        _reap_stale_containers(base)
+        # 容器名带时间戳，避免并发跑同一脚本时互相踩到
+        _RUN_CONTAINER = os.path.join(base, "run_%d_%d" % (os.getpid(), int(time.time())))
+        os.makedirs(_RUN_CONTAINER, exist_ok=True)
         atexit.register(_cleanup_sandbox)
-    d = tempfile.mkdtemp(dir=_SANDBOX_ROOT)
-    _SANDBOX_DIRS.append(d)
-    return d
+        _CONTAINER_CREATED = True
+    return tempfile.mkdtemp(dir=_RUN_CONTAINER)
 
 
 def _cleanup_sandbox():
-    """清掉本轮自己造的沙盒目录（失败不影响测试结果，也绝不越过删除额度）。"""
-    if not _SANDBOX_DIRS or len(_SANDBOX_DIRS) > _CLEANUP_BUDGET:
+    """一次删掉本次运行的容器目录（失败不影响测试结果，也只消耗 1 次删除额度）。"""
+    global _RUN_CONTAINER
+    if not _CONTAINER_CREATED or not _RUN_CONTAINER:
         return
-    for d in list(_SANDBOX_DIRS):
-        if os.path.isdir(d):
-            shutil.rmtree(d, ignore_errors=True)
+    shutil.rmtree(_RUN_CONTAINER, ignore_errors=True)
+    _RUN_CONTAINER = None
 
 
 def fake_run_agent(new_user, history, project_dir, config, emit,
