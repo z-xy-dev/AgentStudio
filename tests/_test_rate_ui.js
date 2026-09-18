@@ -7,7 +7,8 @@ const vm = require('vm');
 const { JSDOM } = require('jsdom');
 
 const ROOT = path.join(__dirname, '..');
-const src = fs.readFileSync(path.join(ROOT, 'static', 'js', 'app.js'), 'utf8');
+const { getAppSource } = require('./_appsrc.js');
+const src = getAppSource();
 const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
 
 // 抠出倍率纯函数 + fillModelSelect
@@ -30,6 +31,7 @@ const sandbox = {
     modelHint: dom.window.document.getElementById('modelHint'),
   },
   updateModelHint: () => {},
+  updateModelInfoChip: () => {},
   module: {}, exports: {},
 };
 vm.runInContext(

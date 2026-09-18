@@ -5,8 +5,8 @@
 const fs = require('fs');
 const path = require('path');
 
-const APP = path.join(__dirname, '..', 'static', 'js', 'app.js');
-const src = fs.readFileSync(APP, 'utf8');
+const { getAppSource } = require('./_appsrc.js');
+const src = getAppSource();
 
 function extractFn(name) {
   const re = new RegExp('(^|\\n)function ' + name + '\\s*\\(');

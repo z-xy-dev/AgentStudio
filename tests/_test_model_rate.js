@@ -5,8 +5,8 @@ const vm = require('vm');
 const { JSDOM } = require('jsdom');
 
 const ROOT = path.join(__dirname, '..');
-const APP = path.join(ROOT, 'static', 'js', 'app.js');
-const src = fs.readFileSync(APP, 'utf8');
+const { getAppSource } = require('./_appsrc.js');
+const src = getAppSource();
 
 // 语法闸门：整份 app.js 必须能被解析（改坏了这里先红）
 try {

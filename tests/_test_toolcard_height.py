@@ -61,7 +61,17 @@ PROBE_HTML = r"""<!DOCTYPE html>
 </head><body style="margin:0;padding:10px">
 <div id="host" style="width:1100px"></div>
 <pre id="out"></pre>
-<script src="static/js/app.js"></script>
+<script src="static/js/app.core.js"></script>
+<script src="static/js/app.usage.js"></script>
+<script src="static/js/app.editor.js"></script>
+<script src="static/js/app.diff.js"></script>
+<script src="static/js/app.filetree.js"></script>
+<script src="static/js/app.render.js"></script>
+<script src="static/js/app.events.js"></script>
+<script src="static/js/app.plan.js"></script>
+<script src="static/js/app.conv.js"></script>
+<script src="static/js/app.ui.js"></script>
+<script src="static/js/app.bootstrap.js"></script>
 <script>
 function mkBubble(inner) {
   // 必须是真实的 .msg-bubble 上下文，pre-wrap 继承链才成立

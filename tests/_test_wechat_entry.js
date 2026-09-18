@@ -21,12 +21,12 @@ const { JSDOM } = require('jsdom');
 
 const ROOT = path.join(__dirname, '..');
 const INDEX = path.join(ROOT, 'index.html');
-const APPJS = path.join(ROOT, 'static', 'js', 'app.js');
+const { getAppSource } = require('./_appsrc.js');
 const SETUP = path.join(ROOT, 'static', 'wechat_setup.html');
 const SETUP_URL = '/static/wechat_setup.html';
 
 const html = fs.readFileSync(INDEX, 'utf8');
-const appjs = fs.readFileSync(APPJS, 'utf8');
+const appjs = getAppSource();
 const BRIDGE = path.join(ROOT, 'agent', 'wechat_bridge.py');
 const bridgePy = fs.existsSync(BRIDGE) ? fs.readFileSync(BRIDGE, 'utf8') : '';
 const SERVER_PY = path.join(ROOT, 'server.py');
@@ -143,9 +143,9 @@ check('设置页能填 BotID / Secret', /bot_id|BotID|Bot ID/.test(setup) &&
 console.log('='.repeat(66));
 console.log('E. 版本号一致性（改了前端必须两处同升）');
 console.log('='.repeat(66));
-const verAttr = (html.match(/\/static\/js\/app\.js\?v=([\w.]+)/) || [])[1];
+const verAttr = (html.match(/\/static\/js\/app\.bootstrap\.js\?v=([\w.]+)/) || [])[1];
 const appVer = (appjs.match(/APP_VER\s*=\s*'([^']+)'/) || [])[1];
-check('index.html 里 app.js 带 ?v=', !!verAttr, String(verAttr));
+check('index.html 里 app.bootstrap.js 带 ?v=', !!verAttr, String(verAttr));
 check('app.js 里有 APP_VER', !!appVer, String(appVer));
 check('两处版本号一致（' + appVer + '）', verAttr && appVer && ('v' + verAttr) === appVer,
   verAttr + ' vs ' + appVer);

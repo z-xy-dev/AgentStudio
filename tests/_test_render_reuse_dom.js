@@ -14,8 +14,8 @@ catch (e) {
   process.exit(2);
 }
 
-const APP = path.join(__dirname, '..', 'static', 'js', 'app.js');
-const src = fs.readFileSync(APP, 'utf8');
+const { getAppSource } = require('./_appsrc.js');
+const src = getAppSource();
 
 // ---------- 抽取真实函数 ----------
 function extractFn(name) {

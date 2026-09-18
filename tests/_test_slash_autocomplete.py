@@ -21,7 +21,8 @@ def check(name, cond, extra=""):
         fail += 1
         print("  [FAIL] " + name + ("   " + str(extra) if extra else ""))
 
-app_src = io.open(os.path.join(ROOT, "static", "js", "app.js"), encoding="utf-8").read()
+from _appsrc import get_app_source
+app_src = get_app_source()
 pnl_src = io.open(os.path.join(ROOT, "static", "js", "panels.js"), encoding="utf-8").read()
 srv_src = io.open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
 

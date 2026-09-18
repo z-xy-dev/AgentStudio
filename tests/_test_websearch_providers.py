@@ -78,7 +78,8 @@ check("错误分支不抛出而是返回字符串", isinstance(res2, str) and re
 print("== 6. 额度展示（用量面板）==")
 import io as _io
 srv = _io.open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
-js = _io.open(os.path.join(ROOT, "static", "js", "app.js"), encoding="utf-8").read()
+from _appsrc import get_app_source
+js = get_app_source()
 css = _io.open(os.path.join(ROOT, "static", "css", "app.css"), encoding="utf-8").read()
 check("后端有 /api/search/usage", "/api/search/usage" in srv and "api.tavily.com/usage" in srv)
 check("额度接口带缓存（官方限流 10 次/10 分钟）", "_SEARCH_USAGE_CACHE" in srv and "_SEARCH_USAGE_TTL" in srv)

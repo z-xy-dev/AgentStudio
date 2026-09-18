@@ -6,8 +6,8 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 
-const APP = path.join(__dirname, '..', 'static', 'js', 'app.js');
-const src = fs.readFileSync(APP, 'utf8');
+const { getAppSource } = require('./_appsrc.js');
+const src = getAppSource();
 
 // ---------- 1. 从源码里精确抽取函数（花括号配对，跳过字符串/注释） ----------
 function extractFn(name) {
