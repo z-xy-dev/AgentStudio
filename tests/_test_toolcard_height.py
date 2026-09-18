@@ -16,16 +16,81 @@
     5) .think-body 仍然保留 pre-wrap；气泡状态栏/极简思考块也是单行高度
 
 需要 Chrome（找不到就跳过，不算失败）。用法：python _test_toolcard_height.py
+
+★ 临时文件位置（2026-09-19 改）：
+    harness 页以前用 `dir=ROOT` 写在**项目根目录**，导致每跑一次测试根目录就多一个
+    `_tc_xxxx.html` 残留（跑回归时冒出好几个，看着像忘删的调试文件）。
+    现在写到 `tests/_tmp_toolcard/run_<pid>_<ts>/`（"运行容器"模式，见 _test_wechat_bridge.py）：
+      · 退出时一次 rmtree 掉整个容器 —— 本机 Desktop 下"删目录"要 0.4~0.9 秒/次，
+        一次删比多次删省得多（详见 CORE_MECHANISMS.md「测试脚本的清理性能」）；
+      · `capture_output` 抓子进程输出时 atexit 可能跑不完 → 启动时回收超过 120 秒的旧容器。
+    页面里用 `<base href="file:///项目根/">` 兜住 `static/css/app.css` 这类**相对路径**，
+    所以 harness 不必待在根目录也能加载真实 CSS/JS。
 """
+import atexit
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
-import tempfile
+import time
 
 # 本文件在 tests/ 下，仓库根是它的上一级
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+# ---- 运行容器（避免往项目根目录扔临时文件）----
+_SANDBOX_ROOT = os.path.join(HERE, "_tmp_toolcard")
+_RUN_CONTAINER = None
+_CONTAINER_CREATED = False
+_STALE_AGE_SEC = 120        # 超过这个年龄的历史容器视为"上轮遗留"，顺手回收
+
+
+def _reap_stale_containers(base):
+    """回收上一次遗留下来的容器目录（只删"名字像容器 + 年龄够老"的）。"""
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    now = time.time()
+    for n in names:
+        if not n.startswith("run_"):
+            continue
+        p = os.path.join(base, n)
+        if not os.path.isdir(p):
+            continue
+        try:
+            parts = n.split("_")
+            if len(parts) < 3 or int(parts[2]) > now - _STALE_AGE_SEC:
+                continue
+            shutil.rmtree(p, ignore_errors=True)
+        except (ValueError, OSError):
+            continue
+
+
+def _container():
+    """本次运行专属容器；首次调用时创建，并注册退出清理。"""
+    global _RUN_CONTAINER, _CONTAINER_CREATED
+    if _RUN_CONTAINER is None:
+        os.makedirs(_SANDBOX_ROOT, exist_ok=True)
+        _reap_stale_containers(_SANDBOX_ROOT)
+        _RUN_CONTAINER = os.path.join(
+            _SANDBOX_ROOT, "run_%d_%d" % (os.getpid(), int(time.time())))
+        os.makedirs(_RUN_CONTAINER, exist_ok=True)
+        atexit.register(_cleanup_container)
+        _CONTAINER_CREATED = True
+    return _RUN_CONTAINER
+
+
+def _cleanup_container():
+    """一次删掉整个容器（失败不影响测试结果）。"""
+    global _RUN_CONTAINER
+    if not _CONTAINER_CREATED or not _RUN_CONTAINER:
+        return
+    shutil.rmtree(_RUN_CONTAINER, ignore_errors=True)
+    _RUN_CONTAINER = None
 
 CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -57,6 +122,8 @@ def find_chrome():
 
 PROBE_HTML = r"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="utf-8"><title>t</title>
+<!-- 有了 base，页面即使放在 tests/_tmp_toolcard/... 下，也能加载到项目根的真实 static/* -->
+<base href="__ROOT_URL__">
 <link rel="stylesheet" href="static/css/app.css">
 </head><body style="margin:0;padding:10px">
 <div id="host" style="width:1100px"></div>
@@ -140,23 +207,19 @@ def main():
         print("0 通过 / 0 失败 (skipped)")
         return 0
 
-    tmp = tempfile.NamedTemporaryFile("w", suffix=".html", prefix="_tc_",
-                                     dir=ROOT, delete=False, encoding="utf-8")
-    try:
-        tmp.write(PROBE_HTML)
-        tmp.close()
-        url = "file:///" + tmp.name.replace("\\", "/")
-        cmd = [chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
-               "--allow-file-access-from-files", "--hide-scrollbars",
-               "--virtual-time-budget=8000", "--dump-dom", url]
-        p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=180)
-        dom = p.stdout or ""
-    finally:
-        try:
-            os.unlink(tmp.name)
-        except OSError:
-            pass
+    # 写进"运行容器"，不碰项目根目录。用 <base> 指向根目录，static/* 照常解析。
+    root_url = "file:///" + ROOT.replace("\\", "/").rstrip("/") + "/"
+    tmp_path = os.path.join(_container(), "harness.html")
+    with io.open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(PROBE_HTML.replace("__ROOT_URL__", root_url))
+
+    url = "file:///" + tmp_path.replace("\\", "/")
+    cmd = [chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
+           "--allow-file-access-from-files", "--hide-scrollbars",
+           "--virtual-time-budget=8000", "--dump-dom", url]
+    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", timeout=180)
+    dom = p.stdout or ""
 
     m = re.search(r"RESULT_JSON:(\{.*?\})</pre>", dom, re.S)
     if not m:
