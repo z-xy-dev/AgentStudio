@@ -350,7 +350,13 @@ function hideSlashDropdown() {
 
 // ===================== Token 计数器 =====================
 let _tokenDebounce = null;
-let _ctxRealTokens = null;   // 最近一次请求的真实 prompt_tokens（含 system+tools，比估算准）
+// 最近一次请求的真实 prompt_tokens（由 app.core.js 的 handleUsage 写入，
+// 含 system+tools+全部历史，比字符估算准）。挂在全局对象上是为了让后端
+// /api/tokens/count 也能读到，从而前后端口径一致。
+// 注意：不能直接写 `window`——回归测试会在无 DOM 的 Node 里 eval 本文件。
+const _ctxRoot = (typeof window !== 'undefined') ? window
+  : (typeof globalThis !== 'undefined') ? globalThis : {};
+if (typeof _ctxRoot._ctxRealTokens === 'undefined') _ctxRoot._ctxRealTokens = null;
 
 function updateTokenCounter() {
   clearTimeout(_tokenDebounce);
@@ -369,13 +375,11 @@ function updateTokenCounter() {
           messages,
           new_message: newMsg,
           model_id: activeModelId(),
+          real_tokens: _ctxRoot._ctxRealTokens || 0,
         }),
       });
       const data = await r.json();
-      let tokens = data.estimated_tokens || 0;
-      // 字符估算覆盖不到 system prompt 和工具 schema；真实 prompt_tokens
-      // （usage 事件）比它准，取大者显示
-      if (_ctxRealTokens && _ctxRealTokens > tokens) tokens = _ctxRealTokens;
+      const tokens = data.estimated_tokens || 0;
       const max = data.max_context || 200000;
       const pct = Math.min(100, Math.round(tokens / max * 1000) / 10);
       const display = '上下文 ≈' + formatTokens(tokens) + ' / ' + formatTokens(max) + ` (${pct}%)`;
@@ -394,7 +398,7 @@ function updateTokenCounter() {
 }
 
 function resetCtxUsage() {
-  _ctxRealTokens = null;             // 换会话后旧上下文数据作废
+  _ctxRoot._ctxRealTokens = null;    // 换会话后旧上下文数据作废
   updateTokenCounter();
 }
 

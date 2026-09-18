@@ -75,6 +75,38 @@ small = [{"role": "system", "content": "hi"}, {"role": "user", "content": "hello
 f3, a3 = enforce_context_budget(small, cfg, emit=None)
 chk("budget: 未超预算不动", a3 == "" and f3 < 100, f"action={a3!r}")
 
+# ---- 6. 固定开销（system prompt + 工具 schema）必须计入 ----
+# 旧实现只算 messages，导致"新会话"看起来才用 30%，实际模型侧已吃掉一大截。
+base = _context_tokens([{"role": "user", "content": "hi"}])
+chk("overhead: 默认 0 时与纯 messages 等价",
+    _context_tokens([{"role": "user", "content": "hi"}], 0) == base, f"{base}")
+with_ov = _context_tokens([{"role": "user", "content": "hi"}], 9600)
+chk("overhead: 计入后精确加和", with_ov == base + 9600, f"{base} -> {with_ov}")
+chk("overhead: 负数被夹到 0",
+    _context_tokens([{"role": "user", "content": "hi"}], -500) == base)
+chk("overhead: 空值安全",
+    _context_tokens([{"role": "user", "content": "hi"}], None) == base)
+# 预算判定也用同一口径：只有 messages 没超、加上开销才超 → 必须触发压缩
+big = [{"role": "system", "content": "S" * 1000}]
+for i in range(10):
+    big.append({"role": "assistant", "content": "a" * 200})
+    big.append({"role": "tool", "tool_call_id": "t%d" % i, "content": "Z" * 8000})
+cfg_ov = {"max_context_tokens": 30000, "tool_output_keep_recent": 8, "tool_output_stub_chars": 300}
+f4, a4 = enforce_context_budget([dict(m) for m in big], cfg_ov, emit=None, overhead=0)
+f5, a5 = enforce_context_budget([dict(m) for m in big], cfg_ov, emit=None, overhead=25000)
+chk("overhead: 计入后才会触发压缩（旧口径漏判）",
+    a4 == "" and a5 != "", f"no_ov={a4!r}({f4}) with_ov={a5!r}({f5})")
+# 三级压缩跑完仍超预算（纯对话历史本身就压不下去）时必须自报 overflow，
+# 而不是假装成功——上层据此知道"这个会话真的到顶了"。
+chk("overhead: 压不下去时如实报 overflow（不假装成功）",
+    a5 == "overflow", f"a5={a5!r}")
+# 把固定开销调小到可压下来的档位，验证能真正回到预算内
+f6, a6 = enforce_context_budget([dict(m) for m in big], cfg_ov, emit=None, overhead=2000)
+chk("overhead: 可压时回到预算内", f6 <= 30000, f"f6={f6}, action={a6!r}")
+# get_session_overhead 必须容错（脏 project_dir / config 不能抛）
+from agent.loop import get_session_overhead
+chk("overhead: 脏参数不抛异常", isinstance(get_session_overhead(None, None), int))
+
 print("PASS %d / FAIL %d" % (len(ok), len(bad)))
 for x in ok:
     print("  ok   -", x)

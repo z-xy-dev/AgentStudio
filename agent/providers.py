@@ -54,6 +54,10 @@ def reasoning_blocked(model):
     return (model or "").lower() in _REASONING_BLOCKED
 
 
+# 别名：给 server/UI 层用更明确的读法（只读，不改任何配置）。
+is_reasoning_blocked = reasoning_blocked
+
+
 
 class ProviderError(Exception):
     pass
@@ -108,13 +112,14 @@ def _stream_openai(url, headers, payload, proxy=None):
                         _m = (payload.get("model") or "").lower()
                         if _m:
                             _REASONING_BLOCKED.add(_m)
+                        # ⚠️ 这里**不推荐任何具体模型名**。模型盘点随时在变，
+                        # 写死的推荐会过期，甚至把用户推向另一个同样不可用的
+                        # thinking 档（曾推荐 DeepSeek V4.1-Flash，而它自己就是
+                        # thinking 档）。只讲清原因，把选择权交回用户。
                         raise ProviderError(
                             "该模型是推理(thinking)档，要求把上一轮的 reasoning_content "
                             "原样回传，当前版本尚未支持（多轮对话会必然失败）。"
-                            "请改用非 thinking 档，例如 智谱 GLM-4.5-Flash / "
-                            "GLM-4.5-Air，或 DeepSeek V4.1-Flash。"
-                            "注：GLM-4.7-Flash / GLM-4.6V-Flash 虽免费，但也属 thinking "
-                            "档，多轮同样不可用。"
+                            "请在模型选择器里换一个非 thinking 档的模型后重试。"
                         )
                     raise ProviderError(f"HTTP {resp.status_code}: {_body[:600]}")
                 for raw in resp.iter_lines():

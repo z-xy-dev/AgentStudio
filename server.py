@@ -453,7 +453,24 @@ def get_config():
     # _config_error 让界面能把"配置读取失败"明确告诉用户，而不是静默用默认值
     # api_key 做掩码：局域网场景下 GET 明文回 key 等于裸奔；前端把掩码值
     # 原样传回时 POST 会还原成真实值，用户无感。
-    return jsonify(_mask_config(config))
+    out = _mask_config(config)
+    # ★ 把"本进程内已被判定为 thinking 档（要求回传 reasoning_content）"的
+    #   模型标注出来。这只是**提示**，绝不改动用户的选择——界面加个警示图标，
+    #   让用户自己决定换不换（历史教训：曾经自作主张推荐/替换模型，结果把用户
+    #   推向另一个同样不可用的档位）。
+    try:
+        from agent.providers import is_reasoning_blocked
+        for m in (out.get("models") or []):
+            if isinstance(m, dict) and is_reasoning_blocked(m.get("model")):
+                m["reasoning_blocked"] = True
+        _am = out.get("active_model_id")
+        _active = next((m for m in (out.get("models") or [])
+                        if isinstance(m, dict) and m.get("id") == _am), None)
+        if _active and _active.get("reasoning_blocked"):
+            out["active_model_blocked"] = True
+    except Exception:
+        pass
+    return jsonify(out)
 
 @app.route("/api/config", methods=["POST"])
 def post_config():
@@ -2856,6 +2873,26 @@ def api_token_count():
     _acc(body.get("new_message", ""))
     # 往高了估比往低了估安全（提前看到上下文要满）
     estimated_tokens = int(total_cjk * 0.7 + (total_chars - total_cjk) / 4) + 1
+    # ★ 固定开销（system prompt + 工具 schema）必须计入：agent 循环每次请求都会
+    #   重发它们（实测 ≈9.6K），漏算会让进度条在"新会话"就少一大截，也和后端
+    #   enforce_context_budget 的口径对不上。与 loop.get_session_overhead 同源。
+    try:
+        from agent.loop import get_session_overhead
+        proj = _safe_project_dir(body.get("project_dir")
+                                 or config["server"]["default_project_dir"])
+        overhead = get_session_overhead(proj, config)
+        if overhead:
+            estimated_tokens += int(overhead)
+    except Exception:
+        pass
+    # 最近一次请求的真实 prompt_tokens（服务商返回，含 system+tools+缓存命中），
+    # 比任何字符估算都准；前端传上来后取大者，避免低估。
+    try:
+        real = int(body.get("real_tokens") or 0)
+        if real > estimated_tokens:
+            estimated_tokens = real
+    except Exception:
+        pass
     # 上限与 agent 循环的上下文预算同源（agent.max_context_tokens）。
     # 旧代码读 models[].max_context——那个字段从未存在过，永远落到 200000 兜底
     max_context = int((config.get("agent") or {}).get("max_context_tokens") or 200000)

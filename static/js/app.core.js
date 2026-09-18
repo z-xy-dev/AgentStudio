@@ -17,6 +17,7 @@ const state = {
   planId: null,           // 当前待审批的 plan_id
   todos: [],              // 当前任务列表
   modelLabels: {},       // model_id -> label（用于消息模型徽章）
+  modelBlocked: {},      // model_id -> true（thinking 档，多轮必然失败；仅提示不自动切换）
   backgroundMode: false, // 🚀 后台运行：本次发送转入后台线程，完成后通知
   tabComplete: true,     // ⌨ Tab 行内补全（可在设置里关闭）
 };
@@ -398,6 +399,16 @@ function handleUsage(ev) {
   s.total += Number(u.total_tokens) || 0;
   s.requests += 1;
   usageState.session[mid] = s;
+  // 记录最近一次请求的真实 prompt_tokens。它由服务商返回，**天然包含**
+  // system prompt + 工具 schema + 全部历史（缓存命中部分也计入），
+  // 是"上下文现在到底多大"最准的尺子。前端字符估算只是兜底。
+  if (u.prompt_tokens) {
+    const real = Number(u.prompt_tokens) || 0;
+    if (real > 0) {
+      const root = (typeof window !== 'undefined') ? window : globalThis;
+      root._ctxRealTokens = real;
+    }
+  }
   saveSessionUsage();
   renderUsageBadge();
   if (!$('#usageModal').hidden) renderUsageModal();

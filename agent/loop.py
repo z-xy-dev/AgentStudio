@@ -515,8 +515,8 @@ def _msg_text(m):
     return str(c or "")
 
 
-def _context_tokens(messages):
-    """估算整个 messages 列表的 token 数。"""
+def _messages_tokens(messages):
+    """只估算 messages 列表本身的 token（不含 system prompt / 工具 schema）。"""
     total = 0
     for m in messages:
         total += _est_tokens(_msg_text(m))
@@ -524,6 +524,56 @@ def _context_tokens(messages):
             fn = tc.get("function") or {}
             total += _est_tokens(str(fn.get("name", "")) + str(fn.get("arguments", "")))
     return total
+
+
+# 非对话部分的固定开销（system prompt + 工具 schema）缓存。
+# 这两块只依赖 project_dir/config，一轮任务内不会变，且体积可观
+# （实测 system ≈5.0K + 工具 schema ≈4.6K ≈ 9.6K），漏算会让预算门槛
+# 和前端进度条都严重偏低——真正的输入量还没到对话历史就先撞上模型上限。
+_session_tokens_cache = {}
+
+
+def get_session_overhead(project_dir, config, tool_schemas=None):
+    """估算"每次请求都要重发的固定开销"：system prompt + 工具 schema。
+
+    这是 _context_tokens 与前端 /api/tokens/count 的共同口径来源。
+    任何异常都退化为 0——预算统计绝不能让主流程崩。
+    """
+    try:
+        key = (str(project_dir or ""), id(config), len(tool_schemas or ()))
+        hit = _session_tokens_cache.get(key)
+        if hit is not None:
+            return hit
+        total = 0
+        try:
+            total += _est_tokens(context.build_system_prompt(project_dir, config))
+        except Exception:
+            pass
+        if tool_schemas is None:
+            try:
+                tool_schemas = toolmod.get_all_tool_schemas(project_dir, config)
+            except Exception:
+                tool_schemas = []
+        try:
+            total += _est_tokens(json.dumps(tool_schemas, ensure_ascii=False))
+        except Exception:
+            pass
+        _session_tokens_cache.clear()   # 只服务当前这一轮，避免 id() 复用串味
+        _session_tokens_cache[key] = total
+        return total
+    except Exception:
+        return 0
+
+
+def _context_tokens(messages, overhead=0):
+    """估算一次模型请求的真实输入 token：messages + 固定开销。
+
+    overhead 由 get_session_overhead() 提供（system prompt + 工具 schema）。
+    旧版只算 messages，导致：
+      ① enforce_context_budget 严重低估，压缩触发过晚、真撞墙时已来不及；
+      ② 前端 36.0K (68%) 这类数字看似自洽，实际每次都少算了那份固定开销。
+    """
+    return _messages_tokens(messages) + max(int(overhead or 0), 0)
 
 
 def truncate_tool_output(out, max_chars=6000):
@@ -630,19 +680,22 @@ def drop_old_tool_outputs(messages, keep_recent=8, protected_ids=None):
 
 
 def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
-                           compress_fn=None, abort_check=None, active_files=None):
+                           compress_fn=None, abort_check=None, active_files=None,
+                           overhead=0):
     """按预算逐级压缩上下文。返回 (最终估算token数, 采取的动作描述)。
 
     active_files: 当前正在编辑/阅读的文件。与这些文件相关的工具输出会被
     保护，优先压缩无关历史——这是"保护活跃上下文"策略的核心。
+    overhead: system prompt + 工具 schema 的估算 token（get_session_overhead）。
+    计入它，预算才与"模型实际收到的输入"同口径。
     """
     budget = int(agent_cfg.get("max_context_tokens", 120000) or 0)
     if budget <= 0:
-        return _context_tokens(messages), ""
+        return _context_tokens(messages, overhead), ""
     keep_recent = int(agent_cfg.get("tool_output_keep_recent", 8) or 8)
     stub_chars = int(agent_cfg.get("tool_output_stub_chars", 300) or 300)
 
-    before = _context_tokens(messages)
+    before = _context_tokens(messages, overhead)
     if before <= budget:
         return before, ""
 
@@ -652,7 +705,7 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
 
     # 第 1 级：老化
     saved = evict_old_tool_outputs(messages, keep_recent, stub_chars, protected)
-    now = _context_tokens(messages)
+    now = _context_tokens(messages, overhead)
     if saved:
         _log(f"[预算] 第1级老化工具输出，省下约 {saved // 4} token → 当前 {now}")
     if now <= budget:
@@ -663,7 +716,7 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
 
     # 第 2 级：移除
     saved2 = drop_old_tool_outputs(messages, keep_recent, protected)
-    now = _context_tokens(messages)
+    now = _context_tokens(messages, overhead)
     _log(f"[预算] 第2级移除旧工具输出，再省约 {saved2 // 4} token → 当前 {now}")
     if now <= budget:
         if emit:
@@ -684,14 +737,14 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                         {"role": "system", "content": f"[前序对话摘要]\n{summary}"}
                     ] + body[-keep:]
                     messages[:] = new_msgs
-                    now = _context_tokens(messages)
+                    now = _context_tokens(messages, overhead)
                     _log(f"[预算] 第3级 LLM 摘要压缩 → 当前 {now}")
                     if emit:
                         emit({"type": "notice", "text": "🧹 上下文超限，较早对话已由 AI 压缩为摘要"})
                     return now, "summarize"
         except Exception as e:
             _log(f"[预算] 第3级压缩失败: {e}")
-    return _context_tokens(messages), "overflow"
+    return _context_tokens(messages, overhead), "overflow"
 
 
 def _summarize_tools(produced):
@@ -1094,6 +1147,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
 
     # Compute full tool list: built-in + MCP tools
     all_tool_schemas = toolmod.get_all_tool_schemas(project_dir, config)
+    # 每次请求都要重发的固定开销（system prompt + 工具 schema）。
+    # 预算判定与前端进度条都按"含这份开销"的口径算，否则新会话看起来才用
+    # 30%，模型侧其实已经吃掉一大截，压缩永远来不及触发。
+    _overhead = get_session_overhead(project_dir, config, all_tool_schemas)
+    _log(f"上下文固定开销（system prompt + {len(all_tool_schemas)} 个工具 schema）≈ {_overhead} token")
     _log(f"开始 agent 循环，max_turns={max_turns}, max_tokens={max_tokens}, 工具数量={len(all_tool_schemas)}")
 
     warned_deadline = False
@@ -1729,6 +1787,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 abort_check=abort_check,
                 # 活跃文件（最近编辑/读取）的工具输出优先保留
                 active_files=list(_active_files) + list(_turn_edited_files),
+                overhead=_overhead,
             )
             if trace and budget_action:
                 trace.record_budget_action(budget_action)

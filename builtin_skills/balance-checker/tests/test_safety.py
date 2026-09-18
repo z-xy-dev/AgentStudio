@@ -29,7 +29,9 @@ _billing.requests.get = _net_trap
 
 def _install_responder(mapping):
     """临时按 URL 关键字应答；返回恢复函数。"""
-    def _fake_get(url, headers=None, timeout=None):
+    def _fake_get(url, headers=None, timeout=None, proxies=None, **kw):
+        # **kw 兜底：production 侧加减关键字参数（如后来的 proxies=）时，
+        # 这个桩不该因为签名过时而整体报 TypeError——那会把真功能误判成 bug。
         for key, fn in mapping.items():
             if key in url:
                 return fn(url)

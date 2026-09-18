@@ -575,6 +575,7 @@ function fillModelSelect(models, activeId, baseId) {
   state.modelLabels = {};
   state.modelRates = {};
   state.modelInsightsCache = {};
+  state.modelBlocked = {};
   const base = modelRateBase(models, baseId);
   // 下拉列表精简：只显示模型名 + 状态点（●已配置/○未配置）
   // 详细价格、倍率、推荐场景等放在旁边的信息条 + 悬浮详情卡里
@@ -583,10 +584,14 @@ function fillModelSelect(models, activeId, baseId) {
     const rate = modelRateLabel(m, base);
     state.modelRates[m.id] = rate;
     state.modelInsightsCache[m.id] = getModelInsights(m, base);
+    // reasoning_blocked：后端实测该模型要求回传 reasoning_content（thinking 档），
+    // 本版本多轮必然失败。只做提示，绝不替用户切换模型。
+    state.modelBlocked[m.id] = !!m.reasoning_blocked;
     const opt = document.createElement('option');
     opt.value = m.id;
     const isFree = blendedPriceUsd(m.pricing) === 0;
-    opt.textContent = m.label + (m.api_key ? ' ●' : ' ○') + (isFree ? '  免费' : '');
+    opt.textContent = m.label + (m.api_key ? ' ●' : ' ○') + (isFree ? '  免费' : '')
+      + (m.reasoning_blocked ? '  ⚠️多轮不可用' : '');
     // 原始名字单独存一份：命令面板搜索时不该被后缀干扰
     opt.dataset.label = m.label || m.model || m.id;
     if (m.id === activeId) opt.selected = true;
@@ -687,6 +692,13 @@ function updateModelHint() {
   const id = el.modelSelect.value;
   const insights = (state.modelInsightsCache || {})[id] || { scenarios: [] };
   const scenario = insights.scenarios[0] || '';
+  // ⚠️ thinking 档模型会在多轮对话时必然失败，必须提前说清楚。
+  //    这里**只提示**：换不换由用户决定，代码绝不自动改 active_model_id。
+  if ((state.modelBlocked || {})[id]) {
+    el.modelHint.textContent = '⚠️ ' + (modelLabel(id) || id)
+      + ' 属推理(thinking)档，本版本多轮对话会失败 —— 请在下方模型选择器里换成非 thinking 档（仅提示，不会自动切换）';
+    return;
+  }
   el.modelHint.textContent = '下一条由 🤖 ' + (modelLabel(id) || id) + ' 处理'
     + (scenario ? ' · 适合：' + scenario : '');
 }

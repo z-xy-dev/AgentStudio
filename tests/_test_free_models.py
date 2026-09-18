@@ -8,6 +8,7 @@ providers.py 现在把它识别成可读错误并记进黑名单。
 import os
 import sys
 import io
+import re as _re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -66,19 +67,42 @@ P._REASONING_BLOCKED.clear()
 
 print()
 print("=== 4. 错误分支真的接进 _stream_openai（而非只定义了没用）===")
-src = io.open(os.path.join(ROOT, "agent", "providers.py"), encoding="utf-8").read()
+src_all = io.open(os.path.join(ROOT, "agent", "providers.py"), encoding="utf-8").read()
+# 只取"会被用户看到的字符串字面量"来断言——注释里提到历史教训是允许的
+# （那正是把坑记下来的地方），但**不能出现在报错文案里**。
+_STR_RE = _re.compile(r'"(?:[^"\\]|\\.)*"')
+
+
+def _user_visible_strings(text):
+    """抽出 py 源码里的字符串字面量（近似），并剔除纯注释行。"""
+    out = []
+    for line in text.splitlines():
+        s = line.split("#", 1)[0]
+        out.extend(_STR_RE.findall(s))
+    return "\n".join(out)
+
+
+src = _user_visible_strings(src_all)
 ck("_stream_openai 里调用了识别函数",
-   "_is_reasoning_required_error(_body)" in src)
-ck("识别命中时会登记黑名单", "_REASONING_BLOCKED.add(_m)" in src)
-ck("错误文案给出可操作建议（推荐替代档）",
-   "GLM-4.5-Flash" in src and "DeepSeek V4.1-Flash" in src)
+   "_is_reasoning_required_error(_body)" in src_all)
+ck("识别命中时会登记黑名单", "_REASONING_BLOCKED.add(_m)" in src_all)
+# 文案只讲原因、把选择权交回用户；**不再推荐任何具体模型名**。
+# 历史教训：曾写死推荐 "DeepSeek V4.1-Flash"，而它自己就是 thinking 档，
+# 等于把用户推向另一个必然失败的模型。
+ck("错误文案不再写死具体模型推荐（防推错档）",
+   "GLM-4.5-Flash" not in src and "DeepSeek V4.1-Flash" not in src
+   and "GLM-4.7-Flash" not in src and "GLM-4.6V-Flash" not in src)
+ck("错误文案不再出现「例如 / 建议改用」这类推荐句式",
+   "例如" not in src and "建议改用" not in src)
+ck("错误文案给出可操作指引（让用户自己换模型）",
+   "请在模型选择器里换一个非 thinking 档的模型后重试" in src)
 ck("错误文案不再泄露原始 JSON 前缀给用户看",
    "尚未支持（多轮对话会必然失败）" in src)
 
 print()
 print("=== 5. 429 退避仍然存在（免费档高频限流靠它）===")
 ck("_429_RETRY_DELAY 已定义", hasattr(P, "_429_RETRY_DELAY"))
-ck("429 有退避重试", "time.sleep(_429_RETRY_DELAY * (attempt + 1))" in src)
+ck("429 有退避重试", "time.sleep(_429_RETRY_DELAY * (attempt + 1))" in src_all)
 ck("_STREAM_MAX_RETRIES >= 2", getattr(P, "_STREAM_MAX_RETRIES", 0) >= 2)
 
 print()
@@ -157,7 +181,12 @@ except Exception:
 if _msg:
     ck("错误提示不把 GLM-4.7-Flash 当推荐替代",
        not _re.search(r"例如[^。]*GLM-4\.7-Flash", _msg), _msg[:200])
-    ck("错误提示点名 GLM-4.7/4.6V 也属 thinking 档", "4.7" in _msg and "4.6V" in _msg)
+    # 反向用例：文案已简化到"只讲原因 + 让用户自选"，不应再点名任何型号
+    # （点名本身就是隐性推荐，且型号盘点随时变）。
+    ck("错误提示不点名任何具体型号（含 4.7 / 4.6V）",
+       "4.7" not in _msg and "4.6V" not in _msg, _msg[:200])
+    ck("错误提示讲清了失败原因（要求回传 reasoning_content）",
+       "reasoning_content" in _msg, _msg[:200])
 
 print()
 print("=== 9. 国际档单价必须与官方一致（曾把收费档误标为免费）===")

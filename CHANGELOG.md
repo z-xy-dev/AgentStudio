@@ -58,6 +58,53 @@
   智谱四档（GLM-5/4.5-Flash/4.7-Flash/4.6V-Flash/4.5-Air）等。
 
 ### 修正
+- **修复：thinking 档模型的错误提示把用户推向另一个同样不可用的模型**（2026-09-18）。
+  用户在**新会话**里发消息，看到「上下文超限」+「主模型失败」并排出现，以为一开口
+  就把 36K 用满了。实测排查结论：**不是上下文超限**（该会话估算 ≈29K < 36K），
+  真因是用户选的默认模型 `DeepSeek V4.1-Flash`（`id=deepseek`）属**推理(thinking)档**，
+  要求把上一轮的 `reasoning_content` 原样回传，当前版本不支持 → **多轮必然失败**。
+  更糟的是原错误提示写死推荐「智谱 GLM-4.5-Flash / GLM-4.5-Air，或 **DeepSeek
+  V4.1-Flash**」——而 DeepSeek V4.1-Flash 自己就是 thinking 档，等于把用户从坑里
+  推向另一个坑。
+  - 提示文案改为**不点名任何具体型号**，只讲清原因并给出可操作指引
+    （「请在模型选择器里换一个非 thinking 档的模型后重试」）。型号盘点随时在变，
+    任何写死的推荐都会过期。
+  - **绝不自动替换/降级用户的模型选择**（用户明确要求「用户用啥就用啥」）。
+  - 新增 `is_reasoning_blocked()` 别名的实际接线：`GET /api/config` 会给被判定为
+    thinking 档的槽位打 `reasoning_blocked: true`（active 档另给顶层
+    `active_model_blocked`），前端据此在**下拉列表**加 `⚠️多轮不可用` 后缀、
+    在**输入框下方提示条**显示醒目警告并明确写出「仅提示，不会自动切换」。
+  - 回归：`tests/_test_reasoning_blocked_ui.py`（21 项，含"没有『因 blocked 而改
+    `active_model_id`』的代码"这类反向用例）；`tests/_test_free_models.py` 的失效
+    断言重写为"文案不点名任何具体型号"。
+- **修复：上下文进度条与预算闸门都漏算"固定开销"，导致新会话显示 0%/偏低**。
+  `_context_tokens()` 只统计 messages 的 content + tool_calls，**漏掉了每次请求都要
+  重发的 system prompt + 工具 schema**（本项目实测 system ≈5.0K + 24 个工具
+  schema ≈4.6K ≈ **9.6K**；个别项目 system prompt 更大，实测某项目达 135K 字符
+  ≈53K token）。
+  - 新增 `get_session_overhead(project_dir, config, tool_schemas)` 统一口径，
+    `enforce_context_budget(..., overhead=)` 与 `GET /api/tokens/count` 共用；
+    任何异常退化为 0，预算统计绝不拖垮主流程。
+  - `_context_tokens` 拆出 `_messages_tokens`（纯 messages），overhead 默认 0，
+    保证既有调用点与测试语义不变。
+  - 前端 `handleUsage` 现在真的把真实 `prompt_tokens` 记进 `_ctxRealTokens`
+    （此前**该变量从未被赋值**，`if (_ctxRealTokens > tokens)` 恒不成立），并作为
+    `real_tokens` 传给后端取大者 —— 服务商返回值天然含 system + tools + 缓存命中，
+    是最准的尺子。
+  - 实测效果：本项目空会话从「1 token / 0%」变为「9566 token / 26.6%」；
+    n=14 轮的会话旧口径看 28779（"安全"）而模型实收 38344（已超预算），
+    新口径正确触发压缩。
+  - 回归：`tests/_test_budget.py` 新增 8 项固定开销用例。
+- **修复：测试文件在无 DOM 环境下崩溃**。`app.plan.js` 新增的全局变量写入直接用了
+  `window`，而回归测试会在无 DOM 的 Node 里 eval 该文件 → `ReferenceError`。
+  改为 `typeof window !== 'undefined' ? window : globalThis` 的兼容写法。
+- **修复：`tests/_test_rate_ui.js` 长期红着（8 项失效断言）**。该测试断言的是
+  **已被弃用的旧下拉设计**（「名字 + ●/○ + 免费 + `×倍数 · ¥单价` + `title` 悬停」），
+  而现设计已把倍率/价格挪到信息条胶囊与详情卡，下拉只留状态标记。按现设计重写为
+  23 项，并保留"**下拉不再内联 ×N / 价格 / title**"的反向用例，防止噪音被加回。
+- **修复：balance-checker 技能自带测试的桩签名过期**。`_fake_get()` 未跟进
+  production 新增的 `proxies=` 关键字参数 → `TypeError`，把真功能误判成 bug
+  （33/7 → 40/0，技能总计 57/0）。
 - **修复：详情卡定位导致页面伸缩的 bug**：原详情卡 DOM 在 `.model-switch-wrap` 外面，
   定位上下文错误，弹出时撑动整体布局。现已移入 wrap 内部，`position: absolute` +
   `relative` 正确嵌套，弹出完全脱离文档流；同时给 `#topbar` 加 `overflow: visible`
