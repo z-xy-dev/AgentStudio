@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 TESTS_DIR = os.path.join(ROOT, "tests")
@@ -122,6 +123,58 @@ def discover(kw):
     return out
 
 
+def _containers_snapshot():
+    """快照 tests/_tmp_*/run_* 下的容器目录名（集合）。
+
+    ★ 为什么需要它：用 `capture_output=True` 抓子进程输出时，子进程的 `atexit`
+      会**跑不完**（管道先关），于是测试自建的"运行容器"会留下来。
+      本机 Desktop 下删一个目录要 0.4~0.9 秒，不清理会越积越多。
+      测试自己的 120 秒自愈在交互式使用下够用，但**批量跑完立刻又跑下一轮**
+      时会积压 —— 运行器层面顺手清是最省事的一处修。
+    """
+    out = set()
+    try:
+        tmps = [d for d in os.listdir(TESTS_DIR) if d.startswith("_tmp_")]
+    except OSError:
+        return out
+    for t in tmps:
+        p = os.path.join(TESTS_DIR, t)
+        try:
+            for n in os.listdir(p):
+                if n.startswith("run_") and os.path.isdir(os.path.join(p, n)):
+                    out.add(os.path.join(t, n))
+        except OSError:
+            continue
+    return out
+
+
+_SWEEP_MIN_AGE = 5.0      # 只清理"新产生且已存在这么久"的容器，见 _sweep_new_containers
+
+
+def _sweep_new_containers(before):
+    """删掉"本次执行新产生的、且已经跑完的"容器。
+
+    ★★ 并行下必须加**年龄门槛**（2026-09-19 踩到，导致 3 个脚本假失败）：
+      最初只比 `before/after` 快照就删，结果并行时脚本 A 刚建好容器、
+      脚本 B 的 finally 把它当"新产生的"删掉 → A 随后
+      `FileNotFoundError: [Errno 3] 系统找不到指定的路径` 直接崩。
+      快照在并行下**根本不可靠**：B 的 before 是在 A 建容器之前拍的。
+
+      所以只删"新产生 **且** 超过 `_SWEEP_MIN_AGE` 秒"的 —— 一个正常的测试脚本
+      不会让容器空置这么久，而真正遗留的容器很快就够龄。实时性让位给正确性：
+      删不掉的交给测试自己的 120 秒自愈，只是延后一点。
+    """
+    now = time.time()
+    for rel in _containers_snapshot() - before:
+        p = os.path.join(TESTS_DIR, rel)
+        try:
+            if now - os.path.getmtime(p) < _SWEEP_MIN_AGE:
+                continue          # 太新：可能是并发兄弟进程正在用，绝不动
+        except OSError:
+            continue
+        shutil.rmtree(p, ignore_errors=True)
+
+
 def run(rel):
     """rel 是相对仓库根的路径。cwd 固定为仓库根，让脚本内相对资源可解析。"""
     full = os.path.join(ROOT, rel)
@@ -135,6 +188,7 @@ def run(rel):
     else:
         cmd = [PY, full]
         env = dict(os.environ)
+    before = _containers_snapshot()
     try:
         p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=600, env=env)
@@ -148,6 +202,9 @@ def run(rel):
         return p.returncode, summary
     except subprocess.TimeoutExpired:
         return 124, "超时（>600s）"
+    finally:
+        # 无论成败都清（超时/崩溃时进程可能被强杀，更会留容器）
+        _sweep_new_containers(before)
 
 
 def _parse_jobs(argv):

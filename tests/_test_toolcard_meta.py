@@ -45,12 +45,32 @@ def check(name, cond, detail=""):
 
 
 def run_target():
-    """跑被测脚本，返回 (退出码, 结果行)。"""
+    """跑被测脚本，返回 (退出码, 结果行)。
+
+    ★ 为什么跑完要顺手清容器：本脚本用 `capture_output=True` 抓子进程输出，
+      子进程的 `atexit` 会**跑不完**（管道先关），于是 `_test_toolcard_height.py`
+      每被调用一次就留下一个容器目录。元测试要调它 7~8 次 → 残留会积一片。
+      「等 120 秒让自愈回收」在交互式使用下够用，但在**一次性跑很多次**的场景会
+      明显积压，所以这里主动清掉"本次调用新产生的"容器。
+    """
+    before = set(_containers())
     p = subprocess.run([sys.executable, "-X", "utf8", TARGET], cwd=ROOT,
                        capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=300)
+    # 只删"这次新冒出来的"，绝不动别的（并发兄弟进程的容器在 before 里，天然被保护）
+    for name in set(_containers()) - before:
+        shutil.rmtree(os.path.join(CONTAINER_BASE, name), ignore_errors=True)
     lines = [l.strip() for l in (p.stdout or "").splitlines() if "结果:" in l]
     return p.returncode, (lines[-1] if lines else "(无结果行)")
+
+
+def _containers():
+    """当前存在的容器目录名列表（容器根不存在时返回空）。"""
+    try:
+        return [n for n in os.listdir(CONTAINER_BASE)
+                if n.startswith("run_") and os.path.isdir(os.path.join(CONTAINER_BASE, n))]
+    except OSError:
+        return []
 
 
 def _toolblock_ws_span(src):
@@ -126,6 +146,15 @@ def main():
     check("harness 落盘在 tests/_tmp_toolcard 下", os.path.isdir(CONTAINER_BASE),
           "容器根目录不存在：%s" % CONTAINER_BASE)
 
+    # ---------- 前提 C-2：元测试自己也不许积容器 ----------
+    # 元测试要调被测脚本 7~8 次；捕获输出会让子进程 atexit 跑不完、每次留一个容器。
+    # run_target() 现在会顺手清掉"本次新产生的"，这条断言就是守住它别退化。
+    n_before = len(_containers())
+    run_target()
+    n_after = len(_containers())
+    check("元测试调完被测脚本后不留新容器", n_after <= n_before,
+          "容器数 %d → %d，run_target 的顺手清理失效了" % (n_before, n_after))
+
     # ---------- 前提 D：容器自愈 ----------
     # 伪造一个"5 分钟前"的旧容器 + 一个"刚建"的新容器
     old = os.path.join(CONTAINER_BASE, "run_111111_%d" % int(time.time() - 300))
@@ -143,6 +172,19 @@ def main():
     finally:
         shutil.rmtree(old, ignore_errors=True)
         shutil.rmtree(fresh, ignore_errors=True)
+
+    # ---------- 收尾：元测试自己不许留下任何容器 ----------
+    # 前面的 run_target() 保护了"年龄 <5 秒的新容器"（那是给并发兄弟进程留的），
+    # 所以本脚本结束时可能还留着几个自己的。测试跑完就该收拾干净。
+    for _ in range(3):
+        left = _containers()
+        if not left:
+            break
+        for n in left:
+            shutil.rmtree(os.path.join(CONTAINER_BASE, n), ignore_errors=True)
+        time.sleep(1.0)      # 给文件系统一点时间，再复查一次
+    check("元测试结束时容器目录已清空", not _containers(),
+          "仍残留 %s" % _containers())
 
     print()
     if FAIL:
