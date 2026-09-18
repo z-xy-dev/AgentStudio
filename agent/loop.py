@@ -1010,7 +1010,9 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         """任务结束时自动对本轮修改过的文件做一次快速审查（走廉价模型）。
 
         对标 Cursor BugBot：问题直接作为 notice 展示给用户，不依赖 AI
-        自己想起来调 CodeReview。失败静默——审查是增值项，不能阻塞主流程。
+        自己想起来调 CodeReview。**失败不再静默**——审查没跑成、
+        尤其是被限流时，用户必须知道，否则他只会看到"怎么没审查结果"。
+        审查本身仍是增值项，不阻塞主流程。
         """
         files = [f for f in _turn_edited_files if f]
         if not files:
@@ -1019,6 +1021,8 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         review_cfg["main"] = helper_cfg  # 审查走廉价模型，别烧旗舰
         report_parts = []
         failed = 0
+        rate_limited = 0
+        failed_files = []
         for f in files[:5]:  # 一次最多审 5 个文件，避免审查本身变成长任务
             try:
                 out, _ = toolmod.execute("CodeReview", {
@@ -1030,9 +1034,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     report_parts.append(out)
                 elif out and out.startswith("[CodeReview]"):
                     failed += 1
+                    failed_files.append(f)
+                    if "限流" in out or "429" in out:
+                        rate_limited += 1
                     _log(f"[自动审查] {f} 未产出报告: {out[:160]}")
             except Exception as e:
                 failed += 1
+                failed_files.append(f)
                 _log(f"[自动审查] {f} 失败: {e}")
         if report_parts:
             joined = "\n\n".join(report_parts)
@@ -1040,11 +1048,23 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 joined = joined[:3000] + "\n…（审查报告过长已截断）"
             emit({"type": "notice", "text": "🔍 自动代码审查完成：\n" + joined})
             _log(f"[自动审查] 已输出 {len(report_parts)} 个文件的审查结果")
-        elif failed:
-            # 全部失败：诚实告知一次（不假装成功、也不刷屏），用户才知道审查没跑成
-            _log("[自动审查] 本轮审查全部未产出报告（已跳过展示）")
-            emit({"type": "notice",
-                  "text": "🔍 自动代码审查：本轮审查模型未返回有效报告，已跳过（不影响主任务）。"})
+        # ★ 失败也要说清，且区分"限流"和"真失败"——
+        #   之前只在全部失败时提示一句含糊的"未返回有效报告"，
+        #   部分失败（如 4 个文件里 2 个被 429）完全无声，用户无从知晓。
+        if failed:
+            _names = "、".join(os.path.basename(x) for x in failed_files[:3])
+            if len(failed_files) > 3:
+                _names += f" 等 {len(failed_files)} 个文件"
+            if rate_limited:
+                emit({"type": "notice", "text":
+                      f"⏳ 自动代码审查有 {failed} 个文件被服务商限流（HTTP 429），未能完成：{_names}。\n"
+                      f"这是请求过于频繁导致的临时限制，不是代码有问题。"
+                      f"稍后可以重新手动审查，或在设置里降低自动审查频率。"})
+            else:
+                emit({"type": "notice", "text":
+                      f"🔍 自动代码审查有 {failed} 个文件未产出报告：{_names}。"
+                      f"（不影响主任务；可稍后手动重跑审查）"})
+            _log(f"[自动审查] {failed} 个未产出（其中限流 {rate_limited} 个）")
 
     # 初始化 checkpoint 和 staging 管理器（失败则跳过，不影响主流程）
     cp_mgr = None

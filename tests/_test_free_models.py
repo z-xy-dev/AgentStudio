@@ -102,7 +102,15 @@ ck("错误文案不再泄露原始 JSON 前缀给用户看",
 print()
 print("=== 5. 429 退避仍然存在（免费档高频限流靠它）===")
 ck("_429_RETRY_DELAY 已定义", hasattr(P, "_429_RETRY_DELAY"))
-ck("429 有退避重试", "time.sleep(_429_RETRY_DELAY * (attempt + 1))" in src_all)
+# ⚠️ 别绑死具体写法：2026-09-19 在 429 分支里加了"先 yield 通知再 sleep"，
+#    旧断言 `"time.sleep(_429_RETRY_DELAY * (attempt + 1))" in src_all` 因此失效。
+#    断言应描述**行为不变量**：429 分支里既有按次数递增的退避等待，又有重试。
+_429_seg = src_all[src_all.find("status_code == 429"):] if "status_code == 429" in src_all else ""
+_429_seg = _429_seg[:_429_seg.find("status_code != 200")] if "status_code != 200" in _429_seg else _429_seg
+ck("429 有退避重试",
+   "_429_RETRY_DELAY" in _429_seg and "sleep" in _429_seg and "attempt" in _429_seg)
+ck("429 重试前会告知用户（不是静默等待）",
+   "notice" in _429_seg)
 ck("_STREAM_MAX_RETRIES >= 2", getattr(P, "_STREAM_MAX_RETRIES", 0) >= 2)
 
 print()

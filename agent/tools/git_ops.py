@@ -361,7 +361,15 @@ Rules:
                 err_parts.append(str(ev.get("text") or ev.get("message") or ev))
         result = "".join(parts).strip()
         if err_parts and not result:
-            return "[CodeReview] 审查失败: " + "; ".join(err_parts)[:500]
+            err_txt = "; ".join(err_parts)[:500]
+            # ★ 限流要单独识别：这是"等一会儿就好"的临时状态，不是审查本身坏了。
+            #   混在通用错误串里，用户既不知道发生了什么，也不知道要不要处理。
+            if "429" in err_txt or "Rate limited" in err_txt or "速率限制" in err_txt:
+                return ("[CodeReview] 因服务商限流（HTTP 429）未能审查："
+                        "请求频率超出当前模型档位的限制。"
+                        "稍后重试即可；若频繁出现，可在设置里把自动审查改成更轻的档位，"
+                        "或减少连续修改的文件数。")
+            return "[CodeReview] 审查失败: " + err_txt
         if not result:
             # 正文为空通常是推理模型把 max_tokens 预算耗在思维链上、没剩空间给正文。
             # 给出可执行的原因，而不是模糊的"未生成结果"。

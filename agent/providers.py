@@ -92,6 +92,62 @@ class ProviderError(Exception):
     pass
 
 
+# ★ 限流（HTTP 429）的用户可读文案。
+#   为什么单独抽出来：限流是"等一会儿就能恢复"的临时状态，和"key 错了 / 模型不存在"
+#   这类需要用户动手修的错误性质完全不同。前端和后端都要能拿到同一份措辞，
+#   避免一个地方说"速率限制"、另一个地方只说"HTTP 429"。
+_RATE_LIMIT_HINT = (
+    "这是服务商侧的频率限制，不是本地故障。通常等几十秒到几分钟会自动恢复；"
+    "如果频繁出现，可以调低连续请求的频率（比如减少同一轮的并行工具调用）。"
+)
+
+
+def _extract_api_message(body, limit=200):
+    """从服务商的 JSON 错误体里抠出人话部分（如 error.message）。
+
+    拿不到就返回截断的原始片段——总比把整坨 JSON 塞给用户强。
+    """
+    try:
+        obj = json.loads(body or "")
+        err = obj.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("msg")
+            if msg:
+                code = err.get("code")
+                return f"{msg}（code={code}）" if code else str(msg)
+        if isinstance(err, str) and err:
+            return err
+        for k in ("message", "msg", "error_description"):
+            if obj.get(k):
+                return str(obj[k])
+    except Exception:
+        pass
+    return (body or "").strip()[:limit]
+
+
+def _rate_limit_notice(detail, retry_no, retry_total, wait_s):
+    """重试过程中的通知文案：说清"在哪一层、第几次、还要等多久"。"""
+    txt = (f"⏳ 被服务商限流（第 {retry_no}/{retry_total} 次重试），"
+           f"等待 {wait_s}s 后自动重试…\n"
+           f"原因：{detail}\n{_RATE_LIMIT_HINT}")
+    return txt
+
+
+def _rate_limit_error(body, url=None):
+    """重试全部耗尽后的报错文案：给出明确结论 + 可执行建议。"""
+    detail = _extract_api_message(body, limit=300)
+    where = ""
+    try:
+        from urllib.parse import urlparse
+        h = urlparse(url or "").hostname
+        if h:
+            where = f"（{h}）"
+    except Exception:
+        pass
+    return (f"HTTP 429 限流{where}：已自动重试 {_STREAM_MAX_RETRIES} 次仍未成功。\n"
+            f"原因：{detail}\n{_RATE_LIMIT_HINT}")
+
+
 def _normalize_proxies(proxy):
     """proxy: None / "http://h:p" / ["http://a", "http://b"]
     统一成代理字典列表（元素为 {"http":..,"https":..} 或 None）。"""
@@ -127,11 +183,17 @@ def _stream_openai(url, headers, payload, proxy=None):
                     kwargs["proxies"] = pk
                 resp = requests.post(url, **kwargs)
                 if resp.status_code == 429:
-                    # Rate limited - wait and retry (common for free tier models)
-                    if attempt < _STREAM_MAX_RETRIES - 1:
-                        time.sleep(_429_RETRY_DELAY * (attempt + 1))
+                    # ★ 限流必须让用户看见：重试期间界面会一直"不动"，如果什么都不说，
+                    #   用户只会以为卡死了。这里每次重试前都 yield 一条 notice，
+                    #   讲清"哪一层被限流 + 第几次重试 + 还要等多久"。
+                    retry_left = _STREAM_MAX_RETRIES - 1 - attempt
+                    if retry_left > 0:
+                        wait_s = _429_RETRY_DELAY * (attempt + 1)
+                        yield {"type": "notice", "text": _rate_limit_notice(
+                            _extract_api_message(resp.text), attempt + 1, _STREAM_MAX_RETRIES, wait_s)}
+                        time.sleep(wait_s)
                         continue
-                    raise ProviderError(f"HTTP 429: Rate limited. {resp.text[:300]}")
+                    raise ProviderError(_rate_limit_error(resp.text, url))
                 if resp.status_code != 200:
                     _body = resp.text
                     # 推理模型要求回传 reasoning_content：本项目暂不支持，直接
@@ -484,6 +546,16 @@ def _stream_anthropic(url, headers, payload, proxies=None):
         emitted = False
         try:
             resp = requests.post(url, headers=headers, json=payload, stream=True, timeout=TIMEOUT, proxies=proxies)
+            if resp.status_code == 429:
+                # 与 _stream_openai 同样处理：限流要告诉用户，别让界面干等
+                retry_left = _STREAM_MAX_RETRIES - 1 - attempt
+                if retry_left > 0:
+                    wait_s = _429_RETRY_DELAY * (attempt + 1)
+                    yield {"type": "notice", "text": _rate_limit_notice(
+                        _extract_api_message(resp.text), attempt + 1, _STREAM_MAX_RETRIES, wait_s)}
+                    time.sleep(wait_s)
+                    continue
+                raise ProviderError(_rate_limit_error(resp.text, url))
             if resp.status_code != 200:
                 raise ProviderError(f"HTTP {resp.status_code}: {resp.text[:600]}")
             for raw in resp.iter_lines():

@@ -432,6 +432,20 @@ function handleEvent(ev) {
         m._notices.push(ev.text);
         try { renderActive(); } catch (e) { /* ignore */ }
       }
+      // ★ 限流这类"正在等待"的状态，底部状态栏也要跟着变——
+      //   否则气泡里虽然写了一行提示，但主状态栏还显示"模型思考中"，
+      //   用户仍会以为卡死了。这里用短摘要（不把整段原因塞进状态栏）。
+      try {
+        const _nt = String(ev.text || '');
+        if (/正在重试|自动重试|限流/.test(_nt)) {
+          const _m2 = _nt.match(/第\s*(\d+)\/(\d+)\s*次重试/);
+          const _s2 = _nt.match(/等待\s*(\d+)\s*s/);
+          const _brief = _m2
+            ? ('⏳ 被限流，重试中（' + _m2[1] + '/' + _m2[2] + '）' + (_s2 ? '，约 ' + _s2[1] + 's' : ''))
+            : '⏳ 被服务商限流，稍候自动重试…';
+          setStatus(_brief, 'tool');
+        }
+      } catch (e) { /* ignore */ }
       break;
     case 'aborted':
       setStatus('⏹ 已停止', 'stopped');
@@ -894,7 +908,11 @@ function buildInner(msg) {
   if (msg._notices && msg._notices.length) {
     h += '<div class="notice-list">';
     for (let i = 0; i < msg._notices.length; i++) {
-      h += '<div class="notice-item">ℹ️ ' + escapeHtml(msg._notices[i]) + '</div>';
+      const _nt = String(msg._notices[i] || '');
+      // 限流 / 额度 / 临时故障类提示用暖色标出，让"等一会就好"和"要你动手处理"一眼可分
+      const _warn = /限流|429|速率限制|频率限制|额度|余额不足|不可用/.test(_nt);
+      h += '<div class="notice-item' + (_warn ? ' notice-warn' : '') + '">'
+        + (_warn ? '⏳ ' : 'ℹ️ ') + escapeHtml(_nt) + '</div>';
     }
     h += '</div>';
   }
