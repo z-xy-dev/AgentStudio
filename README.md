@@ -144,7 +144,10 @@ AgentStudio/
 ├─ static/                    前端（无构建，改完刷新即生效）
 │  ├─ index.html
 │  ├─ css/app.css  css/trace.css
-│  └─ js/app.js    js/panels.js
+│  └─ js/  （前端 2026-09-18 拆成 11 个按依赖顺序加载的 classic script，共享全局词法作用域）
+│       app.core.js app.usage.js app.editor.js app.diff.js app.filetree.js
+│       app.render.js app.events.js app.plan.js app.conv.js app.ui.js app.bootstrap.js
+│     + panels.js（独立模块）
 │
 ├─ scripts/                   冒烟脚本
 ├─ tests/                     回归测试（_test_*.py / _test_*.js，位置无关，可在任意目录执行）
