@@ -58,6 +58,35 @@ def reasoning_blocked(model):
 is_reasoning_blocked = reasoning_blocked
 
 
+def get_model_context_window(model_id, config):
+    """取某个槽位能吃下的上下文窗口（token）；查不到返回 0。
+
+    为什么需要它：agent.max_context_tokens 是"预算"，可以按大项目配得很宽，
+    但绝不能超过当前模型自己的窗口——否则切到 groq-gptoss(131K) 这类小窗口
+    档时，进度条会显示"才 40%"，而请求早被服务商拒了。
+    取值优先级：槽位上的 context_window 字段 → 全局默认 → 0（表示未知，不参与夹取）。
+    """
+    try:
+        cfg = config or {}
+        mid = model_id or cfg.get("active_model_id")
+        for m in (cfg.get("models") or []):
+            if not isinstance(m, dict) or m.get("id") != mid:
+                continue
+            try:
+                win = int(m.get("context_window") or 0)
+            except Exception:
+                win = 0
+            if win > 0:
+                return win
+            break
+        try:
+            return int((cfg.get("agent") or {}).get("default_context_window") or 0)
+        except Exception:
+            return 0
+    except Exception:
+        return 0
+
+
 
 class ProviderError(Exception):
     pass

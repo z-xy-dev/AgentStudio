@@ -149,7 +149,8 @@ function renderTraceDetail(r) {
           (s.error ? '<span class="tr-err-text">⚠ ' + escapeHtml(s.error) + '</span>' : '') +
         '</div></div>';
     } else if (s.kind === 'budget') {
-      const label = { evict: '上下文老化压缩', drop: '移除旧工具输出', summarize: 'LLM 摘要压缩', overflow: '超出预算' }[s.action] || s.action;
+      const label = { evict: '上下文老化压缩', drop: '移除旧工具输出', summarize: 'LLM 摘要压缩', overflow: '超出预算',
+                      overhead_exceeds_budget: '固定开销超预算（已跳过压缩）' }[s.action] || s.action;
       return '<div class="tr-step tr-step-budget"><div class="tr-step-head">🧹 上下文预算：<b>' + label + '</b></div></div>';
     }
     return '';

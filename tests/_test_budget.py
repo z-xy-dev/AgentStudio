@@ -107,6 +107,68 @@ chk("overhead: 可压时回到预算内", f6 <= 30000, f"f6={f6}, action={a6!r}"
 from agent.loop import get_session_overhead
 chk("overhead: 脏参数不抛异常", isinstance(get_session_overhead(None, None), int))
 
+# ---- 7. 死锁短路：固定开销本身就超预算时不许空转 ----
+# 实测 interview-assistant：overhead 63703 > 预算 36000。此时三级压缩压不动
+# overhead，白跑一遍还可能真发一次 LLM 摘要调用（烧钱+拖慢），结果必然 overflow。
+# 必须直接短路并给出专门的动作名，让 UI 能说清"是开销超了，不是历史太长"。
+_calls = []
+def _fake_compress(old, cfg, budget, emit, abort):
+    _calls.append(1)
+    return "SUMMARY"
+cfg_lock = {"max_context_tokens": 30000, "tool_output_keep_recent": 8, "tool_output_stub_chars": 300}
+notes = []
+f7, a7 = enforce_context_budget([dict(m) for m in big], cfg_lock,
+                                emit=lambda e: notes.append(e),
+                                prov_cfg={"model": "x"}, compress_fn=_fake_compress,
+                                overhead=63703)
+chk("死锁: 开销超预算时给出专门动作名",
+    a7 == "overhead_exceeds_budget", f"a7={a7!r}")
+chk("死锁: 不再调用 LLM 摘要（不空转烧钱）", _calls == [], f"compress 被调用了 {len(_calls)} 次")
+chk("死锁: 如实返回超限后的 token 数", f7 > 30000, f"f7={f7}")
+chk("死锁: 有一条可读的告警发给用户", any("超过上下文预算" in (n.get("text") or "") for n in notes),
+    f"notes={notes}")
+chk("死锁: 告警里点明该调哪个配置", any("max_context_tokens" in (n.get("text") or "") for n in notes),
+    f"notes={notes}")
+# 反向用例：开销没超预算时不许误触发短路（别拦过头）
+_calls2 = []
+f8, a8 = enforce_context_budget([dict(m) for m in big], cfg_lock, emit=None,
+                                prov_cfg={"model": "x"},
+                                compress_fn=lambda *a: (_calls2.append(1), "S")[1],
+                                overhead=2000)
+chk("死锁: 开销正常时走原三级压缩（不误拦）",
+    a8 != "overhead_exceeds_budget", f"a8={a8!r}")
+# 边界：开销恰好等于预算 → 不算超（用 > 而非 >=），仍走常规流程
+f9, a9 = enforce_context_budget([dict(m) for m in big], cfg_lock, emit=None, overhead=30000)
+chk("死锁: 开销恰好等于预算时不短路（边界不误伤）",
+    a9 != "overhead_exceeds_budget", f"a9={a9!r}")
+
+# ---- 8. 模型窗口查询（预算不能超过模型能吃下的量）----
+from agent.providers import get_model_context_window
+_cfg_win = {
+    "active_model_id": "small",
+    "agent": {"max_context_tokens": 200000},
+    "models": [
+        {"id": "small", "context_window": 131072},
+        {"id": "big", "context_window": 1000000},
+        {"id": "nosuchfield"},
+    ],
+}
+chk("窗口: 小窗口档取到 131072", get_model_context_window("small", _cfg_win) == 131072)
+chk("窗口: 大窗口档取到 1000000", get_model_context_window("big", _cfg_win) == 1000000)
+chk("窗口: 缺字段时回 0（不瞎猜）", get_model_context_window("nosuchfield", _cfg_win) == 0)
+chk("窗口: 不传 mid 时用 active_model_id",
+    get_model_context_window(None, _cfg_win) == 131072)
+chk("窗口: 未知槽位回 0", get_model_context_window("nope", _cfg_win) == 0)
+chk("窗口: 脏 config 不抛", get_model_context_window("x", None) == 0)
+chk("窗口: 脏 models 不抛",
+    get_model_context_window("x", {"models": [None, "bad", 3]}) == 0)
+# 生效上限 = min(预算, 窗口)
+_b = _cfg_win["agent"]["max_context_tokens"]
+chk("窗口: 生效上限按小窗口夹",
+    min(_b, get_model_context_window("small", _cfg_win)) == 131072)
+chk("窗口: 大窗口档不被夹（别拦过头）",
+    min(_b, get_model_context_window("big", _cfg_win)) == _b)
+
 print("PASS %d / FAIL %d" % (len(ok), len(bad)))
 for x in ok:
     print("  ok   -", x)

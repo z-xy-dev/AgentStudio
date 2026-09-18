@@ -695,6 +695,21 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
     keep_recent = int(agent_cfg.get("tool_output_keep_recent", 8) or 8)
     stub_chars = int(agent_cfg.get("tool_output_stub_chars", 300) or 300)
 
+    # ★ 死锁短路：固定开销（system prompt + 工具 schema）本身就超过预算时，
+    #   下面三级压缩全是针对 messages 的，压不动 overhead —— 无论历史清空到什么
+    #   程度都必然 overflow。实测 interview-assistant：overhead 63703 > 预算 36000，
+    #   于是**每一轮**都要白跑一遍压缩流程、还可能真发一次 LLM 摘要调用（烧钱+拖慢），
+    #   结果依然超限。这里直接返回并说清原因，把问题交给人去调预算或精简提示词。
+    _ov = max(int(overhead or 0), 0)
+    if _ov > budget:
+        _log(f"[预算] 固定开销 {_ov} 已超预算 {budget}，跳过压缩（压不动）")
+        if emit:
+            emit({"type": "notice", "text":
+                  f"⚠️ 本项目的系统提示词 + 工具定义约 {_ov} token，已经超过上下文预算 "
+                  f"{budget}。压缩历史无法减少这部分开销，因此本轮直接跳过压缩。"
+                  f"请调大 agent.max_context_tokens，或精简项目记忆 / 项目规则文件。"})
+        return _context_tokens(messages, _ov), "overhead_exceeds_budget"
+
     before = _context_tokens(messages, overhead)
     if before <= budget:
         return before, ""
@@ -901,6 +916,20 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     max_tokens = int(agent_cfg.get("max_tokens", 8192))
     perm_mode = agent_cfg.get("permission_mode", "ask")
     threshold = int(agent_cfg.get("history_compress_threshold", 20000))
+    # ★ 预算不能超过当前模型的窗口：agent_cfg["max_context_tokens"] 是可配置的
+    #   "预算"（大项目可以配得很宽），但小窗口档位（如 groq-gptoss 131K）吃不下，
+    #   配太宽会导致压缩永不触发、请求直接被服务商拒。这里就地把预算夹到窗口内，
+    #   下面的 enforce_context_budget 与所有阈值判定都用这个夹过的值。
+    try:
+        _win = providers.get_model_context_window(None, config)
+        if _win > 0:
+            _budget = int(agent_cfg.get("max_context_tokens", 120000) or 0)
+            if _budget > _win:
+                agent_cfg = dict(agent_cfg)
+                agent_cfg["max_context_tokens"] = _win
+                _log(f"上下文预算 {_budget} 超过当前模型窗口 {_win}，已按窗口收紧")
+    except Exception:
+        pass
     # 单条工具输出进上下文的字符上限（超出则头尾保留、中间折叠）
     tool_out_max = int(agent_cfg.get("tool_output_max_chars", 6000) or 6000)
     # helper_cfg 在下方 prov_cfg/mid 确定后再选（见 token accounting id 之后）
@@ -1764,18 +1793,27 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     emit({"type": "tool", "name": name, "status": "done", "output": out_display[:6000], "tool_id": c["id"]})
                     if trace:
                         trace.record_tool_call(name, tool_status, time.time() - t_tool, tool_err)
-                    # 自动捕获错误经验
-                    if name == "Bash" and out:
-                        error_patterns = ["EADDRINUSE", "EPERM", "EACCES", "Cannot find module",
-                                          "Error:", "FATAL", "TypeError", "command not found",
-                                          "Permission denied", "超时"]
-                        for pat in error_patterns:
-                            if pat.lower() in out.lower():
-                                try:
-                                    mem.increment_error_count(project_dir, f"{pat}: {out[:200]}")
-                                except Exception:
-                                    pass
-                                break
+                    # ── 自动捕获错误经验 ──
+                    # ★ 旧实现是 `if pat.lower() in out.lower()`：只要命令输出里**出现**
+                    #   这些词就整段截 200 字符存进 error_lessons。结果是灾难性的——
+                    #   读源码、打印 SQL、列目录这些**正常**输出里天然带 "Error:" /
+                    #   "TypeError" 字样，全被当成"错误经验"存了下来。实测某个项目
+                    #   攒出 135 条，其中 116 条是源码片段和命令 stdout，把系统提示词
+                    #   撑到 13.5 万字符（≈53K token），每次请求都重发一遍。
+                    #   现在改成三条硬门槛：① 命令真的失败了(exit code != 0)；
+                    #   ② 不存过短或过长的；③ 与已有条目高度相似就不重复存。
+                    if name == "Bash" and out and tool_status == "error":
+                        _err_pats = ["EADDRINUSE", "EPERM", "EACCES", "Cannot find module",
+                                     "FATAL", "command not found", "Permission denied", "超时"]
+                        _matched = next((p for p in _err_pats if p.lower() in out.lower()), None)
+                        # 取最后 15 行：报错通常在尾部，头部往往是命令本身的回显
+                        _tail = "\n".join([l for l in (out or "").splitlines() if l.strip()][-15:])[:600]
+                        # 太短的多半是碎片，不值得记；也避免把整段巨型输出塞进记忆
+                        if _matched and 20 <= len(_tail) <= 2000:
+                            try:
+                                mem.increment_error_count(project_dir, f"{_matched}: {_tail}")
+                            except Exception:
+                                pass
                 out_ctx = truncate_tool_output(out, tool_out_max)
                 messages.append({"role": "tool", "tool_call_id": c["id"], "content": out_ctx})
                 produced.append({"role": "tool", "tool_call_id": c["id"], "content": out_ctx})
