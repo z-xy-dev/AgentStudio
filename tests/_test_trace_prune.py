@@ -88,6 +88,66 @@ def main():
     check(n3 == 9, "全局上限：删 9 个（期望 15-6=9，实际 %d）" % n3)
     check(total == 6, "全局上限：总数收敛到 6（实际 %d）" % total)
 
+    # ── 3b. 回归：keep 会话在【全局上限】下也必须存活 ────────────────
+    # 曾经的 bug：全局裁剪的候选集包含了 keep 会话的 trace，导致活动会话
+    # 里较老的轨迹被连带删掉（真实场景=正在写的 run 被自己的剪枝删掉）。
+    sb2b = tempfile.mkdtemp(prefix="_tmp_trace_prune2b_")
+    atexit.register(lambda: shutil.rmtree(sb2b, ignore_errors=True))
+    H.set_trace_dir(sb2b)
+    for i in range(5):                       # keep 会话：故意做成最老的
+        _write_run(sb2b, "active", "old%02d" % i, age_sec=10000 + i)
+    for i in range(10):                      # 其它会话：最新
+        _write_run(sb2b, "other", "new%02d" % i, age_sec=i)
+    n3b = H.prune_traces(max_runs_per_conv=0, max_total_runs=6, keep_conv_ids=["active"])
+    act_left = os.listdir(os.path.join(sb2b, "active"))
+    oth_left = os.listdir(os.path.join(sb2b, "other"))
+    check(len(act_left) == 5, "全局裁剪不误删 keep 会话（active 应留 5，实际 %d）" % len(act_left))
+    check(len(oth_left) == 6, "全局裁剪在非 keep 会话上生效（other 应=6，实际 %d）" % len(oth_left))
+    check(n3b == 4, "全局裁剪删除数正确（期望 4，实际 %d）" % n3b)
+
+    # ── 3c. keep 会话即使自身超限也不删（绝对保护）─────────────────
+    sb2c = tempfile.mkdtemp(prefix="_tmp_trace_prune2c_")
+    atexit.register(lambda: shutil.rmtree(sb2c, ignore_errors=True))
+    H.set_trace_dir(sb2c)
+    for i in range(9):
+        _write_run(sb2c, "busy", "b%02d" % i, age_sec=i)
+    n3c = H.prune_traces(max_runs_per_conv=3, max_total_runs=3, keep_conv_ids=["busy"])
+    check(n3c == 0, "keep 会话自身超限也不删（期望 0，实际 %d）" % n3c)
+    check(len(os.listdir(os.path.join(sb2c, "busy"))) == 9, "keep 会话 9 个完整保留")
+
+    # ── 3d. keep_run_ids 只保护单个 run，不豁免整个会话 ──────────────
+    # 这是 persist() 用的模式：保护"正在写的这一次"，但不让会话逃避上限。
+    sb2d = tempfile.mkdtemp(prefix="_tmp_trace_prune2d_")
+    atexit.register(lambda: shutil.rmtree(sb2d, ignore_errors=True))
+    H.set_trace_dir(sb2d)
+    for i in range(10):
+        _write_run(sb2d, "cur", "r%02d" % i, age_sec=(10 - i))   # r00 最老
+    n3d = H.prune_traces(max_runs_per_conv=3, max_total_runs=0,
+                         keep_run_ids=["r00"])   # 点名保护最老那个
+    left = sorted(f[:-5] for f in os.listdir(os.path.join(sb2d, "cur")))
+    check("r00" in left, "keep_run_ids 保护的老 run 存活（实际 %s）" % left)
+    check(len(left) == 3, "keep_run_ids 不豁免整个会话（应裁到 3，实际 %d）" % len(left))
+
+    # ── 3e. 惰性剪枝端到端：写入超上限后，稳态收敛且峰值有界 ─────────
+    # 惰性触发（每 _PRUNE_EVERY 次写剪一次）意味着峰值 = 上限 + (_PRUNE_EVERY-1)，
+    # 但绝对不会无界增长 —— 这是本功能要保证的核心性质。
+    sb2e = tempfile.mkdtemp(prefix="_tmp_trace_prune2e_")
+    atexit.register(lambda: shutil.rmtree(sb2e, ignore_errors=True))
+    H.set_trace_dir(sb2e)
+    H._write_count = 0
+    cfg = {"agent": {"trace_max_runs_per_conv": 8, "trace_max_total_runs": 0}}
+    peak = 0
+    for i in range(200):
+        r = H.TraceRecorder("live", cfg, user_text="u%d" % i)
+        r.finish("done")
+        n = len([f for f in os.listdir(os.path.join(sb2e, "live")) if f.endswith(".json")])
+        peak = max(peak, n)
+    final = len([f for f in os.listdir(os.path.join(sb2e, "live")) if f.endswith(".json")])
+    bound = 8 + (H._PRUNE_EVERY - 1)
+    check(final == 8, "惰性剪枝：终值收敛到上限（实际 %d）" % final)
+    check(peak <= bound, "惰性剪枝：峰值有界 <= %d（实际 %d）" % (bound, peak))
+    check(peak > 8, "惰性剪枝：确实是惰性（峰值 %d 高于上限，符合预期）" % peak)
+
     # ── 4. 边界：0/负数 = 不限制；空目录不炸 ─────────────────────────
     sb3 = tempfile.mkdtemp(prefix="_tmp_trace_prune3_")
     atexit.register(lambda: shutil.rmtree(sb3, ignore_errors=True))

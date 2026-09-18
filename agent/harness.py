@@ -31,6 +31,7 @@ _LOCK = threading.Lock()
 DEFAULT_MAX_RUNS_PER_CONV = 200
 DEFAULT_MAX_TOTAL_RUNS = 3000
 # 每 N 次写入才扫一次目录做剪枝，避免每次 run 都遍历全量 trace。
+# 代价：单会话文件数会短暂冲到「上限 + (N-1)」再回落（惰性触发，但绝无界增长）。
 _PRUNE_EVERY = 50
 _write_count = 0
 
@@ -45,13 +46,20 @@ def _as_int(v, default):
         return default
 
 
-def prune_traces(max_runs_per_conv=None, max_total_runs=None, keep_conv_ids=None):
+def prune_traces(max_runs_per_conv=None, max_total_runs=None,
+                 keep_conv_ids=None, keep_run_ids=None):
     """按"保留最新"剪掉多余 trace，返回删除的文件数。
 
     Args:
         max_runs_per_conv: 单个会话目录最多保留多少个 run（按文件 mtime 倒序保留最新）。
         max_total_runs:    全局所有会话合计最多保留多少个 run。
-        keep_conv_ids:     这批会话目录**永不删**（当前正在用的 conv，防误删活动轨迹）。
+        keep_conv_ids:     这些会话目录**完全豁免**裁剪（如需要长期留档的会话）。
+        keep_run_ids:      这些 run 文件**永不删**（如"当前正在写的这一次"），
+                           即便所在会话超出上限也保留。用 run_id（不含 .json）。
+
+    注意 keep_conv_ids 与 keep_run_ids 的区别：前者豁免整个会话（该会话不参与
+    任何裁剪），后者只豁免单个 run。persist() 用的是后者 —— 因为"保护正在写的
+    这一次"不该连带让整个会话逃避上限，否则单会话上限会形同虚设。
 
     只删 ``<trace_dir>/<conv_id>/<run_id>.json``，不碰其它文件、不删目录本身。
     任何异常都吞掉 —— 剪枝失败绝不能影响 agent 运行。
@@ -61,6 +69,7 @@ def prune_traces(max_runs_per_conv=None, max_total_runs=None, keep_conv_ids=None
     if max_total_runs is None:
         max_total_runs = DEFAULT_MAX_TOTAL_RUNS
     keep = set(keep_conv_ids or ())
+    keep_runs = set(keep_run_ids or ())
     removed = 0
     try:
         root = _root()
@@ -81,22 +90,38 @@ def prune_traces(max_runs_per_conv=None, max_total_runs=None, keep_conv_ids=None
                 except OSError:
                     continue
 
+        def _protected(fp):
+            """单个 run 是否受保护：会话整体豁免，或该 run_id 被点名保留。"""
+            conv = os.path.basename(os.path.dirname(fp))
+            if conv in keep:
+                return True
+            return os.path.basename(fp)[:-5] in keep_runs
+
         doomed = []
-        # ① 单会话上限
+        # ① 单会话上限（keep 会话整体跳过；keep_runs 逐个跳过）
         if max_runs_per_conv and max_runs_per_conv > 0:
             by_conv = {}
             for mt, conv, fp in all_runs:
                 by_conv.setdefault(conv, []).append((mt, fp))
             for conv, items in by_conv.items():
-                if conv in keep or len(items) <= max_runs_per_conv:
+                if conv in keep:
                     continue
-                items.sort(reverse=True)          # 最新在前
-                doomed.extend(fp for _, fp in items[max_runs_per_conv:])
+                candidates = [(mt, fp) for mt, fp in items if not _protected(fp)]
+                if len(items) <= max_runs_per_conv:
+                    continue
+                # 受保护的 run 先占额度，剩余名额再按最新分配
+                protected_n = len(items) - len(candidates)
+                quota = max(max_runs_per_conv - protected_n, 0)
+                candidates.sort(reverse=True)     # 最新在前
+                doomed.extend(fp for _, fp in candidates[quota:])
 
         doomed_set = set(doomed)
-        # ② 全局上限（在扣除单会话已判死的之后，再按 mtime 裁最老的）
+        # ② 全局上限（只对"未受保护且未判死"的 trace 按 mtime 裁最老的）
+        #    ⚠️ 受保护的 trace 必须排除在外：否则活动会话的老 trace 会被全局
+        #    裁剪连带删掉，违背"正在写的轨迹绝不被删"的承诺。
         if max_total_runs and max_total_runs > 0:
-            alive = [(mt, fp) for mt, _, fp in all_runs if fp not in doomed_set]
+            alive = [(mt, fp) for mt, conv, fp in all_runs
+                     if not _protected(fp) and fp not in doomed_set]
             alive.sort(reverse=True)
             doomed.extend(fp for _, fp in alive[max_total_runs:])
 
@@ -360,7 +385,8 @@ class TraceRecorder:
             # Tracing must never break the agent run.
             return
         # 惰性剪枝：每 _PRUNE_EVERY 次写入扫一次目录，避免每次 run 都遍历。
-        # 当前会话目录在 keep 列表里，绝不会被自己的剪枝误伤。
+        # 只保护"这次刚写的 run"（keep_run_ids）—— 若改成保护整个会话，该会话
+        # 就永远逃过单会话上限，上限会形同虚设。
         try:
             _write_count += 1
             if _PRUNE_EVERY > 0 and _write_count % _PRUNE_EVERY == 0:
@@ -368,7 +394,7 @@ class TraceRecorder:
                 prune_traces(
                     max_runs_per_conv=_as_int(ag.get("trace_max_runs_per_conv"), DEFAULT_MAX_RUNS_PER_CONV),
                     max_total_runs=_as_int(ag.get("trace_max_total_runs"), DEFAULT_MAX_TOTAL_RUNS),
-                    keep_conv_ids=[self.conv_id],
+                    keep_run_ids=[self.run_id],
                 )
         except Exception:
             pass

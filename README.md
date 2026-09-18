@@ -160,7 +160,8 @@ AgentStudio/
 其中 `data/traces/<conv_id>/<run_id>.json` 保存每次 agent run 的完整轨迹。轨迹**不会被
 自动回收**很容易变成无界增长，因此 `agent/harness.py` 内置保留策略：每个会话按最新保留
 `agent.trace_max_runs_per_conv` 次（默认 200），全局再留 `agent.trace_max_total_runs`
-（默认 3000）兜底，超出即裁掉最老的；设为 `0` 表示不限制。
+（默认 3000）兜底，超出即裁掉最老的；设为 `0` 表示不限制。剪枝是**惰性**的（每 50 次写入
+触发一次），所以单个会话的文件数会短暂冲到 `上限 + 49` 再回落，但不会无界增长。
 
 ---
 
