@@ -866,7 +866,10 @@ def _bash_background(command, project_dir, cwd=None, abort_check=None, emit=None
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if hasattr(subprocess, 'CREATE_NEW_PROCESS_GROUP') else 0,
+                # CREATE_NO_WINDOW 阻止 Windows 为每个 cmd.exe /c 分配新控制台
+                # （否则会弹出空白 cmd 窗口）；保留 NEW_PROCESS_GROUP 以便整套 kill。
+                creationflags=(getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+                               | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)),
             )
         else:
             proc = subprocess.Popen(
@@ -1200,6 +1203,8 @@ def _bash(command, project_dir, cwd=None, timeout=30, abort_check=None, emit=Non
             stderr=subprocess.STDOUT,
             bufsize=1,
             env=env,
+            # Windows 下隐藏控制台窗口（无控制台父进程时 cmd.exe /c 会被分配新窗口）
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
 
         # ── 修复：用线程+队列实现非阻塞输出读取 ──
@@ -2607,19 +2612,19 @@ def _code_review(project_dir, scope="diff", file="", depth="standard", config=No
             "max_issues": 5,
             "categories": "bugs, security, critical performance",
             "detail_level": "brief",
-            "max_tokens": 800,
+            "max_tokens": 2048,
         },
         "standard": {
             "max_issues": 10,
             "categories": "bugs, security, performance, code style, maintainability",
             "detail_level": "moderate",
-            "max_tokens": 1500,
+            "max_tokens": 3000,
         },
         "deep": {
             "max_issues": 20,
             "categories": "bugs, security vulnerabilities, performance bottlenecks, code smells, architectural issues, error handling, edge cases, test coverage, readability, maintainability, best practices",
             "detail_level": "detailed with code examples",
-            "max_tokens": 2500,
+            "max_tokens": 4096,
         },
     }
     dc = depth_configs.get(depth, depth_configs["standard"])
@@ -2686,12 +2691,24 @@ Rules:
 
     try:
         parts = []
+        err_parts = []
         for ev in _providers.chat(prov_cfg, messages, max_tokens=dc["max_tokens"], temperature=0.3):
-            if ev.get("type") == "text":
-                parts.append(ev["text"])
+            t = ev.get("type")
+            if t == "text":
+                parts.append(ev.get("text") or "")
+            elif t == "error":
+                # 审查模型可能通过 error 事件上报失败（如触发安全策略、超时、鉴权失败），
+                # 之前被静默吞掉、只看到空正文。这里收集起来，给出明确原因。
+                err_parts.append(str(ev.get("text") or ev.get("message") or ev))
         result = "".join(parts).strip()
+        if err_parts and not result:
+            return "[CodeReview] 审查失败: " + "; ".join(err_parts)[:500]
         if not result:
-            return "[CodeReview] 审查失败：未生成结果"
+            # 正文为空通常是推理模型把 max_tokens 预算耗在思维链上、没剩空间给正文。
+            # 给出可执行的原因，而不是模糊的"未生成结果"。
+            return (f"[CodeReview] 审查失败：模型未返回正文内容"
+                    f"（可能 max_tokens 被思维链占满，或返回被截断）。"
+                    f"可改用 standard/deep 深度，或换非推理模型重试。")
         return f"[CodeReview] 审查完成（{depth} 深度，{files_count} 个文件）：\n\n{result}"
     except Exception as e:
         return f"[CodeReview] 审查失败: {type(e).__name__}: {e}"
@@ -2836,6 +2853,7 @@ def _run_tests(project_dir, test_cmd="", timeout=120, pattern="", config=None, e
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=1,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
 
         import time

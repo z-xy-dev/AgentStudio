@@ -51,27 +51,61 @@ def _safe(name):
 def resolve_pricing(config, model_id):
     """Return pricing dict for a model id from config["models"], or None.
 
-    Shape: {"input": float, "output": float, "currency": str, "unit": float}
+    Shape: {"input": float, "output": float, "currency": str, "unit": float,
+            "cache_input": float|None, "peak_multiplier": float}
     Falls back to USD / 1e6 when a model has no explicit pricing block.
+
+    cache_input      — 缓存命中的输入单价（DeepSeek 磁盘缓存 / Claude cache_read）。
+                       未配置时回退为 input 全价（老配置零影响）。
+    peak_multiplier  — 高峰时段价格倍率（DeepSeek 峰谷 2x）；缺省 1（无峰谷）。
     """
     models = (config or {}).get("models") or []
     for m in models:
         if m.get("id") == model_id:
             p = m.get("pricing") or {}
+            ci = p.get("cache_input")
             return {
                 "input": float(p.get("input", 0) or 0),
                 "output": float(p.get("output", 0) or 0),
                 "currency": p.get("currency", "USD"),
                 "unit": float(p.get("unit", 1000000) or 1000000),
+                "cache_input": (float(ci) if ci not in (None, "") else None),
+                "peak_multiplier": float(p.get("peak_multiplier", 1) or 1),
             }
     return None
 
 
-def _cost(price, prompt_tokens, completion_tokens):
+def _peak_now(_now=None):
+    """现在是否处于服务商高峰时段（北京时间 9:00-12:00、14:00-18:00）。
+
+    DeepSeek 峰谷定价：高峰全项目 2x。用 UTC+8 换算，不依赖本机时区。
+    ``_now`` 仅供测试注入（time.time() 语义）。
+    """
+    import datetime as _dt
+    ts = _now if _now is not None else time.time()
+    bj = _dt.datetime.fromtimestamp(ts, _dt.timezone(_dt.timedelta(hours=8)))
+    h = bj.hour
+    return (9 <= h < 12) or (14 <= h < 18)
+
+
+def _cost(price, prompt_tokens, completion_tokens, cache_hit_tokens=0, _now=None):
+    """按档计费：输入拆成 命中(cache_input)/未命中(input) 两段，输出按 output。
+
+    命中数超过总输入时按总输入封顶（防御脏数据）。未配 cache_input 时命中
+    部分也按 input 全价（回退 = 老行为，不会算出负数或乱价）。
+    高峰时段（北京时间）整体乘 peak_multiplier（缺省 1）。
+    """
     if not price:
         return 0.0
     unit = price["unit"] or 1000000
-    return (prompt_tokens / unit) * price["input"] + (completion_tokens / unit) * price["output"]
+    hit = min(max(float(cache_hit_tokens or 0), 0.0), float(prompt_tokens or 0))
+    miss = float(prompt_tokens or 0) - hit
+    cache_price = price["cache_input"] if price.get("cache_input") is not None else price["input"]
+    cost = (miss / unit) * price["input"] + (hit / unit) * cache_price \
+        + (float(completion_tokens or 0) / unit) * price["output"]
+    if price.get("peak_multiplier", 1) and _peak_now(_now):
+        cost *= float(price["peak_multiplier"] or 1)
+    return cost
 
 
 # ── 币种统一 ────────────────────────────────────────────────────────
@@ -102,12 +136,18 @@ def to_cny(amount, currency, config=None):
     return amount
 
 
-def call_cost_cny(config, model_id, prompt_tokens, completion_tokens):
-    """本次模型调用折合多少人民币。模型没配 pricing 时按 0 计（不阻断任务）。"""
+def call_cost_cny(config, model_id, prompt_tokens, completion_tokens,
+                  cache_hit_tokens=0, _now=None):
+    """本次模型调用折合多少人民币。模型没配 pricing 时按 0 计（不阻断任务）。
+
+    输入按 命中(cache_input)/未命中(input) 分档计价；高峰时段（北京时间）
+    应用 pricing.peak_multiplier。``_now`` 仅供测试注入。
+    """
     price = resolve_pricing(config, model_id)
     if not price:
         return 0.0
-    return to_cny(_cost(price, prompt_tokens, completion_tokens),
+    return to_cny(_cost(price, prompt_tokens, completion_tokens,
+                        cache_hit_tokens=cache_hit_tokens, _now=_now),
                   price.get("currency", "USD"), config)
 
 
@@ -142,9 +182,10 @@ class TraceRecorder:
 
     # ── recording API ────────────────────────────────────────────────
     def record_model_call(self, model_id, prompt_tokens, completion_tokens,
-                          latency, finish_reason=None):
+                          latency, finish_reason=None, cache_hit_tokens=0):
         price = resolve_pricing(self.config, model_id)
-        cost = _cost(price, prompt_tokens, completion_tokens)
+        cost = _cost(price, prompt_tokens, completion_tokens,
+                     cache_hit_tokens=cache_hit_tokens)
         # 总成本统一以人民币记账（见 to_cny 说明）：混币种相加没有意义
         node = {
             "kind": "model",
@@ -152,6 +193,7 @@ class TraceRecorder:
             "prompt_tokens": int(prompt_tokens or 0),
             "completion_tokens": int(completion_tokens or 0),
             "total_tokens": int(prompt_tokens or 0) + int(completion_tokens or 0),
+            "cache_hit_tokens": int(cache_hit_tokens or 0),
             "cost": round(cost, 6),
             "currency": (price or {}).get("currency", "USD"),
             "latency": round(float(latency or 0), 2),
@@ -160,6 +202,7 @@ class TraceRecorder:
         self.steps.append(node)
         self.totals["prompt_tokens"] += node["prompt_tokens"]
         self.totals["completion_tokens"] += node["completion_tokens"]
+        self.totals["cache_hit_tokens"] = self.totals.get("cache_hit_tokens", 0) + node["cache_hit_tokens"]
         # 换算成人民币再累加，否则 USD 模型与 CNY 模型的花费会被当成同一个数相加
         self.totals["cost"] += to_cny(cost, node["currency"], self.config)
 

@@ -378,6 +378,10 @@ def _chat_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
                     "prompt_tokens": u.get("prompt_tokens", 0),
                     "completion_tokens": u.get("completion_tokens", 0),
                     "total_tokens": u.get("total_tokens", 0),
+                    # DeepSeek 磁盘缓存：命中部分按 cache_input 价计费（约为 input
+                    # 全价的 1/30~1/75），agent 每轮重发相同前缀就是命中场景。
+                    # 别家没有该字段时为 0 → harness 全部按 input 全价兜底，不受影响。
+                    "prompt_cache_hit_tokens": int(u.get("prompt_cache_hit_tokens", 0) or 0),
                 }
                 continue
             choices = obj.get("choices") or [{}]
@@ -589,6 +593,12 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
     tool_acc = {}  # block index -> {id, name, args}
     prompt_tokens = 0
     completion_tokens = 0
+    # Anthropic 缓存分档：input_tokens 只含"未命中且未写缓存"的部分，
+    # cache_read_input_tokens（0.1x 价）和 cache_creation_input_tokens（1.25x 价）
+    # 是独立字段——旧代码把后两者直接丢了，token 计数和成本都少算/虚高。
+    anthropic_cache_read = 0
+    anthropic_cache_write = 0
+    anthropic_stop_reason = None  # 从 message_delta 的 delta.stop_reason 取，用于映射 finish_reason
     # ★ Anthropic 拒中国大陆 IP，必须走代理（model.proxy 配置）。
     # 取 _normalize_proxies() 返回列表的**第一项非 None dict**（国内档可能为 None=直连）。
     # 暂不做多 proxy failover（_stream_openai 才做）；代理挂了就返 5xx 触发上层降级链。
@@ -598,10 +608,16 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
         for obj in _stream_anthropic(url, headers, payload, proxies=proxies):
             otype = obj.get("type")
             if otype == "message_start":
-                prompt_tokens = (obj.get("usage") or {}).get("input_tokens", 0) or 0
+                _u0 = obj.get("usage") or {}
+                prompt_tokens = _u0.get("input_tokens", 0) or 0
+                anthropic_cache_read = _u0.get("cache_read_input_tokens", 0) or 0
+                anthropic_cache_write = _u0.get("cache_creation_input_tokens", 0) or 0
                 continue
             if otype == "message_delta":
                 completion_tokens = (obj.get("usage") or {}).get("output_tokens", 0) or 0
+                _sr = (obj.get("delta") or {}).get("stop_reason")
+                if _sr:
+                    anthropic_stop_reason = _sr
                 continue
             if otype == "content_block_delta":
                 delta = obj.get("delta") or {}
@@ -628,13 +644,30 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
             calls = [{"id": v["id"], "function": {"name": v["name"], "arguments": v["args"]}}
                      for v in tool_acc.values()]
             yield {"type": "tool_calls", "calls": calls}
-        if prompt_tokens or completion_tokens:
+        if prompt_tokens or completion_tokens or anthropic_cache_read or anthropic_cache_write:
             yield {"type": "usage", "usage": {
-                "prompt_tokens": prompt_tokens,
+                # 总输入 = 未命中 + 写缓存 + 读缓存（旧代码漏了后两者，token 计数偏小）
+                "prompt_tokens": prompt_tokens + anthropic_cache_read + anthropic_cache_write,
                 "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
+                "total_tokens": prompt_tokens + anthropic_cache_read + anthropic_cache_write
+                                + completion_tokens,
+                # 读缓存按 cache_input 价（Claude 官方即 0.1x input）；写缓存按 input
+                # 全价近似（官方 1.25x，略低估成本——远好于旧代码整段丢掉）。
+                "prompt_cache_hit_tokens": int(anthropic_cache_read),
+                "prompt_cache_write_tokens": int(anthropic_cache_write),
             }}
-        yield {"type": "done"}
+        # 把 Anthropic 的 stop_reason 映射成 OpenAI 风格 finish_reason。
+        # 否则 loop.py 的截断检测（turn_finish_reason == "length"）永远拿不到值，
+        # 模型回答撞上 max_tokens 被截断时，不会提示用户「发『继续』接着说」，
+        # 表现为「任务答到一半就没了 / 被截断」。
+        _fr = None
+        if anthropic_stop_reason == "max_tokens":
+            _fr = "length"
+        elif anthropic_stop_reason == "tool_use":
+            _fr = "tool_calls"
+        elif anthropic_stop_reason in ("end_turn", "stop_sequence"):
+            _fr = "stop"
+        yield {"type": "done", "finish_reason": _fr}
     except ProviderError as e:
         yield {"type": "error", "message": str(e)}
     except Exception as e:

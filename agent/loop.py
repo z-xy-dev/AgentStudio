@@ -67,7 +67,40 @@ def _lint_file(filepath):
 
 
 def _est_tokens(text):
-    return len(text or "") // 4 + 1
+    """估算 token 数：CJK（含中文/全角）约 1 token/字，ASCII 约 1 token/4 字符。
+
+    旧实现 len//4 把中文也按 4 字符≈1 token 算，对中文/代码严重低估约 2 倍，
+    导致 enforce_context_budget 永远认为上下文没超 max_context_tokens、闸门形同虚设，
+    上下文每轮膨胀到 17 万 token、单次任务累计输入 1300 万 token、花费虚高。
+    这里按字符类型分别计：中文/全角标点按 ~1 token/字（贴近 cl100k 实测），
+    ASCII 按 ~1/4，使预算闸门真正生效、从源头压住输入 token 与花费。
+    """
+    text = text or ""
+    if not text:
+        return 0
+    cjk = 0
+    ascii_chars = 0
+    for ch in text:
+        if ord(ch) > 0x2E80:  # CJK 统一表意文字 + 全角标点 + 假名/谚文等
+            cjk += 1
+        else:
+            ascii_chars += 1
+    return int(cjk + ascii_chars / 4.0) + 1
+
+
+def _cfg_bool(value, default=False):
+    """配置布尔解析：绝不信任 bool(str)（bool("false")==True 会误开危险开关）。
+
+    手改配置或前端序列化都可能给出字符串；统一按白名单判定，空值回退 default。
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if s == "":
+        return default
+    return s not in ("false", "0", "no", "off", "f")
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -820,7 +853,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     # helper_cfg 在下方 prov_cfg/mid 确定后再选（见 token accounting id 之后）
 
     # 本轮任务的 token 累计（用于结束后告诉用户"这一条烧了多少"）
-    turn_usage = {"prompt": 0, "completion": 0}
+    turn_usage = {"prompt": 0, "completion": 0, "cache_hit": 0}
     # 本轮被 AI 修改过的文件（用于结束时的自动代码审查）
     _turn_edited_files = set()
     # 本轮"活跃"文件（编辑过 + 最近读过），按最近使用排序。
@@ -841,6 +874,17 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     _cost_cap_action = str(agent_cfg.get("cost_cap_action") or "ask").strip().lower()
     _run_cost_cny = 0.0
     _cost_warned = False
+
+    # ── 长任务不中断模式 ──
+    # 用户常跑长任务，希望像专业 agent 一样一气呵成跑完，不被截断 / 弹窗打断。
+    # 开启后：① 回答撞 max_tokens 被截断 → 自动续写（模拟点"继续"），有上限防失控；
+    # ② 轮次到顶 → 自动续轮（上限 max_turns_hard），不硬停；
+    # ③ 成本到上限 → 自动翻倍续跑（同无人值守），仅发通知保持透明。
+    # 三处都有硬上限，不会无限烧钱 / 死循环（死循环另有重复调用熔断 + 空谈检测兜底）。
+    long_task_mode = _cfg_bool(agent_cfg.get("long_task_mode"), True)
+    max_auto_continue = int(agent_cfg.get("max_auto_continue", 12) or 12)
+    max_turns_hard = int(agent_cfg.get("max_turns_hard", 300) or 300)
+    auto_continue_count = 0
 
     # ── 余额实时监控（回调由 server.py 注入）──
     # 签名 balance_watch(run_cost_cny) -> (stop: bool, message: str)
@@ -864,9 +908,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     def _emit_done(text):
         """统一收口：先报本轮用量，再发 done，保证每条回复都能看到成本。"""
         if turn_usage["prompt"] or turn_usage["completion"]:
+            # 带上权威人民币成本（与成本上限提示、trace 同源，避免气泡显示 $ 而其他地方显示 ¥ 造成"虚高"错觉）
+            # 缓存命中数一并下发：前端可显示命中率——Agent 每轮重发前缀，命中率就是省钱率。
             emit({"type": "turn_usage", "model_id": mid,
                   "prompt_tokens": turn_usage["prompt"],
-                  "completion_tokens": turn_usage["completion"]})
+                  "completion_tokens": turn_usage["completion"],
+                  "cache_hit_tokens": turn_usage.get("cache_hit", 0),
+                  "cost_cny": round(_run_cost_cny, 4)})
         emit({"type": "done", "text": text})
         # 任务正常结束时跑用户 on_done hooks（如跑测试）
         _run_hooks(hooks_cfg.get("on_done"), project_dir, emit, {})
@@ -883,14 +931,21 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         review_cfg = dict(config)
         review_cfg["main"] = helper_cfg  # 审查走廉价模型，别烧旗舰
         report_parts = []
+        failed = 0
         for f in files[:5]:  # 一次最多审 5 个文件，避免审查本身变成长任务
             try:
                 out, _ = toolmod.execute("CodeReview", {
                     "scope": "file", "file": f, "depth": "quick",
                 }, {"project_dir": project_dir, "config": review_cfg, "emit": emit})
-                if out and "⚠️" not in out[:20] and "错误" not in out[:30]:
+                # 只接受以「审查完成」开头的真实报告；失败/未生成结果一律不当报告展示，
+                # 否则会像之前那样把"审查失败：未生成结果"当成审查结论呈现给用户。
+                if out and out.startswith("[CodeReview] 审查完成"):
                     report_parts.append(out)
+                elif out and out.startswith("[CodeReview]"):
+                    failed += 1
+                    _log(f"[自动审查] {f} 未产出报告: {out[:160]}")
             except Exception as e:
+                failed += 1
                 _log(f"[自动审查] {f} 失败: {e}")
         if report_parts:
             joined = "\n\n".join(report_parts)
@@ -898,6 +953,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 joined = joined[:3000] + "\n…（审查报告过长已截断）"
             emit({"type": "notice", "text": "🔍 自动代码审查完成：\n" + joined})
             _log(f"[自动审查] 已输出 {len(report_parts)} 个文件的审查结果")
+        elif failed:
+            # 全部失败：诚实告知一次（不假装成功、也不刷屏），用户才知道审查没跑成
+            _log("[自动审查] 本轮审查全部未产出报告（已跳过展示）")
+            emit({"type": "notice",
+                  "text": "🔍 自动代码审查：本轮审查模型未返回有效报告，已跳过（不影响主任务）。"})
 
     # 初始化 checkpoint 和 staging 管理器（失败则跳过，不影响主流程）
     cp_mgr = None
@@ -1039,11 +1099,22 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     warned_deadline = False
     # ★ 重复调用熔断状态：连续相同 (工具名+参数) 签名计数
     rep_sig, rep_count = None, 0
-    for turn in range(max_turns):
+    turn = 0
+    while turn < max_turns:
+        turn += 1
         # ★ 软截止期（soft deadline）：剩余轮次 ≤3 时注入"立即总结"指令，强制模型收敛到
         #   最终回答，而不是无限探索直到撞硬上限、以没有任何总结告终。业界标准做法。
+        #   长任务模式：只要还能续轮就不提前强制总结，把总结推迟到真正接近硬上限时才触发，
+        #   避免长任务被提前掐断。
         remaining = max_turns - turn
-        if not warned_deadline and remaining <= 3:
+        if long_task_mode and max_turns < max_turns_hard and remaining <= 3:
+            # 还能续轮：自动延长，并跳过本次软截止期注入
+            max_turns = min(max_turns + 50, max_turns_hard)
+            _log(f"长任务模式：自动续轮，max_turns → {max_turns}")
+            emit({"type": "notice", "text":
+                  f"🔄 长任务模式：自动延长执行轮次（当前上限 {max_turns}），继续推进。"})
+            warned_deadline = True
+        elif not warned_deadline and remaining <= 3:
             warned_deadline = True
             _log(f"剩余轮次仅 {remaining}，注入软截止期指令要求立即总结")
             messages.append({"role": "user", "content":
@@ -1051,7 +1122,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 "基于已收集到的信息直接输出最终中文总结：做了什么、关键发现、结论与建议。"
                 "不要再调用任何工具，这一轮就必须给出完整回答。"})
             emit({"type": "notice", "text": "⏳ 执行轮次即将用尽，已要求 AI 立即总结回答"})
-        _log(f"=== 第 {turn+1} 轮开始 ===")
+        _log(f"=== 第 {turn} 轮开始 ===")
         if abort_check and abort_check():
             _log("检测到中止信号，返回")
             if trace:
@@ -1071,7 +1142,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                                 max_tokens=max_tokens)
         stream_aborted = False
         text_count = 0
-        call_usage = {"prompt_tokens": 0, "completion_tokens": 0}
+        call_usage = {"prompt_tokens": 0, "completion_tokens": 0, "prompt_cache_hit_tokens": 0}
         for ev in stream:
             # abort_check 在单个 turn 内也可能变为 True（用户点了停止）。
             # 必须在流式迭代途中检查，否则只能等整轮生成完才生效，
@@ -1100,8 +1171,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 _u = ev.get("usage", {}) or {}
                 turn_usage["prompt"] += int(_u.get("prompt_tokens", 0) or 0)
                 turn_usage["completion"] += int(_u.get("completion_tokens", 0) or 0)
+                turn_usage["cache_hit"] += int(_u.get("prompt_cache_hit_tokens", 0) or 0)
                 call_usage["prompt_tokens"] += int(_u.get("prompt_tokens", 0) or 0)
                 call_usage["completion_tokens"] += int(_u.get("completion_tokens", 0) or 0)
+                # DeepSeek/Claude 缓存命中的输入 token 数：成本按 cache_input 档计，
+                # 同时让前端能显示命中率（Agent 每轮重发前缀，命中率就是省钱率）。
+                call_usage["prompt_cache_hit_tokens"] += int(
+                    _u.get("prompt_cache_hit_tokens", 0) or 0)
                 emit({"type": "usage", "model_id": mid, "usage": _u})
             elif ev["type"] == "notice":
                 # providers 层产生的提示（如降级到备用模型）原样转给前端
@@ -1121,84 +1197,116 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             trace.record_model_call(
                 mid, call_usage["prompt_tokens"], call_usage["completion_tokens"],
                 time.time() - t0, turn_finish_reason,
+                cache_hit_tokens=call_usage["prompt_cache_hit_tokens"],
             )
 
-        # ── 成本熔断：本轮花了多少人民币，累计后与上限比较 ──
-        if _cost_cap_effective > 0:
-            _run_cost_cny += harness.call_cost_cny(
-                config, mid, call_usage["prompt_tokens"], call_usage["completion_tokens"])
-            if _run_cost_cny >= _cost_cap_effective:
-                _log(f"达到单次任务成本上限 ¥{_cost_cap_effective:.2f}"
-                     f"（已花费 ¥{_run_cost_cny:.2f}）")
-                # 无人值守模式：绝不能停（用户睡觉去了，没人点"继续"，
-                # 停了等于任务白跑一半）。只发一条通知说明已超上限，然后继续跑；
-                # 真正的刹车交给余额阈值（见 server.py 的余额监控），
-                # 因为"钱花超了"相对"钱花光了"是更温和的风险。
-                if perm_mode == "unattended":
-                    _log("无人值守模式：成本超上限不中断，继续执行（由余额阈值兜底）")
-                    emit({"type": "notice", "text":
-                          f"💰 本次任务已花费约 ¥{_run_cost_cny:.2f}，超过成本上限 "
-                          f"¥{_cost_cap_effective:.2f}。无人值守模式下不会中断任务，"
-                          f"继续执行；余额低于阈值时会自动停下并提醒你。"})
-                    # 把上限翻倍，避免每轮都重复发这条通知刷屏
-                    _cost_cap_effective = _run_cost_cny * 2
-                else:
-                    # 默认「问用户是否继续」，而不是直接硬停。
-                    # 硬停的问题：长任务被截断、用户还得手动发「继续」，而大上下文任务
-                    # 重新开跑几轮就又会触顶，表现为"说了继续又被截断"。改为弹窗询问，
-                    # 用户批准则把上限翻倍后继续（越来越少打扰），拒绝才收尾停止。
-                    _approved = False
-                    _can_ask = (_cost_cap_action != "stop") and (permission_callback is not None)
-                    _next_cap = _cost_cap_effective * 2
-                    if _can_ask:
-                        _reason = (
-                            f"本次任务已花费约 ¥{_run_cost_cny:.2f}，达到成本上限 "
-                            f"¥{_cost_cap_effective:.2f}。点「继续执行」将把上限临时提高到 "
-                            f"¥{_next_cap:.2f} 并接着做；点「停止并总结」则现在收尾。")
-                        try:
-                            _approved = bool(permission_callback(
-                                "__cost_cap__",
-                                {"已花费": f"¥{_run_cost_cny:.2f}",
-                                 "当前上限": f"¥{_cost_cap_effective:.2f}",
-                                 "继续后上限": f"¥{_next_cap:.2f}"},
-                                _reason, True))
-                        except TypeError:
-                            # 兼容旧的两参回调
-                            _approved = bool(permission_callback("__cost_cap__", {}))
-                    if _approved:
-                        _cost_cap_effective = _next_cap
-                        _cost_warned = False
-                        _log(f"用户批准继续，成本上限临时提高到 ¥{_cost_cap_effective:.2f}")
-                        emit({"type": "notice", "text":
-                              f"✅ 已批准继续。本次任务成本上限临时提高到 "
-                              f"¥{_cost_cap_effective:.2f}，接着执行剩余工作。"})
-                        # 不 return，继续本轮循环（下方照常执行工具/进入下一轮）
-                    else:
-                        _log("成本上限未获批准（或无法询问用户），停止执行")
-                        emit({"type": "notice", "text":
-                              f"⛔ 本次任务成本已达上限 ¥{_cost_cap_effective:.2f}"
-                              f"（实际花费约 ¥{_run_cost_cny:.2f}），已停止继续执行。"
-                              f"已完成的部分都保留了；需要接着做请发送「继续」，"
-                              f"或到设置里调高 agent.max_cost_per_run。"})
-                        if trace:
-                            trace.set_status("cost_capped")
-                        summary = _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check)
-                        if not summary:
-                            summary = _summarize_tools(produced)
-                            emit({"type": "text", "text": summary})
-                        else:
-                            produced.append({"role": "assistant", "content": summary})
-                        _emit_done(summary)
-                        return produced
-            if not _cost_warned and _run_cost_cny >= _cost_cap_effective * 0.8:
-                _cost_warned = True
-                _log(f"成本达到上限 80%（¥{_run_cost_cny:.2f} / ¥{_cost_cap_effective:.2f}）")
-                # 只做信息提示，不再"注入收尾指令逼模型立刻下结论"——
-                # 那等于在 80% 就悄悄把任务截断，用户没被问过、任务也没做完，
-                # 正是用户抱怨的点。真正的刹车改由 100% 的弹窗询问来做。
+        # ── 成本累计 + 熔断：本轮花了多少人民币，累计后与上限比较 ──
+        # ★ 累计【无条件】做：没配 max_cost_per_run 的用户也要看到真实花费
+        #   （气泡成本、余额监控都靠它）；只把"超限动作"留在配了上限时。
+        _run_cost_cny += harness.call_cost_cny(
+            config, mid, call_usage["prompt_tokens"], call_usage["completion_tokens"],
+            cache_hit_tokens=call_usage["prompt_cache_hit_tokens"])
+        if _cost_cap_effective > 0 and _run_cost_cny >= _cost_cap_effective:
+            _log(f"达到单次任务成本上限 ¥{_cost_cap_effective:.2f}"
+                 f"（已花费 ¥{_run_cost_cny:.2f}）")
+            # ★ 动作优先级（2026-09-17 收紧，显式配置压过模式默认值）：
+            # 1) cost_cap_action="stop" 是用户显式写的 → 压过 unattended/长任务模式，硬停；
+            # 2) unattended：设计本意就是"没人点确认"，不中断，余额阈值兜底；
+            # 3) long_task_mode：有审批通道（用户在场）才自动续跑；
+            #    无通道的后台任务（问不了也看不见通知）→ 硬停，不许没人看着烧钱；
+            # 4) 其余：弹窗询问，批准则上限翻倍继续。
+            _hard_stop = _cost_cap_action == "stop"
+            _auto_run = (not _hard_stop
+                         and (perm_mode == "unattended"
+                              or (long_task_mode and permission_callback is not None)))
+            if _auto_run:
+                _log("长任务/无人值守模式：成本超上限不中断，继续执行（由余额阈值兜底）")
                 emit({"type": "notice", "text":
-                      f"⚠️ 本次任务已花费约 ¥{_run_cost_cny:.2f}，"
-                      f"接近成本上限 ¥{_cost_cap_effective:.2f}；到上限时会询问你是否继续。"})
+                      f"💰 本次任务已花费约 ¥{_run_cost_cny:.2f}，超过成本上限 "
+                      f"¥{_cost_cap_effective:.2f}。长任务模式下不会中断任务，"
+                      f"继续执行；余额低于阈值时会自动停下并提醒你。"})
+                # 把上限翻倍，避免每轮都重复发这条通知刷屏
+                _cost_cap_effective = _run_cost_cny * 2
+            elif _hard_stop or permission_callback is None:
+                # 显式 stop；或既没开无人值守、又没有授权通道（后台/自动化任务）——
+                # 问不了用户、通知也没人看，此时绝不允许自动续跑，宁可停下。
+                _log("成本上限触发硬停（显式 stop 配置，或无授权通道无法询问）")
+                emit({"type": "notice", "text":
+                      f"⛔ 本次任务成本已达上限 ¥{_cost_cap_effective:.2f}"
+                      f"（实际花费约 ¥{_run_cost_cny:.2f}），已停止继续执行。"
+                      f"已完成的部分都保留了；需要接着做请发送「继续」，"
+                      f"或到设置里调高 agent.max_cost_per_run。"})
+                if trace:
+                    trace.set_status("cost_capped")
+                summary = _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check)
+                if not summary:
+                    summary = _summarize_tools(produced)
+                    emit({"type": "text", "text": summary})
+                else:
+                    produced.append({"role": "assistant", "content": summary})
+                _emit_done(summary)
+                return produced
+            else:
+                # 默认「问用户是否继续」，而不是直接硬停。
+                # 硬停的问题：长任务被截断、用户还得手动发「继续」，而大上下文任务
+                # 重新开跑几轮就又会触顶，表现为"说了继续又被截断"。改为弹窗询问，
+                # 用户批准则把上限翻倍后继续（越来越少打扰），拒绝才收尾停止。
+                _approved = False
+                _can_ask = permission_callback is not None
+                _next_cap = _cost_cap_effective * 2
+                if _can_ask:
+                    _reason = (
+                        f"本次任务已花费约 ¥{_run_cost_cny:.2f}，达到成本上限 "
+                        f"¥{_cost_cap_effective:.2f}。点「继续执行」将把上限临时提高到 "
+                        f"¥{_next_cap:.2f} 并接着做；点「停止并总结」则现在收尾。")
+                    try:
+                        _approved = bool(permission_callback(
+                            "__cost_cap__",
+                            {"已花费": f"¥{_run_cost_cny:.2f}",
+                             "当前上限": f"¥{_cost_cap_effective:.2f}",
+                             "继续后上限": f"¥{_next_cap:.2f}"},
+                            _reason, True))
+                    except TypeError:
+                        # 兼容旧的两参回调
+                        _approved = bool(permission_callback("__cost_cap__", {}))
+                if _approved:
+                    _cost_cap_effective = _next_cap
+                    _cost_warned = False
+                    _log(f"用户批准继续，成本上限临时提高到 ¥{_cost_cap_effective:.2f}")
+                    emit({"type": "notice", "text":
+                          f"✅ 已批准继续。本次任务成本上限临时提高到 "
+                          f"¥{_cost_cap_effective:.2f}，接着执行剩余工作。"})
+                    # 不 return，继续本轮循环（下方照常执行工具/进入下一轮）
+                else:
+                    _log("成本上限未获批准（或无法询问用户），停止执行")
+                    emit({"type": "notice", "text":
+                          f"⛔ 本次任务成本已达上限 ¥{_cost_cap_effective:.2f}"
+                          f"（实际花费约 ¥{_run_cost_cny:.2f}），已停止继续执行。"
+                          f"已完成的部分都保留了；需要接着做请发送「继续」，"
+                          f"或到设置里调高 agent.max_cost_per_run。"})
+                    if trace:
+                        trace.set_status("cost_capped")
+                    summary = _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check)
+                    if not summary:
+                        summary = _summarize_tools(produced)
+                        emit({"type": "text", "text": summary})
+                    else:
+                        produced.append({"role": "assistant", "content": summary})
+                    _emit_done(summary)
+                    return produced
+        if (_cost_cap_effective > 0 and not _cost_warned
+                and _run_cost_cny >= _cost_cap_effective * 0.8):
+            _cost_warned = True
+            _log(f"成本达到上限 80%（¥{_run_cost_cny:.2f} / ¥{_cost_cap_effective:.2f}）")
+            # 只做信息提示，不注入收尾指令截断任务；提示文案跟场景走：
+            # 会询问的模式说"会询问"，不中断的模式（unattended/长任务）说"不会中断"。
+            if perm_mode == "unattended" or long_task_mode:
+                _cap_tail = "到上限后任务将继续执行（不中断），余额低于阈值时会自动停下。"
+            else:
+                _cap_tail = "到上限时会询问你是否继续。"
+            emit({"type": "notice", "text":
+                  f"⚠️ 本次任务已花费约 ¥{_run_cost_cny:.2f}，"
+                  f"接近成本上限 ¥{_cost_cap_effective:.2f}；{_cap_tail}"})
 
         # ── 余额实时监控：低于用户设的阈值就停下本任务并提醒充值 ──
         # 以前只在一句话"发送前"查一次余额，任务一旦跑起来就没人管了，
@@ -1280,15 +1388,29 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     ag = json.loads(c["function"]["arguments"] or "{}")
                 except Exception as e:
                     _log(f"工具参数 JSON 解析失败: {e}, 工具名={nm}, 参数字符串={c['function']['arguments'][:200]}")
+                    # ★ 健壮性修复：参数 JSON 解析失败【不再】重置为空字典继续执行，
+                    # 否则会产生空参数的意外副作用（空 Plan 弹窗、Write 写出空文件等）。
+                    # 改为标记 parse_error，权限判定会把它判为 allowed=False，执行阶段
+                    # 直接以 error 状态把错误交回模型，让它修参数重试，绝不落地任何副作用。
                     ag = {}
                     if emit:
-                        emit({"type": "notice", "text": f"⚠️ 工具 '{nm}' 的参数 JSON 格式不正确: {e}\n参数已被重置为空字典，工具可能会产生意外结果。"})
+                        emit({"type": "notice", "text":
+                              f"⚠️ 工具 '{nm}' 的参数 JSON 格式不正确（{e}），已跳过执行，"
+                              f"不会写入任何文件。请检查参数是否被截断。"})
+                    _prep[c["id"]] = {"name": nm, "args": ag,
+                                      "cat": toolmod.get_tool_category(nm),
+                                      "parse_error": str(e)}
+                    continue
                 _prep[c["id"]] = {"name": nm, "args": ag,
                                   "cat": toolmod.get_tool_category(nm)}
 
             # 权限判定（纯计算，无副作用）
             for c in tool_calls:
                 ent = _prep[c["id"]]
+                if ent.get("parse_error") is not None:
+                    # 参数解析已失败：无需再做权限判定，直接判为不允许执行
+                    ent["allowed"] = False
+                    continue
                 nm, ag, ct = ent["name"], ent["args"], ent["cat"]
                 need_confirm, confirm_reason, force_confirm = _needs_confirm(
                     nm, ag, ct, perm_mode,
@@ -1402,6 +1524,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             for c in tool_calls:
                 name = c["function"]["name"]
                 args = _prep[c["id"]]["args"]
+                pe = _prep[c["id"]].get("parse_error")
                 _log(f"执行工具: {name}, 参数长度={len(c['function']['arguments'])}")
                 emit({"type": "tool", "name": name, "input": args, "status": "running", "tool_id": c["id"]})
                 # DSH trace: time this tool call end-to-end
@@ -1412,7 +1535,19 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 allowed = _prep[c["id"]]["allowed"]
                 pre_contents = _prep[c["id"]]["pre_contents"]
                 cp_id = _prep[c["id"]]["cp_id"]
-                if not allowed:
+                if pe is not None:
+                    # ★ 工具参数 JSON 解析失败：跳过执行，把错误交回模型修参数重试，
+                    # 而不是用空字典跑出空 Plan 弹窗 / 空文件写入等意外副作用。
+                    out = (f"[工具参数格式错误] 工具 '{name}' 的参数不是合法 JSON：{pe}\n"
+                           f"原始参数字符串（前 500 字符）：{c['function']['arguments'][:500]}\n"
+                           f"请补全被截断的引号、逗号或括号后重试（参数过长被截断是常见诱因）。")
+                    imgs = []
+                    tool_status = "error"
+                    tool_err = out
+                    emit({"type": "tool", "name": name, "status": "error", "output": out, "tool_id": c["id"]})
+                    emit({"type": "notice",
+                          "text": f"⚠️ 工具 {name} 因参数格式错误已跳过执行：{pe}"})
+                elif not allowed:
                     _why = _prep[c["id"]].get("deny_reason")
                     if _why:
                         # 无人值守下的安全兜底：说清"为什么没执行"，并明确要求换方法，
@@ -1505,9 +1640,18 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                                     _log(f"跳过 0 行变更的 diff: {rel}")
                                     staging_mgr.reject(diff_id)
                                 else:
-                                    # 不自动 accept，保持 pending 状态等用户审查
-                                    emit({"type": "diff_ready", "diff_id": diff_id, "diff": diff_meta, "checkpoint_id": cp_id})
-                                    emit({"type": "notice", "text": f"📝 {rel} 有 {adds} 处新增、{dels} 处删除，请在右侧 Diff 面板审查"})
+                                    if perm_mode == "unattended":
+                                        # 无人值守模式：自动接受，不弹窗打扰
+                                        ok, msg = staging_mgr.accept(diff_id)
+                                        if ok:
+                                            _log(f"[无人值守] 自动接受 diff: {rel} (+{adds}/-{dels})")
+                                            emit({"type": "diff_auto_accepted", "diff_id": diff_id, "diff": diff_meta})
+                                        else:
+                                            _log(f"[无人值守] 自动接受 diff 失败: {msg}")
+                                    else:
+                                        # 不自动 accept，保持 pending 状态等用户审查
+                                        emit({"type": "diff_ready", "diff_id": diff_id, "diff": diff_meta, "checkpoint_id": cp_id})
+                                        emit({"type": "notice", "text": f"📝 {rel} 有 {adds} 处新增、{dels} 处删除，请在右侧 Diff 面板审查"})
 
                     # ---- write 类工具：执行后自动 lint 检查 ----
                     if cat == "write":
@@ -1623,8 +1767,17 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 _emit_done(summary)
             else:
                 _log(f"本轮无工具调用，直接返回文本回答，长度={len(assistant_content)}")
-                # 如果输出被 token 上限截断，提示用户
+                # 如果输出被 token 上限截断：长任务模式自动续写（模拟用户点"继续"），
+                # 让长回答一气呵成跑完；有 max_auto_continue 硬上限防失控，超出才降级为手动继续。
                 if turn_finish_reason == "length":
+                    if long_task_mode and auto_continue_count < max_auto_continue:
+                        auto_continue_count += 1
+                        _log(f"长任务模式：回答被截断，自动续写（{auto_continue_count}/{max_auto_continue}）")
+                        emit({"type": "notice", "text":
+                              f"✍️ 回答较长，已自动续写（{auto_continue_count}/{max_auto_continue}）…"})
+                        messages.append({"role": "user", "content":
+                                         "（请继续，不要停，把上面的回答完整写完，不要重复已经写过的部分。）"})
+                        continue
                     emit({"type": "notice", "text": "⚠️ 回答已达到输出长度上限，内容可能被截断。你可以发送「继续」让 AI 接着说。"})
                 # ★ 正常退出时自动完成所有未完成任务：模型返回文字=认为工作做完，
                 #   但 LLM 经常忘记调 TaskUpdate 标记完成。这里兜底同步。

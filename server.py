@@ -1517,6 +1517,22 @@ def chat_agent():
                     pass
             if expanded_parts:
                 new_user["content"] = raw_text + "\n" + "\n".join(expanded_parts)
+            # ★ 实时保存：先把用户消息写入磁盘，避免生成过程中刷新页面导致消息丢失、
+            #   显示空白欢迎页（看起来像"会话进不去"）。
+            if not is_continue and slash_cmd not in ('/clear', '/help'):
+                try:
+                    _ts = time.time()
+                    _user_msg = {
+                        "role": "user",
+                        "content": new_user.get("content", ""),
+                        "images": new_user.get("images") or [],
+                        "timestamp": _ts,
+                    }
+                    conv["messages"] = history + [_user_msg]
+                    conv["updated_at"] = _ts
+                    save_conversation(conv)
+                except Exception as _e:
+                    _log(f"[实时保存-用户消息] 失败: {type(_e).__name__}: {_e}")
             if slash_cmd in ('/clear', '/help'):
                 pass  # already handled above, skip agent loop
             elif direct_image:
@@ -3203,6 +3219,59 @@ def api_diff_batch(conv_id):
         # 暂存区创建/访问失败（Windows 文件锁）时返回可读错误而不是 500，
         # 否则前端 r.json() 抛错、"全部接受"面板会一直卡住关不掉。
         return jsonify({"ok": False, "message": f"无法访问暂存区：{e}", "results": [], "count": 0}), 200
+
+# ─── Hunk 级操作：逐块接受 / 拒绝 ───
+@app.route("/api/diffs/<conv_id>/<diff_id>/hunks", methods=["GET"])
+def api_diff_hunks(conv_id, diff_id):
+    """获取 diff 的所有 hunk 及状态"""
+    project_dir = _safe_project_dir(request.args.get("project_dir", config["server"]["default_project_dir"]))
+    if not project_dir:
+        return jsonify({"ok": False, "error": "invalid project_dir"}), 400
+    from agent.diff_engine import StagingManager
+    mgr = StagingManager(project_dir, conv_id)
+    hunks, statuses = mgr.get_hunks(diff_id)
+    # 返回精简格式，减少传输量
+    simple_hunks = []
+    for i, (h, s) in enumerate(zip(hunks, statuses)):
+        adds = sum(1 for t, _ in h["lines"] if t == "add")
+        dels = sum(1 for t, _ in h["lines"] if t == "del")
+        simple_hunks.append({
+            "index": i,
+            "status": s,
+            "old_start": h["old_start"],
+            "old_count": h["old_count"],
+            "new_start": h["new_start"],
+            "new_count": h["new_count"],
+            "additions": adds,
+            "deletions": dels,
+        })
+    return jsonify({"ok": True, "hunks": simple_hunks})
+
+@app.route("/api/diffs/<conv_id>/<diff_id>/hunks/<int:hunk_index>/accept", methods=["POST"])
+def api_diff_hunk_accept(conv_id, diff_id, hunk_index):
+    """接受单个 hunk"""
+    data = request.get_json(silent=True) or {}
+    pd_raw = request.args.get("project_dir", "") or data.get("project_dir", "") or config["server"]["default_project_dir"]
+    project_dir = _safe_project_dir(pd_raw)
+    if not project_dir:
+        return jsonify({"ok": False, "error": "invalid project_dir"}), 400
+    from agent.diff_engine import StagingManager
+    mgr = StagingManager(project_dir, conv_id)
+    ok, msg, meta = mgr.accept_hunk(diff_id, hunk_index)
+    return jsonify({"ok": ok, "message": msg, "meta": meta})
+
+@app.route("/api/diffs/<conv_id>/<diff_id>/hunks/<int:hunk_index>/reject", methods=["POST"])
+def api_diff_hunk_reject(conv_id, diff_id, hunk_index):
+    """拒绝单个 hunk"""
+    data = request.get_json(silent=True) or {}
+    pd_raw = request.args.get("project_dir", "") or data.get("project_dir", "") or config["server"]["default_project_dir"]
+    project_dir = _safe_project_dir(pd_raw)
+    if not project_dir:
+        return jsonify({"ok": False, "error": "invalid project_dir"}), 400
+    from agent.diff_engine import StagingManager
+    mgr = StagingManager(project_dir, conv_id)
+    ok, msg, meta = mgr.reject_hunk(diff_id, hunk_index)
+    return jsonify({"ok": ok, "message": msg, "meta": meta})
 
 # ─────────────────────────────────────────────────────────────────────
 # DSH-style run traceability API ("Every run is traceable")
