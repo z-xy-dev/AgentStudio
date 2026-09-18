@@ -126,7 +126,7 @@ AgentStudio/
 │  ├─ context.py              系统提示词与上下文拼装
 │  ├─ providers.py            模型适配（OpenAI 兼容 / Anthropic 原生）
 │  ├─ tools.py                内置工具集（含 Skill 工具）
-│  ├─ harness.py              工具编排、并行调度
+│  ├─ harness.py              运行轨迹（trace）记录 + 工具编排、并行调度
 │  ├─ fs_access.py            文件系统访问沙箱
 │  ├─ codeindex.py            代码索引与检索
 │  ├─ checkpoint.py           检查点与回滚
@@ -156,6 +156,11 @@ AgentStudio/
 
 运行时目录（`data/`、`.agentstudio/`、`log/`、`__pycache__/` 等）**不会**进入版本库，
 详见 [.gitignore](.gitignore)。
+
+其中 `data/traces/<conv_id>/<run_id>.json` 保存每次 agent run 的完整轨迹。轨迹**不会被
+自动回收**很容易变成无界增长，因此 `agent/harness.py` 内置保留策略：每个会话按最新保留
+`agent.trace_max_runs_per_conv` 次（默认 200），全局再留 `agent.trace_max_total_runs`
+（默认 3000）兜底，超出即裁掉最老的；设为 `0` 表示不限制。
 
 ---
 
