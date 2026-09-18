@@ -5,8 +5,13 @@
 
 - 单机运行，默认监听 `127.0.0.1:8999`，数据全部留在本机。
 - 前端零构建：直接改 `static/` 下的 html/js/css，刷新即生效。
-- 模型可换：DeepSeek / Claude（Anthropic 原生 API）/ Qwen / Kimi / GLM / MiMo，
-  在界面上一键切换，密钥各自独立配置。
+- 模型可换：**19 档内置可选**，在界面上一键切换，密钥各自独立配置：
+  - **日常主力**：DeepSeek V4.1-Flash / V4-Pro、Groq GPT-OSS-120B / 20B、小米 MiMo-V2.5-Pro
+  - **旗舰推理**：Claude Sonnet 5、Claude Fable 5.1 / 5、Qwen3-Max、Kimi K2.7 Code、智谱 GLM-5、Grok 4.20
+  - **免费 / 低价**：智谱 GLM-4.5-Flash（免费）、GLM-4.7-Flash（免费）、GLM-4.5-Air（$0.20/$1.10）
+  - **国产新锐**：Hunyuan Hy3 / Hy4-Preview（腾讯混元）、Groq Qwen3.8-27B
+  - 协议：OpenAI 兼容 / Anthropic 原生，均支持代理
+  - 附 **模型总台**（🧩）：网格纵览全部模型，10 种筛选（免费/旗舰/需代理/Agent强 等），一键切换
 
 > ⚠️ 本项目为**个人专有软件**，未开放源码授权。详见 [LICENSE](LICENSE)。
 
@@ -19,8 +24,12 @@
 | 对话与工具 | 自建 agent 循环，多轮工具调用；读写文件、执行命令、代码检索、并行读取/写入、并行子代理 |
 | 长会话 | 上下文自动压缩、工具输出截断与分段、历史压缩到"打杂模型"以省成本 |
 | 成本控制 | 用量统计与计费估算，单轮花费上限（`max_cost_per_run`），超限弹窗确认 |
-| 多模型 | `config.json` 的 `models` 数组 + `active_model_id`；支持 OpenAI 兼容与 Anthropic 原生两种协议 |
-| 多模态 | 图片理解（Qwen-VL）、文生图（通义万相 Wanx）、联网搜索（多后端：Tavily / Bing / DuckDuckGo，不填 key 也能搜） |
+| 多模型 | `config.json` 的 `models` 数组 + `active_model_id`；支持 OpenAI 兼容与 Anthropic 原生两种协议，19 档内置可选，**模型总台**网格纵览 + 筛选切换 |
+| 多模态 | 图片理解（GLM-4.6V-Flash）、文生图（通义万相 Wanx）、联网搜索（多后端：Tavily / Bing / DuckDuckGo，不填 key 也能搜） |
+| 模型洞察 | 自动生成能力标签（速度快/编码强/Agent强/长上下文/需代理 等）与推荐场景；下拉精简显示、信息条胶囊 + 悬浮详情卡；价格倍率按 75%输入+25%输出 混合折算 |
+| **代码编辑** | 内置 CodeMirror 6 编辑器（语法高亮、多标签、Ctrl+S 保存）；**选中代码弹出快速操作栏**（解释/优化/修复/生成测试/自定义修改） |
+| **Diff 审查** | Agent 编辑全部进暂存区，用户逐文件**接受/拒绝**；并排 diff 视图支持**逐 hunk 接受/拒绝**（精细到每一块改动）；单词级高亮、上一处/下一处导航；批量全部接受/拒绝 |
+| **Debug 修复** | 终端命令失败自动弹出红色提示条，**一键让 AI 分析错误并生成修复**；工具栏常驻「🔧 修复」按钮可手动触发 |
 | 技能 | 遵循 Agent Skills 标准：system prompt 只给 `name` + `description`，模型按需加载正文 |
 | 扩展 | MCP 客户端接入、检查点回滚、代码索引、自定义 hooks |
 | 远程控制 | 手机端微信指挥本机 agent：企业微信机器人（官方、零封号）/ wxauto / gewechat 三种后端可切换（见 [WECHAT_SETUP.md](WECHAT_SETUP.md)） |
@@ -49,16 +58,28 @@ copy config.example.json config.json
 cp config.example.json config.json
 ```
 
-然后编辑 `config.json`，至少填入**主模型**的密钥：
+然后编辑 `config.json`，至少填入**一个模型**的密钥：
 
 ```jsonc
 {
-  "main": {
-    "provider": "deepseek",
-    "api_key": "你的密钥",
-    "base_url": "https://api.deepseek.com/v1",
-    "model": "deepseek-chat"
-  },
+  "models": [
+    {
+      "id": "deepseek",
+      "label": "DeepSeek V4.1-Flash",
+      "provider": "openai-compatible",
+      "model": "deepseek-flash",
+      "base_url": "https://api.deepseek.com/v1",
+      "api_key": "你的密钥",
+      "enabled": true,
+      "pricing": {
+        "currency": "USD",
+        "input": 0.15,
+        "output": 0.60,
+        "unit": 1000000
+      }
+    }
+    // ... 更多模型见 config.example.json
+  ],
   "active_model_id": "deepseek"
 }
 ```
@@ -66,6 +87,7 @@ cp config.example.json config.json
 > `config.json` 已被 `.gitignore` 排除，**不要**把它提交到任何仓库。
 > 其余槽位（`vision` 视觉、`image` 生图、`search` 搜索、`helper` 打杂模型）
 > 留空即视为未启用，不影响主流程。
+> 完整模板请复制 `config.example.json`，里面预置了 19 档模型配置（api_key 为空，填了即用）。
 
 ### 4. 启动
 
@@ -116,7 +138,8 @@ AgentStudio/
 │
 ├─ builtin_skills/            随产品分发的内置技能
 │  ├─ disk-space-doctor/      磁盘空间体检
-│  └─ port-doctor/            端口占用排查
+│  ├─ port-doctor/            端口占用排查
+│  └─ balance-checker/        API 余额查询
 │
 ├─ static/                    前端（无构建，改完刷新即生效）
 │  ├─ index.html

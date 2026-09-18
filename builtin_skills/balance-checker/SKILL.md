@@ -1,6 +1,6 @@
 ---
 name: API 余额查询
-description: 查询各模型 API 账户余额/额度、判断钱还够不够用、该不该充值。当用户说"查一下余额/余额还有多少/还剩多少钱/额度够不够/欠费没有/要不要充值/API 余额/balance/账户里还有多少"，或提到某个服务商（DeepSeek/Kimi 等）账户余额、发送时报"余额不足"想确认账户状态时使用。只有 DeepSeek（人民币）和 Kimi（美元）开放余额查询接口，其余模型（OpenAI/Claude/Qwen/GLM/MiMo）给控制台直达链接；脚本只读、绝不打印密钥、查不到绝不编数字。
+description: 查询各模型 API 账户余额/额度、判断钱还够不够用、该不该充值。当用户说"查一下余额/余额还有多少/还剩多少钱/额度够不够/欠费没有/要不要充值/API 余额/balance/账户里还有多少"，或提到某个服务商（DeepSeek/Kimi/Grok 等）账户余额、发送时报"余额不足"想确认账户状态时使用。DeepSeek（人民币）、Kimi（美元）、Grok/x.ai（美元）开放余额查询接口；其余模型（Claude/Qwen/GLM/MiMo/Hunyuan/Groq 等）给控制台直达链接；脚本只读、绝不打印密钥、查不到绝不编数字。
 triggers: 查余额, 余额查询, 余额多少, 还剩多少, 账户余额, 余额不足, 余额还有, 钱够不够, 还有多少钱, 充值, 欠费, 额度, 余额够吗, api余额, API余额, balance, 账户还有多少, 余额不够, 余额报警, 查下余额
 agent_created: true
 ---
@@ -12,7 +12,7 @@ agent_created: true
 用户表达这些意图时就用它：
 
 - 说"查一下余额""还剩多少钱""额度够不够用""要不要充值了"
-- 问某个服务商（DeepSeek / Kimi 等）账户里还有多少
+- 问某个服务商（DeepSeek / Kimi / Grok 等）账户里还有多少
 - 发消息时报"余额不足"，想先确认账户实际状态
 - 想知道每个模型该去哪里看余额 / 充值
 
@@ -21,10 +21,10 @@ agent_created: true
 **做（全部只读）：**
 
 - 用 config.json 里配置的密钥，向**对应服务商自己的**余额接口查询（目前
-  DeepSeek 按人民币、Kimi 按美元）；
+  DeepSeek 人民币、Kimi 美元、Grok/x.ai 美元三家内置识别）；
 - 给出每个模型的余额、币种、低余额提醒（低于阈值时发消息会被拦截）；
 - 查询失败的**原样给出原因**（HTTP 401/429、网络超时……），并说明这只是没查到、不代表扣了钱；
-- 对没有余额接口的模型（OpenAI/Claude/Qwen/GLM/MiMo），给出控制台直达链接。
+- 对没有余额接口的模型（Claude/Qwen/GLM/MiMo/Hunyuan/Groq 等），给出控制台直达链接。
 
 **不做：**
 
@@ -67,7 +67,7 @@ python "<SKILL_DIR>/scripts/balance_checker.py" --json
 
 ## 边界与注意
 
-1. 内置识别 **DeepSeek 和 Kimi** 的余额接口；其余模型若在配置里
+1. 内置识别 **DeepSeek、Kimi、Grok/x.ai** 三家的余额接口；其余模型若在配置里
    （设置 → 模型卡片 → 自定义余额查询）填了 `balance_url` /
    `balance_path` / `balance_auth` / `balance_headers`，同样会实查。
    用户问"某家能不能查余额"时：先看该模型配置里有没有自定义接口；
