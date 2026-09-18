@@ -2945,20 +2945,15 @@ def api_token_count():
             estimated_tokens = real
     except Exception:
         pass
-    # 上限与 agent 循环的上下文预算同源（agent.max_context_tokens）。
-    # 旧代码读 models[].max_context——那个字段从未存在过，永远落到 200000 兜底
-    max_context = int((config.get("agent") or {}).get("max_context_tokens") or 200000)
-    # ★ 再按当前模型自己的窗口夹一次：预算可以配得大，但绝不能超过模型能吃下的量。
-    #   否则切到 groq-gptoss(131K) 这类小窗口档时，进度条会显示"才 40%"而请求
-    #   其实已经被服务商拒了。这里取二者较小值，让指示条对当前档位永远是诚实的。
+    # 上限与 agent 循环的上下文预算**同源**：都走 loop._resolve_context_budget
+    # （窗口 × context_window_ratio）。旧代码读 agent.max_context_tokens 的绝对值，
+    # 与改后的 loop 口径不一致 → 进度条会显示成"才 33%"，而实际预算已经有 60 万。
     try:
-        from agent.providers import get_model_context_window
-        _win = get_model_context_window(body.get("model_id") or config.get("active_model_id"),
-                                        config)
-        if _win and _win > 0:
-            max_context = min(max_context, int(_win))
+        from agent.loop import _resolve_context_budget
+        _mid = body.get("model_id") or config.get("active_model_id")
+        max_context = int(_resolve_context_budget(config.get("agent") or {}, config, _mid))
     except Exception:
-        pass
+        max_context = int((config.get("agent") or {}).get("max_context_tokens") or 200000)
     pct = round(estimated_tokens / max_context * 100, 1) if max_context > 0 else 0
     return jsonify({
         "estimated_tokens": estimated_tokens,

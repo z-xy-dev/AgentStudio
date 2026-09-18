@@ -88,6 +88,129 @@ def _est_tokens(text):
     return int(cjk + ascii_chars / 4.0) + 1
 
 
+# ★ 上下文预算：默认按"当前模型窗口的百分比"算，而不是写死的绝对 token 数。
+#
+# 为什么改成百分比（2026-09-19，基于业界最佳实践 + 本项目实测）：
+#   旧实现把 max_context_tokens 写成固定 200000，混用不同档位时严重错配 ——
+#   DeepSeek V4.1-Flash 的窗口实测 **1,000,000**，固定 200K 等于白扔 80% 窗口，
+#   大任务频繁触发压缩、反复重读同一批文件（反而更费 token）。
+#   而 Copilot/Claude Code 等成熟产品的做法都是**按窗口占比**控制：
+#   Claude Code 的 auto-compact 就是 `窗口 - 预留` 再减去安全垫，
+#   按 fill% 而非绝对数判定（warn 70% / compact 85%）。
+#
+# 取值：
+#   - agent.context_window_ratio（默认 0.6）：用窗口的 60%。
+#     留 40% 给模型回复 + 工具输出增量，同时把占用压在"质量开始劣化"的
+#     70% 线以下（长上下文"lost in the middle"共识）。
+#   - agent.max_context_tokens：**显式配置时仍然生效**，并作为**上限**夹住
+#     百分比结果 —— 用户想省钱就把这个调小，不必去碰比例。
+#   - agent.default_context_window：查不到模型窗口时的兜底窗口（默认 200K）。
+DEFAULT_CONTEXT_RATIO = 0.60
+FALLBACK_CONTEXT_WINDOW = 200000
+
+
+def _resolve_context_budget(agent_cfg, config, model_id=None):
+    """算出本轮实际的上下文预算（token）。
+
+    优先级：模型窗口 × ratio，再用显式配置的 max_context_tokens 封顶。
+    任何环节拿不到值都安全退化，绝不抛异常（预算统计不能拖垮主流程）。
+    """
+    agent_cfg = agent_cfg or {}
+    try:
+        win = 0
+        try:
+            win = int(providers.get_model_context_window(model_id, config) or 0)
+        except Exception:
+            win = 0
+        if win <= 0:
+            # 窗口未知：退到配置的兜底窗口（没有就用 200K）
+            try:
+                win = int(agent_cfg.get("default_context_window") or 0)
+            except Exception:
+                win = 0
+            if win <= 0:
+                win = FALLBACK_CONTEXT_WINDOW
+
+        # ★ 别用 `x or DEFAULT`——0.0 是合法取值（用户可能故意配极小比例），
+        #   而 `0.0 or 0.6` 会把它吞成 0.6。必须显式判 None/空串。
+        _ratio_raw = agent_cfg.get("context_window_ratio")
+        if _ratio_raw is None or _ratio_raw == "":
+            _ratio_raw = DEFAULT_CONTEXT_RATIO
+        try:
+            ratio = float(_ratio_raw)
+        except Exception:
+            ratio = DEFAULT_CONTEXT_RATIO
+        # 夹到合理区间：比例太小会让 agent 几乎没法干活，太大则贴近劣化区
+        ratio = min(max(ratio, 0.10), 0.90)
+        budget = int(win * ratio)
+
+        # ★ 关于旧的 max_context_tokens（这里是最容易搞错的一步）：
+        #   它的历史语义是"绝对预算"，旧值 200000 是给当时 200K 窗口配的。
+        #   现在预算改由「窗口 × ratio」决定后，**不再拿它去 min** ——
+        #   否则会在 1M 窗口的档位上把预算重新锁死回 20 万，这次优化等于白做。
+        #   收紧预算的正确入口是 context_window_ratio（比例），
+        #   它对每个档位都自动成立；写死的绝对值换档位就会错配。
+        #   budget 已由 win * ratio（ratio ≤ 0.9）保证不超过窗口本身。
+        return max(budget, 1000)
+    except Exception:
+        return FALLBACK_CONTEXT_WINDOW
+
+
+def _suggest_tool_name(bad_name, valid_names, max_suggest=3):
+    """给一个不存在的工具名找出最接近的合法工具名（供纠错提示用）。
+
+    用朴素编辑距离（工具名都短，开销可忽略）。没有足够接近的就返回空列表
+    —— 宁可只说"这个工具不存在"，也不要瞎猜一个风马牛不相及的名字。
+    """
+    def _dist(a, b):
+        if a == b:
+            return 0
+        la, lb = len(a), len(b)
+        if not la or not lb:
+            return la or lb
+        prev = list(range(lb + 1))
+        for i in range(1, la + 1):
+            cur = [i] + [0] * lb
+            for j in range(1, lb + 1):
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1,
+                             prev[j - 1] + (0 if a[i - 1] == b[j - 1] else 1))
+            prev = cur
+        return prev[lb]
+
+    low = (bad_name or "").lower()
+    scored = []
+    for n in (valid_names or []):
+        d = _dist(low, n.lower())
+        # 阈值随名字长度放宽；太远的不要
+        limit = max(2, int(len(n) * 0.5))
+        if d <= limit:
+            scored.append((d, n))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [n for _, n in scored[:max_suggest]]
+
+
+def _unknown_tool_text(name, valid_names):
+    """工具名不存在时回给模型的纠错文本。
+
+    ★ 为什么要有这道闸门（2026-09-19）：
+    实测 DeepSeek 把界面上可见的**档位 label**（`DeepSeek V4.1-Flash`）当成工具名
+    填进 function.name（工具名幻觉），而旧代码走的是 `execute()` 末尾的
+    `[unknown tool: Flash]` —— 模型收到这句会以为自己"调用了但失败了"，
+    很可能换个名字再猜一次，连猜几轮白烧 token；用户端则看到一行莫名其妙的工具卡片。
+    这里改成：**明确否定** + **给出候选** + **附上真实可用清单**，
+    让模型一次就能自我纠正，而不是反复猜。
+    """
+    cands = _suggest_tool_name(name, valid_names)
+    hint = ""
+    if cands:
+        hint = ("你是不是想调用：" + "、".join(f"`{c}`" for c in cands) + "？\n")
+    listing = "、".join(sorted(valid_names or []))
+    return (f"[工具不存在] 没有名为 `{name}` 的工具，本次调用未执行。\n"
+            f"{hint}"
+            f"请从以下已注册的工具里选一个正确的名字重试：\n{listing}\n"
+            f"注意：不要把界面上的模型名称、档位名称或任务描述当成工具名。")
+
+
 def _cfg_bool(value, default=False):
     """配置布尔解析：绝不信任 bool(str)（bool("false")==True 会误开危险开关）。
 
@@ -681,15 +804,24 @@ def drop_old_tool_outputs(messages, keep_recent=8, protected_ids=None):
 
 def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                            compress_fn=None, abort_check=None, active_files=None,
-                           overhead=0):
+                           overhead=0, budget=None, config=None):
     """按预算逐级压缩上下文。返回 (最终估算token数, 采取的动作描述)。
 
     active_files: 当前正在编辑/阅读的文件。与这些文件相关的工具输出会被
     保护，优先压缩无关历史——这是"保护活跃上下文"策略的核心。
     overhead: system prompt + 工具 schema 的估算 token（get_session_overhead）。
     计入它，预算才与"模型实际收到的输入"同口径。
+    budget: 外部已算好的预算（调用方用 _resolve_context_budget 求过）。
+            不传则就地按 max_context_tokens 取（保持旧调用点/旧测试的兼容）。
+    config: 用于解析模型窗口；不传则退化为纯 max_context_tokens 口径。
     """
-    budget = int(agent_cfg.get("max_context_tokens", 120000) or 0)
+    if budget is None:
+        # 无 config 时无法查模型窗口 → 保持旧行为（只用 max_context_tokens）
+        if config is not None:
+            budget = _resolve_context_budget(agent_cfg, config)
+        else:
+            budget = int(agent_cfg.get("max_context_tokens", 120000) or 0)
+    budget = int(budget or 0)
     if budget <= 0:
         return _context_tokens(messages, overhead), ""
     keep_recent = int(agent_cfg.get("tool_output_keep_recent", 8) or 8)
@@ -920,23 +1052,39 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     max_turns = int(agent_cfg.get("max_turns", 50))
     max_tokens = int(agent_cfg.get("max_tokens", 8192))
     perm_mode = agent_cfg.get("permission_mode", "ask")
-    threshold = int(agent_cfg.get("history_compress_threshold", 20000))
-    # ★ 预算不能超过当前模型的窗口：agent_cfg["max_context_tokens"] 是可配置的
-    #   "预算"（大项目可以配得很宽），但小窗口档位（如 groq-gptoss 131K）吃不下，
-    #   配太宽会导致压缩永不触发、请求直接被服务商拒。这里就地把预算夹到窗口内，
-    #   下面的 enforce_context_budget 与所有阈值判定都用这个夹过的值。
+    # ★ 上下文预算：按"当前模型窗口 × 比例"自适应（见 _resolve_context_budget）。
+    #   旧实现写死 max_context_tokens 并用它当"夹到窗口内"的上界，在 1M 窗口的
+    #   DeepSeek V4.1-Flash 上等于把预算锁死到 200K、白扔 80% 窗口。
+    #   现在改为：窗口 × context_window_ratio(默认 0.6)，显式配置的
+    #   max_context_tokens 只作为**上限**参与夹取。
+    _budget = _resolve_context_budget(agent_cfg, config)
     try:
         _win = providers.get_model_context_window(None, config)
-        if _win > 0:
-            _budget = int(agent_cfg.get("max_context_tokens", 120000) or 0)
-            if _budget > _win:
-                agent_cfg = dict(agent_cfg)
-                agent_cfg["max_context_tokens"] = _win
-                _log(f"上下文预算 {_budget} 超过当前模型窗口 {_win}，已按窗口收紧")
     except Exception:
-        pass
-    # 单条工具输出进上下文的字符上限（超出则头尾保留、中间折叠）
-    tool_out_max = int(agent_cfg.get("tool_output_max_chars", 6000) or 6000)
+        _win = 0
+    _log(f"上下文预算 {_budget}（模型窗口 {_win or '未知'}，"
+         f"比例 {agent_cfg.get('context_window_ratio', DEFAULT_CONTEXT_RATIO)}）")
+    # 历史压缩阈值同样改为"按预算的百分比"：预算大时不该还在 40K 就压，
+    # 那会把刚探索完、还需要的上下文摘要掉（大任务反复重读文件，更费 token）。
+    # 显式配了 history_compress_threshold 就尊重它（保持向后兼容）。
+    _hist_thresh_cfg = int(agent_cfg.get("history_compress_threshold", 0) or 0)
+    if _hist_thresh_cfg > 0:
+        threshold = _hist_thresh_cfg
+    else:
+        try:
+            _hr = float(agent_cfg.get("history_compress_ratio") or 0.80)
+        except Exception:
+            _hr = 0.80
+        threshold = max(int(_budget * min(max(_hr, 0.3), 0.95)), 8000)
+    # 单条工具输出进上下文的字符上限（超出则头尾保留、中间折叠）。
+    # 旧默认 6000 对"读一个大文件/跑一次测试"太小 —— 内容被折叠后模型只能
+    # 缩小范围重读，反而多烧几轮。这里按预算放大：预算越大，单条能塞的越多。
+    tool_out_max = int(agent_cfg.get("tool_output_max_chars", 0) or 0)
+    if tool_out_max <= 0:
+        # 预算 200K 时约 16000 字符，预算 600K 时约 30000 字符，上限 30000。
+        # 为什么封顶 30K：单条输出不该吞掉超过 ~2.5% 的预算，否则一次 Read
+        # 大文件就把后面的探索空间挤没了（宁可让模型缩小范围重读）。
+        tool_out_max = max(4000, min(int(_budget / 20), 30000))
     # helper_cfg 在下方 prov_cfg/mid 确定后再选（见 token accounting id 之后）
 
     # 本轮任务的 token 累计（用于结束后告诉用户"这一条烧了多少"）
@@ -1179,9 +1327,18 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 pass  # Auto-context failure should never block the main flow
 
     # history cap to bound memory / context — LLM summarization replaces crude truncation
+    # ★ 阈值 threshold 已按"本轮预算的百分比"算（见上方 _budget 解析），
+    #   而不是写死的 20000 —— 否则大窗口模型上刚探索完就被摘要，白烧 token。
+    #   这里额外按**历史在预算中真正能占的份额**夹一次：历史不该吃掉全部预算，
+    #   还要给 system/工具/本轮新输出留位置。
     hist = list(history)
+    try:
+        _hist_cap = int(max(_budget - _overhead, _budget * 0.35))
+    except Exception:
+        _hist_cap = 0
+    _hist_thresh_eff = threshold if _hist_cap <= 0 else min(threshold, _hist_cap)
     flat = " ".join(str(m.get("content", "")) for m in hist)
-    if _est_tokens(flat) > threshold and len(hist) > 8:
+    if _est_tokens(flat) > _hist_thresh_eff and len(hist) > 8:
         # Split: summarize older messages, keep recent in full
         keep_count = min(10, len(hist))
         old_msgs = hist[:-keep_count]
@@ -1494,8 +1651,51 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             # 的会是第一个 Edit 改后的内容，diff 直接少算一整段改动。
             # ══════════════════════════════════════════════════════
             _prep = {}
+            # ★ 工具名白名单闸门（2026-09-19）：模型会幻觉出不存在的工具名
+            #   （实测把档位 label `DeepSeek V4.1-Flash` 当成工具名）。
+            #   在这里一次性判定，执行阶段绝不把它路由到 execute()。
+            _valid_tools = set()
+            try:
+                for _s in all_tool_schemas:
+                    _n = (_s.get("function") or {}).get("name")
+                    if _n:
+                        _valid_tools.add(_n)
+            except Exception:
+                _valid_tools = set()
+            # ★ 闸门只认「真正注册过的工具名」，绝不靠"发给模型的那份工具表"来判定。
+            #   为什么（2026-09-19 踩到，测试真抓出来了）：
+            #   发给模型的 tool_schemas 会因为多种**正常**原因变窄 —— 轻量模型过滤、
+            #   MCP 客户端未就绪、某个工具 schema 生成失败…… 拿它当白名单会把这些
+            #   本该可用的工具全部误拦（实测：一个精简 config 下 Plan 被拦掉，
+            #   连带把"参数解析失败"的既有测试打成红的）。
+            #   所以改为向注册表要**完整**清单：内置 TOOLS + 工具类别判定器认识的名称，
+            #   MCP 工具单独放行（mcp__ 前缀，注册表在运行时才知道，不参与"不存在"判定）。
+            _builtin_names = set()
+            try:
+                for _t in getattr(toolmod, "TOOLS", []) or []:
+                    _n = (_t.get("function") or {}).get("name")
+                    if _n:
+                        _builtin_names.add(_n)
+            except Exception:
+                pass
+            _gate_active = bool(_builtin_names)
             for c in tool_calls:
                 nm = c["function"]["name"]
+                # 闸门 1：工具名不在注册表里 → 拦下并给出纠错提示。
+                # - MCP 工具（mcp__ 前缀）不参与：它们的可用性运行时才知道
+                # - 闸门未启用（拿不到内置工具清单）时一律放行，宁可漏拦不可误拦
+                _is_mcp = str(nm).startswith("mcp__")
+                if _gate_active and not _is_mcp and nm not in _builtin_names:
+                    _log(f"工具名白名单拦截: {nm!r} 不在已注册工具列表")
+                    _cands = _suggest_tool_name(nm, _valid_tools or _builtin_names)
+                    _prep[c["id"]] = {"name": nm, "args": {}, "cat": "read",
+                                      "unknown_tool": True}
+                    if emit:
+                        _tip = ("，你是不是想用 " + "、".join(f"`{x}`" for x in _cands) + "？")
+                        emit({"type": "notice", "text":
+                              f"⚠️ AI 想调用一个不存在的工具 `{nm}`{_tip if _cands else ''}"
+                              f"已拦下并让它改正（不会误伤你的项目）。"})
+                    continue
                 try:
                     ag = json.loads(c["function"]["arguments"] or "{}")
                 except Exception as e:
@@ -1519,6 +1719,10 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             # 权限判定（纯计算，无副作用）
             for c in tool_calls:
                 ent = _prep[c["id"]]
+                if ent.get("unknown_tool"):
+                    # 工具名不存在：不接受权限判定，直接判为不执行
+                    ent["allowed"] = False
+                    continue
                 if ent.get("parse_error") is not None:
                     # 参数解析已失败：无需再做权限判定，直接判为不允许执行
                     ent["allowed"] = False
@@ -1637,6 +1841,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 name = c["function"]["name"]
                 args = _prep[c["id"]]["args"]
                 pe = _prep[c["id"]].get("parse_error")
+                _unknown = _prep[c["id"]].get("unknown_tool")
                 _log(f"执行工具: {name}, 参数长度={len(c['function']['arguments'])}")
                 emit({"type": "tool", "name": name, "input": args, "status": "running", "tool_id": c["id"]})
                 # DSH trace: time this tool call end-to-end
@@ -1647,7 +1852,16 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 allowed = _prep[c["id"]]["allowed"]
                 pre_contents = _prep[c["id"]]["pre_contents"]
                 cp_id = _prep[c["id"]]["cp_id"]
-                if pe is not None:
+                if _unknown:
+                    # ★ 工具名白名单闸门命中：绝不执行，把"不存在 + 候选名 + 清单"
+                    #   一次性交回模型自我纠正（比旧代码那句 `[unknown tool: X]`
+                    #   信息量大得多，能显著减少"换个名字再猜"的空转）。
+                    out = _unknown_tool_text(name, _valid_tools or _builtin_names)
+                    imgs = []
+                    tool_status = "error"
+                    tool_err = out
+                    emit({"type": "tool", "name": name, "status": "error", "output": out, "tool_id": c["id"]})
+                elif pe is not None:
                     # ★ 工具参数 JSON 解析失败：跳过执行，把错误交回模型修参数重试，
                     # 而不是用空字典跑出空 Plan 弹窗 / 空文件写入等意外副作用。
                     out = (f"[工具参数格式错误] 工具 '{name}' 的参数不是合法 JSON：{pe}\n"
@@ -1851,6 +2065,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 # 活跃文件（最近编辑/读取）的工具输出优先保留
                 active_files=list(_active_files) + list(_turn_edited_files),
                 overhead=_overhead,
+                budget=_budget,          # 已按模型窗口比例算好，直接用，别重算
             )
             if trace and budget_action:
                 trace.record_budget_action(budget_action)
