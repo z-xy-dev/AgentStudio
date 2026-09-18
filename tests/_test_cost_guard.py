@@ -83,14 +83,17 @@ def make_fake(completion_tokens, with_tool=False):
     return fake, state
 
 def run_with(cap, completion_tokens, perm=None, action=None, max_turns=50, no_cb=False,
-             with_tool=False):
+             with_tool=False, long_task=False):
     """perm: callable(name,args,reason,force)->bool，模拟用户对授权/询问的答复。
-    no_cb=True 表示没有授权通道（后台 / 自动化任务）。"""
+    no_cb=True 表示没有授权通道（后台 / 自动化任务）。
+    long_task: 显式控制 agent.long_task_mode（基础闸门测试默认关，专门隔离测；
+    新语义用例再单独打开，保证两组断言互不污染）。"""
     cfg = {
         "main": {"provider": "deepseek", "api_key": "x", "base_url": "http://localhost:9",
                  "model": "m", "id": "usd_m"},
         "agent": {"max_turns": max_turns, "max_tokens": 1024, "auto_context": False,
                   "max_context_tokens": 90000, "auto_code_review": False,
+                  "long_task_mode": long_task,
                   "usd_to_cny": 7.2, "max_cost_per_run": cap},
         "helper": {"provider": "openai-compatible", "api_key": "x",
                    "base_url": "http://localhost:9", "model": "h", "id": "helper"},
@@ -150,18 +153,33 @@ check("确实继续跑下去了（进入第 5 轮之后）", "=== 第 5 轮开�
 check("再次触顶时上限已翻倍（第 2 次询问时当前上限=¥10）",
       len(asks) >= 2 and asks[1]["args"].get("当前上限") == "¥10.00", asks)
 
-print("\n== 4c. cost_cap_action=stop：保持旧的硬停行为，不询问 ==")
-events, produced, state, logs, pcs = run_with(5.0, 2000000, perm=lambda *a: True, action="stop")
+print("\n== 4c. cost_cap_action=stop：显式硬停压过长任务模式，不询问 ==")
+# 收紧语义（2026-09-17）：stop 是用户显式配置，long_task_mode 即使开着也不能覆盖成续跑
+events, produced, state, logs, pcs = run_with(5.0, 2000000, perm=lambda *a: True,
+                                              action="stop", long_task=True)
 notices = [e.get("text", "") for e in events if e["type"] == "notice"]
 check("没有询问用户", len([p for p in pcs if p["name"] == "__cost_cap__"]) == 0, pcs)
 check("直接停止", any("成本已达上限" in t for t in notices), notices)
 check("主循环没有进入第 2 轮", "=== 第 2 轮开始 ===" not in logs, logs)
 
-print("\n== 4d. 没有授权通道（后台/自动化任务）：无法询问则直接停 ==")
-events, produced, state, logs, pcs = run_with(5.0, 2000000, no_cb=True)
+print("\n== 4d. 长任务模式 + 无授权通道（后台/自动化任务）：硬停，不许自动续跑 ==")
+# 收紧语义（2026-09-17）：问不了用户、通知没人看的后台任务，绝不自动翻倍续跑
+events, produced, state, logs, pcs = run_with(5.0, 2000000, no_cb=True, long_task=True)
 notices = [e.get("text", "") for e in events if e["type"] == "notice"]
-check("直接停止（无法询问）", any("成本已达上限" in t for t in notices), notices)
+check("直接停止（无法询问且非无人值守）", any("成本已达上限" in t for t in notices), notices)
+check("没有发'不会中断'的续跑通知", not any("不会中断任务" in t for t in notices), notices)
 check("主循环没有进入第 2 轮", "=== 第 2 轮开始 ===" not in logs, logs)
+
+print("\n== 4e. 长任务模式 + 有审批通道（用户在场）：不询问，自动续跑 ==")
+# 每轮 ¥1.44：第 4 轮触顶 → 自动续跑（不问），上限翻倍
+events, produced, state, logs, pcs = run_with(5.0, 100000, perm=lambda *a: True,
+                                              max_turns=8, with_tool=True, long_task=True)
+notices = [e.get("text", "") for e in events if e["type"] == "notice"]
+check("没有弹窗询问（长任务模式不打扰）",
+      len([p for p in pcs if p["name"] == "__cost_cap__"]) == 0, pcs)
+check("发了'不会中断'的通知", any("不会中断任务" in t for t in notices), notices)
+check("确实继续跑下去了（进入第 5 轮之后）", "=== 第 5 轮开始 ===" in logs,
+      [ln for ln in logs.splitlines() if "轮开始" in ln])
 
 print("\n== 5. 软阈值：到 80% 只提示，不改写任务、不截断 ==")
 # 300k output -> $0.6 -> ¥4.32，落在 80%(¥4) 与 100%(¥5) 之间；只跑 1 轮

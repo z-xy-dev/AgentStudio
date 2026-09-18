@@ -179,7 +179,7 @@ check("确实继续跑了（进入第 2 轮）", "=== 第 2 轮开始 ===" in lo
 check("正常收尾（有 done）", any(e["type"] == "done" for e in events),
       [e["type"] for e in events])
 
-print("\n== 6. 对比：ask 模式成本超限仍然询问（回归，行为未被破坏）==")
+print("\n== 6. 对比：ask 模式（关长任务）成本超限仍然询问（回归，行为未被破坏）==")
 asked = {"n": 0}
 
 def deny(name, args, reason="", force=False):
@@ -188,11 +188,50 @@ def deny(name, args, reason="", force=False):
     return False
 
 events, produced, state, logs = run(
-    {"permission_mode": "ask", "max_cost_per_run": 5.0, "cost_cap_action": "ask"},
+    {"permission_mode": "ask", "max_cost_per_run": 5.0, "cost_cap_action": "ask",
+     "long_task_mode": False},
     completion_tokens=2000000, permission_callback=deny, max_turns=3)
 notices = [e.get("text", "") for e in events if e["type"] == "notice"]
 check("ask 模式仍然弹窗询问", asked["n"] >= 1, asked)
 check("ask 模式拒绝后停止", any("成本已达上限" in t for t in notices), notices)
+
+print("\n== 6b. 长任务模式覆盖 ask 语义：有通道自动续跑、无通道硬停 ==")
+# ① ask + 长任务 + 有审批通道（用户在场）→ 不询问、自动续跑（上限翻倍）
+asked2 = {"n": 0}
+
+def never_ask(name, args, reason="", force=False):
+    if name == "__cost_cap__":
+        asked2["n"] += 1
+    return False
+
+events, produced, state, logs = run(
+    {"permission_mode": "ask", "max_cost_per_run": 5.0, "cost_cap_action": "ask"},
+    completion_tokens=2000000, permission_callback=never_ask, max_turns=3)
+notices = [e.get("text", "") for e in events if e["type"] == "notice"]
+check("长任务模式不弹窗询问", asked2["n"] == 0, asked2)
+check("发了'不会中断'的通知", any("不会中断任务" in t for t in notices), notices)
+check("确实继续跑了（进入第 2 轮）", "=== 第 2 轮开始 ===" in logs,
+      [l for l in logs.splitlines() if "轮开始" in l])
+
+# ② ask + 长任务 + 无授权通道（后台任务）→ 硬停（收紧语义：没人能踩刹车就不许续跑）
+events, produced, state, logs = run(
+    {"permission_mode": "ask", "max_cost_per_run": 5.0, "cost_cap_action": "ask"},
+    completion_tokens=2000000, permission_callback=None, max_turns=3)
+notices = [e.get("text", "") for e in events if e["type"] == "notice"]
+check("无通道的后台任务直接停止", any("成本已达上限" in t for t in notices), notices)
+check("没有发'不会中断'的续跑通知", not any("不会中断任务" in t for t in notices), notices)
+check("停在触发轮（未进入第 2 轮）", "=== 第 2 轮开始 ===" not in logs,
+      [l for l in logs.splitlines() if "轮开始" in l])
+
+# ③ 显式 cost_cap_action=stop 压过一切模式（含无人值守）：硬停
+events, produced, state, logs = run(
+    {"permission_mode": "unattended", "max_cost_per_run": 5.0, "cost_cap_action": "stop"},
+    completion_tokens=2000000, permission_callback=None, max_turns=3)
+notices = [e.get("text", "") for e in events if e["type"] == "notice"]
+check("无人值守下显式 stop 仍硬停", any("成本已达上限" in t for t in notices), notices)
+check("显式 stop 下没有续跑通知", not any("不会中断任务" in t for t in notices), notices)
+check("显式 stop 停在触发轮", "=== 第 2 轮开始 ===" not in logs,
+      [l for l in logs.splitlines() if "轮开始" in l])
 
 print("\n== 7. 余额实时监控：跌破阈值停任务并提醒（只提醒一次）==")
 bw_state = {"stop_at": 1, "calls": 0}

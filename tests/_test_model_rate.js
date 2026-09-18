@@ -49,15 +49,23 @@ models.forEach(m => {
 });
 console.log('');
 
-// 1) 币种一致性：本轮把所有单价统一成 USD。若又混入 CNY，倍率会失真
-const mixed = models.filter(m => m.pricing && m.pricing.input && String(m.pricing.currency).toUpperCase() !== 'USD');
-ck('所有非免费模型的单价币种已统一为 USD（混币种会让倍率失真）', mixed.length === 0,
+// 1) 币种一致性：允许 USD 或 CNY。DeepSeek 2026-09 起官方就是人民币峰谷分档价，
+//    强行换算回 USD 反而丢掉缓存/峰谷结构；前端 blendedPriceUsd() 对 CNY 会按
+//    汇率折算后再比倍率，不会失真。真正要防的是混入"既非 USD 也非 CNY"的币种
+//    （折算兜底不认识，倍率才真的会错）。
+const mixed = models.filter(m => m.pricing && m.pricing.input
+  && !['USD', 'CNY'].includes(String(m.pricing.currency).toUpperCase()));
+ck('所有非免费模型的单价币种是 USD 或 CNY（其余币种无折算兜底，倍率会失真）', mixed.length === 0,
   '仍混有: ' + mixed.map(m => m.id + '=' + m.pricing.currency).join(','));
 
-// 2) 基准必须等于配置指定档的价格
+// 2) 基准必须等于配置指定档的价格（按 config 现价折算，不绑死历史数字）
 const ds = models.find(m => m.id === 'deepseek');
-const pDs = M.blendedPriceUsd(ds.pricing);           // 0.15*0.75 + 0.60*0.25 = 0.2625
-ck('DeepSeek Flash 混合价 = $0.2625/M', Math.abs(pDs - (0.15 * 0.75 + 0.60 * 0.25)) < 1e-9, 'got ' + pDs);
+const pDs = M.blendedPriceUsd(ds.pricing);
+// DeepSeek 现为 CNY 峰谷分档价：混合信号价 = 1.5*0.75 + 4.5*0.25 = 2.25 元/M，
+// 前端按 USD_CNY_RATE=7.2 折算 → $0.3125/M（2026-09-10 官方价卡）。
+const expDsUsd = (ds.pricing.input * 0.75 + ds.pricing.output * 0.25) / 7.2;
+ck('DeepSeek Flash 混合价 = config CNY 价折算 USD（2.25 元/M ÷ 7.2 = $0.3125）',
+  Math.abs(pDs - expDsUsd) < 1e-9, 'got ' + pDs);
 ck('基准 = 配置指定的 deepseek（倍率恰好 1.00x）', Math.abs(base - pDs) < 1e-12, 'base=' + base + ' pDs=' + pDs);
 ck('deepseek 显示 ×1.00', M.modelRateLabel(ds, base).startsWith('\u00d71.00'), M.modelRateLabel(ds, base));
 
@@ -68,12 +76,13 @@ ck('基准为正（免费模型被排除在分母外）', base > 0, 'base=' + ba
 ck('免费模型显示「免费」', freeM && M.modelRateLabel(freeM, base) === '\u514d\u8d39',
   freeM && M.modelRateLabel(freeM, base));
 
-// 4) Pro 倍率 ≈ 3.77x（0.66*0.75 + 1.98*0.25 = 0.99 ÷ 0.2625）
+// 4) Pro 倍率 ≈ 3.0x（2026-09-10 官方价卡：4.5/1.5 输入、13.5/4.5 输出，比值精确 3.0；
+//    旧 USD 价 0.66/0.15 算出的 3.77 是定价未分档时的失真值）
 const pro = models.find(m => m.id === 'deepseek-pro');
 ck('新增的 deepseek-pro 在列表里', !!pro);
 if (pro) {
   const r = M.blendedPriceUsd(pro.pricing) / pDs;
-  ck('Pro/Flash 倍率 ≈ 3.77x', r > 3.6 && r < 3.95, 'got ' + r.toFixed(3));
+  ck('Pro/Flash 倍率 ≈ 3.0x（官方价卡 4.5→1.5 / 13.5→4.5）', r > 2.85 && r < 3.15, 'got ' + r.toFixed(3));
 }
 
 // 5) Kimi 修正后必须显著贵于 Flash（原来 ¥1.2/¥4.8 被算成只贵 1.2 倍，是错的）
