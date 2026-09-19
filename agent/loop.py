@@ -1514,6 +1514,12 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     # ★ 重复调用熔断状态：连续相同 (工具名+参数) 签名计数
     rep_sig, rep_count = None, 0
     turn = 0
+    # ── 长任务进度可见性状态（2026-09-19 用户"怎么不执行"反馈）──
+    # 模型连跑 100+ 轮工具却从不调 TaskUpdate 时，任务面板 0/9 纹丝不动，
+    # 用户会误以为"它没在执行"。这里记录最近工具动作，供轮次边界提醒用。
+    _last_tool_action = ""
+    _todo_nudge_count = 0
+
     while turn < max_turns:
         turn += 1
         # ★ 软截止期（soft deadline）：剩余轮次 ≤3 时注入"立即总结"指令，强制模型收敛到
@@ -1536,6 +1542,35 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 "基于已收集到的信息直接输出最终中文总结：做了什么、关键发现、结论与建议。"
                 "不要再调用任何工具，这一轮就必须给出完整回答。"})
             emit({"type": "notice", "text": "⏳ 执行轮次即将用尽，已要求 AI 立即总结回答"})
+        # ── todo 长期不动时的双向提醒（2026-09-19 用户"怎么不执行"反馈）──
+        #   每 12 轮检查一次：任务列表仍有未完成项、而模型已经跑了很久——
+        #   ① 给模型注入一条轻提醒（轮次边界追加 user 消息，合法且不打断）；
+        #   ② 给用户发一条"仍在执行"的 notice（含最近工具动作），作为任务
+        #      面板不动时的活动证据。模型提醒最多 3 次，防止污染上下文；
+        #   todo 全部完成后自动静音（面板本身在动，无需额外信号）。
+        if turn > 1 and turn % 12 == 0:
+            try:
+                _todo_store = getattr(toolmod, '_TODO_STORE', []) or []
+                _todo_pending = [t for t in _todo_store
+                                 if isinstance(t, dict) and t.get("status") in ("pending", "in_progress")]
+                if _todo_pending and _last_tool_action:
+                    _todo_done = len(_todo_store) - len(_todo_pending)
+                    _todo_total = len(_todo_store)
+                    if _todo_nudge_count < 3:
+                        _todo_nudge_count += 1
+                        messages.append({"role": "user", "content":
+                            f"【系统提醒】任务列表显示 {_todo_done}/{_todo_total} 完成，"
+                            f"但你已连续执行 {turn} 轮都没有更新它。每完成一项任务，"
+                            "请立即调用 TaskUpdate 把它标为 completed（正在做的标 in_progress），"
+                            "让用户能看到真实进度。继续当前工作，不要停。"})
+                        emit({"type": "notice", "text":
+                              f"⏳ 仍在执行中（第 {turn} 轮，最近：{_last_tool_action}）；"
+                              f"任务列表 {_todo_done}/{_todo_total} 长时间未更新，已提醒 AI 维护。"})
+                    else:
+                        emit({"type": "notice", "text":
+                              f"⏳ 仍在执行中（第 {turn} 轮，最近：{_last_tool_action}）"})
+            except Exception as _tnudge_e:
+                _log(f"[todo 提醒] 失败（不影响主流程）: {_tnudge_e}")
         _log(f"=== 第 {turn} 轮开始 ===")
         if abort_check and abort_check():
             _log("检测到中止信号，返回")
@@ -2015,6 +2050,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 pe = _prep[c["id"]].get("parse_error")
                 _unknown = _prep[c["id"]].get("unknown_tool")
                 _log(f"执行工具: {name}, 参数长度={len(c['function']['arguments'])}")
+                # 记录最近工具动作（供"仍在执行中"提醒展示，让长任务可感知）
+                try:
+                    _a = args if isinstance(args, dict) else {}
+                    _akw = _a.get("path") or _a.get("command") or _a.get("pattern") or _a.get("query") or _a.get("file") or ""
+                    _last_tool_action = f"{name} {str(_akw).strip()}".strip()[:60]
+                except Exception:
+                    _last_tool_action = str(name)
                 emit({"type": "tool", "name": name, "input": args, "status": "running", "tool_id": c["id"]})
                 # DSH trace: time this tool call end-to-end
                 t_tool = time.time()
