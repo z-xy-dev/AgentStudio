@@ -21,11 +21,24 @@ from .helpers import (
     _strip_ansi,
     _extract_preview_url,
 )
-def _bash_background(command, project_dir, cwd=None, abort_check=None, emit=None, tool_id=""):
+
+# ★ 后台任务默认超时（2026-09-19 根治）：prod-build 测试在子进程不退出时，
+#   watcher 永远等不到 proc.wait() 返回，整个任务冻在 "running"。硬封顶
+#   600s，超时即 taskkill 整棵进程树 + 落盘标记，agent 下次 poll 看到
+#   「任务已超时」就能决定重跑/换入口/调上限，不再傻等。0 表示不超时
+#   （仅 agent 显式传 background_timeout=0 时使用）。
+BG_DEFAULT_TIMEOUT = int(os.environ.get("AGENTSTUDIO_BG_TIMEOUT", "600"))
+def _bash_background(command, project_dir, cwd=None, abort_check=None, emit=None, tool_id="", timeout=None):
     """Start a long-running command in the background.
 
     Uses the BackgroundTaskManager for tracking. Output goes to a persistent
     log file under .agentstudio/tasks/ so it can be queried later.
+
+    ★ timeout（2026-09-19 根治）：之前没有硬上限，prod-build 之类挂死的子进程
+        会让 proc.wait() 永久阻塞，agent 误以为"还在跑"持续发起新轮次，最终
+        整轮 turn 冻死。现在 watcher 改为 polling-based，到点 taskkill 整棵
+        进程树 + 落盘「超时」标记。timeout=None 用 BG_DEFAULT_TIMEOUT（600s）；
+        显式传 0 表示不限时（仅 dev server 等需要）。
     """
     task_id = f"bg-{uuid.uuid4().hex[:12]}"
     tasks_dir = os.path.join(project_dir, ".agentstudio", "tasks")
@@ -65,8 +78,8 @@ def _bash_background(command, project_dir, cwd=None, abort_check=None, emit=None
                 preexec_fn=os.setsid if hasattr(os, 'setsid') else None,
             )
 
-        # Register with the task manager
-        bg_manager().register(task_id, proc, command, log_path, project_dir)
+        # Register with the task manager (带超时上限，2026-09-19 根治卡死)
+        bg_manager().register(task_id, proc, command, log_path, project_dir, timeout=timeout)
 
         # Wait a few seconds for startup output
         start = time.time()
@@ -178,8 +191,13 @@ class BackgroundTaskManager:
                     cls._instance = cls()
         return cls._instance
 
-    def register(self, task_id, proc, command, log_path, project_dir):
-        """Register a newly started background task."""
+    def register(self, task_id, proc, command, log_path, project_dir, timeout=None):
+        """Register a newly started background task.
+
+        timeout=None → 用模块级 BG_DEFAULT_TIMEOUT（600s）。timeout=0 表示不超时
+        （仅在 agent 显式声明「长跑无底」时使用，如手动启动 dev server）。
+        """
+        eff_timeout = BG_DEFAULT_TIMEOUT if timeout is None else timeout
         with self._lock:
             self.tasks[task_id] = {
                 "id": task_id,
@@ -192,9 +210,46 @@ class BackgroundTaskManager:
                 "ended_at": None,
                 "pid": proc.pid,
                 "project_dir": project_dir,
+                "timeout": eff_timeout,  # 0 = 不超时
             }
-        # Start a watcher thread to detect when the process exits
+        # Start a watcher thread to detect when the process exits (or times out)
         self._start_watcher(task_id)
+
+    def _kill_proc_tree(self, proc):
+        """Best-effort kill of the process + descendants. Never raises."""
+        try:
+            if proc.poll() is not None:
+                return  # already exited
+            if os.name == "nt":
+                # Windows: 用 taskkill /F /T 杀掉整棵进程树（cmd /c 会派生子进程）
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    capture_output=True, timeout=5,
+                )
+            else:
+                # Unix: 杀进程组（依赖启动时 preexec_fn=os.setsid）
+                try:
+                    os.killpg(os.getpgid(proc.pid), 9)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def _append_timeout_marker(self, log_path, task_id, elapsed, timeout):
+        """把超时标记写进日志，下次 agent poll 能看到「任务已超时」的事实。"""
+        try:
+            with open(log_path, "a", encoding="utf-8", errors="replace") as f:
+                f.write(
+                    f"\n[AgentStudio] 后台任务 {task_id} 超时（已运行 {int(elapsed)}s > 上限 {timeout}s），"
+                    f"已被强制终止。\n"
+                    f"请判断：1) 是否需要调高 timeout 重跑；2) 测试本身是否挂死需要修；"
+                    f"3) 或干脆换个不需要这个套件的回归入口。\n"
+                )
+        except Exception:
+            pass
 
     def _start_watcher(self, task_id):
         def watch():
@@ -202,20 +257,55 @@ class BackgroundTaskManager:
             if not task:
                 return
             proc = task["proc"]
+            timeout = task.get("timeout", BG_DEFAULT_TIMEOUT)
+            started = task.get("started_at", time.time())
             try:
-                rc = proc.wait()
-                with self._lock:
-                    t = self.tasks.get(task_id)
-                    if t and t["status"] == "running":
-                        t["status"] = "exited"
-                        t["exit_code"] = rc
-                        t["ended_at"] = time.time()
-            except Exception:
+                # ★ 不再用 proc.wait() 永久阻塞（这是 2026-09-19 三次"卡死"
+                #   的同源 bug：prod-build 测试在子进程不退出时，watcher 永远等
+                #   不到 proc.wait() 返回，整个任务状态冻在 "running"，agent
+                #   误以为"还在跑"继续发起新一轮，最后整个 turn 永久挂起）。
+                #   改成 polling-based 循环，每 5 秒查一次；超时则强杀。
+                poll_interval = 5.0
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        with self._lock:
+                            t = self.tasks.get(task_id)
+                            if t and t["status"] == "running":
+                                t["status"] = "exited"
+                                t["exit_code"] = rc
+                                t["ended_at"] = time.time()
+                        break
+                    elapsed = time.time() - started
+                    if timeout > 0 and elapsed > timeout:
+                        # 超时：强杀进程树，落盘标记，状态切到 timeout
+                        self._kill_proc_tree(proc)
+                        # 给进程一小段时间真正死掉
+                        try:
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
+                        with self._lock:
+                            t = self.tasks.get(task_id)
+                            if t and t["status"] == "running":
+                                t["status"] = "timeout"
+                                t["exit_code"] = -2
+                                t["ended_at"] = time.time()
+                        # 让日志里的下一次读取能看到这个事实
+                        self._append_timeout_marker(
+                            t["log_path"] if t else "", task_id, elapsed, timeout)
+                        break
+                    time.sleep(poll_interval)
+            except Exception as e:
                 with self._lock:
                     t = self.tasks.get(task_id)
                     if t and t["status"] == "running":
                         t["status"] = "error"
                         t["ended_at"] = time.time()
+                        try:
+                            _tool_log(f"bg watcher exception for {task_id}: {type(e).__name__}: {e}")
+                        except Exception:
+                            pass
             # Clean up watcher entry
             self._watchers.pop(task_id, None)
 
@@ -293,18 +383,8 @@ class BackgroundTaskManager:
             if not proc:
                 return False, "无进程句柄"
         try:
-            if os.name == "nt":
-                # Windows: use taskkill to kill the process tree
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    capture_output=True, timeout=5,
-                )
-            else:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+            # 用 _kill_proc_tree 保证连子进程一起杀（taskkill /F /T /PID）
+            self._kill_proc_tree(proc)
             with self._lock:
                 task["status"] = "killed"
                 task["ended_at"] = time.time()

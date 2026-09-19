@@ -678,7 +678,13 @@ def execute(name, args, ctx):
                 return err, []
             cwd = resolved
         if background:
-            return _bash_background(cmd, project_dir, cwd=cwd, abort_check=abort_check, emit=emit, tool_id=tool_id), []
+            # ★ 后台任务也要超时（2026-09-19 根治）：默认 600s，agent 可用
+            #   `background_timeout` 形参显式调高/调低，传 0 表示不限时。
+            bg_timeout = args.get("background_timeout", None)
+            if bg_timeout is not None:
+                try: bg_timeout = int(bg_timeout)
+                except Exception: bg_timeout = None
+            return _bash_background(cmd, project_dir, cwd=cwd, abort_check=abort_check, emit=emit, tool_id=tool_id, timeout=bg_timeout), []
         return _bash(cmd, project_dir, cwd=cwd, timeout=timeout, abort_check=abort_check, emit=emit, tool_id=tool_id), []
     if name == "Read":
         return _read(args.get("path", ""), project_dir, args.get("offset", 1), args.get("limit", 2000), abort_check), []
