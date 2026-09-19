@@ -41,6 +41,25 @@ _EVENTS_SRC = io.open(os.path.join(_ROOT, "static", "js", "app.events.js"), enco
 _CSS_SRC = io.open(os.path.join(_ROOT, "static", "css", "app.css"), encoding="utf-8").read()
 
 
+def _notice_case_src():
+    """取 app.events.js 里**主对话流**的 `case 'notice':` 整段源码。
+
+    ★★ 两个坑都在这里（2026-09-19 修）：
+      1) 不能写死窗口长度（原来是 `find(...) + 2600`）——分支里加几行注释就把要找的
+         代码挤出窗口，测试变成"红着但代码其实是对的"；
+      2) 不能用 `find("case 'notice':")` ——文件里现在有**两处**（主对话 switch 与
+         后台任务 switch），find 命中的是先出现的后台那条，那条没有状态栏重试逻辑
+         → 假红。这里锚定主对话分支独有的 `_notices.push(ev.text)`，再回退到 case 开头，
+         一直取到下一个 case。
+    """
+    k = _EVENTS_SRC.find("_notices.push(ev.text)")
+    assert k >= 0, "未找到主对话 notice 分支（_notices.push(ev.text)）"
+    i = _EVENTS_SRC.rfind("case 'notice':", 0, k)
+    assert i >= 0, "未找到主对话的 case 'notice':"
+    j = _EVENTS_SRC.find("\n    case '", i + 1)
+    return _EVENTS_SRC[i:j if j > 0 else i + 4000]
+
+
 def _strip_comments_and_docstrings(src):
     """去掉注释与字符串字面量，避免断言命中注释里的反例说明。"""
     out = []
@@ -312,16 +331,13 @@ class TestFrontendNoticeRendering(unittest.TestCase):
     def test_status_bar_shows_retrying(self):
         """光在气泡里写一行足够吗？不够——主状态栏也要显示"重试中"，
         否则状态栏还写着"模型思考中"，用户依旧以为卡死。"""
-        i = _EVENTS_SRC.find("case 'notice':")
-        assert i >= 0
-        seg = _EVENTS_SRC[i:i + 2600]
-        assert '重试中' in seg or '自动重试' in seg, "状态栏要同步重试状态"
+        seg = _notice_case_src()
+        assert '重试中' in seg or '自动重试' in seg, "状态栏要同步重试状态: " + seg[:200]
         assert 'setStatus' in seg, "要真的调用 setStatus 更新"
 
     def test_status_bar_parses_retry_numbers(self):
         """状态栏应显示"第几次/共几次、约等多久"，从通知文案里解析出来。"""
-        i = _EVENTS_SRC.find("case 'notice':")
-        seg = _EVENTS_SRC[i:i + 2600]
+        seg = _notice_case_src()
         assert '次重试' in seg, "要解析出重试次数"
 
 

@@ -402,13 +402,42 @@ function showDebugBanner(exitCode) {
   if (!el.termDebugBanner) return;
   const textEl = el.termDebugBanner.querySelector('.tdb-text');
   if (textEl) {
-    textEl.textContent = `检测到命令执行失败（退出码 ${exitCode}）`;
+    textEl.textContent = (exitCode === 'TIMEOUT')
+      ? '检测到命令超时被终止'
+      : `检测到命令执行失败（退出码 ${exitCode}）`;
   }
   el.termDebugBanner.hidden = false;
 }
 
 function hideDebugBanner() {
   if (el.termDebugBanner) el.termDebugBanner.hidden = true;
+}
+
+// 终端 bash_output 的 is_end 分支：把退出码翻译成「状态栏 + 错误提示条」。
+// ★★ exit_code === null 表示「后台任务启动成功、还在跑」——exec_cmd._bash_background
+//    在等 6 秒启动输出后会带 is_end:true、exit_code:null 推一批启动输出。
+//    旧写法只认 0/-1/-2，其余一律当失败 → **每个正常启动的后台任务**都会
+//    把终端状态置成 error 并弹出「检测到命令执行失败（退出码 null）」红条
+//    （2026-09-19 截图实锤）。null/undefined 必须是"运行中"，不是失败。
+function handleBashOutputEnd(ev) {
+  if (!ev || !ev.is_end) return;
+  const code = ev.exit_code;
+  if (code === null || code === undefined) {
+    setTerminalStatus('running', '后台运行中');
+    hideDebugBanner();
+  } else if (code === 0) {
+    setTerminalStatus('done', '已完成');
+    hideDebugBanner();
+  } else if (code === -1) {
+    setTerminalStatus('error', '已停止');
+    hideDebugBanner();
+  } else if (code === -2) {
+    setTerminalStatus('error', '超时');
+    showDebugBanner('TIMEOUT');
+  } else {
+    setTerminalStatus('error', `退出码 ${code}`);
+    showDebugBanner(code);
+  }
 }
 
 // 从终端输出中提取错误信息（最近 N 行，优先取错误行）

@@ -20,7 +20,11 @@ def chk(name, cond, extra=""):
     (ok if cond else bad).append(name + (" | " + extra if extra else ""))
 
 # ---- 1. max_tokens 封顶 ----
-chk("cap: deepseek 封顶 8192", cap_max_tokens(32768, "deepseek-chat", "deepseek") == 8192)
+# 注：deepseek 的上限 2026-09-19 由 8192 提到 65536（直连实测 V4.1-Flash 接受
+# 32768/65536；老值 8192 是 V3 时代的经验，会让长报告每段必撞顶 → 8 次续写原地打转）。
+# 所以这里断言的是"**不再**被砍到 8192"。
+chk("cap: deepseek 封顶 65536（32768 原样放行）", cap_max_tokens(32768, "deepseek-chat", "deepseek") == 32768)
+chk("cap: deepseek 超上限仍被砍", cap_max_tokens(10 ** 7, "deepseek-chat", "deepseek") < 10 ** 7)
 chk("cap: mimo 放行 32768", cap_max_tokens(32768, "mimo-v2.5-pro", "openai-compatible") == 32768)
 chk("cap: claude 封顶 32000", cap_max_tokens(65536, "claude-sonnet-4-5", "anthropic") == 32000)
 chk("cap: 未知模型保守 8192", cap_max_tokens(32768, "some-model", "x") == 8192)

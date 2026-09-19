@@ -368,20 +368,8 @@ function handleEvent(ev) {
         appendTerminalOutput(ev.line);
       }
       if (ev.is_end) {
-        const code = ev.exit_code;
-        if (code === 0) {
-          setTerminalStatus('done', '已完成');
-          hideDebugBanner();
-        } else if (code === -1) {
-          setTerminalStatus('error', '已停止');
-          hideDebugBanner();
-        } else if (code === -2) {
-          setTerminalStatus('error', '超时');
-          showDebugBanner('TIMEOUT');
-        } else {
-          setTerminalStatus('error', `退出码 ${code}`);
-          showDebugBanner(code);
-        }
+        // 退出码 → 状态栏/错误提示条的统一判定（exit_code=null = 后台运行中，不是失败）
+        handleBashOutputEnd(ev);
       } else if (ev.line && !ev.is_end) {
         // 命令开始有输出时，隐藏上一次的错误提示条
         hideDebugBanner();
