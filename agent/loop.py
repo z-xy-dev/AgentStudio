@@ -2331,8 +2331,16 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                         _log(f"长任务模式：回答被截断，自动续写（{auto_continue_count}/{max_auto_continue}）")
                         emit({"type": "notice", "text":
                               f"✍️ 回答较长，已自动续写（{auto_continue_count}/{max_auto_continue}）…"})
+                        # ★ 续写指令必须带断点锚（截断处最后 80 字）。旧指令只说
+                        #   "把上面的回答完整写完"——实测模型会理解成"重新完整写一遍"，
+                        #   每轮重写又撞 max_tokens，8 次续写全在原地打转（2026-09-19
+                        #   截图⑥）。带锚后模型明确从哪个字接着写。
+                        _anchor = (assistant_content or "")[-80:].replace("\n", " ")
                         messages.append({"role": "user", "content":
-                                         "（请继续，不要停，把上面的回答完整写完，不要重复已经写过的部分。）"})
+                                         f"（你的回答因输出长度限制被截断，最后的文字是：「…{_anchor}」。"
+                                         "请从这句话的下一个字开始无缝接着写：不要重复任何已写内容，"
+                                         "不要重新开头或换一种写法，不要加'好的，我继续'之类的过渡语。"
+                                         "如果内容其实已经写完，就直接给出收尾。）"})
                         continue
                     emit({"type": "notice", "text": "⚠️ 回答已达到输出长度上限，内容可能被截断。你可以发送「继续」让 AI 接着说。"})
                 # ★ 正常退出时自动完成所有未完成任务：模型返回文字=认为工作做完，
