@@ -2043,8 +2043,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     tool_status = "error"
                     tool_err = out
                     emit({"type": "tool", "name": name, "status": "error", "output": out, "tool_id": c["id"]})
-                    emit({"type": "notice",
-                          "text": f"⚠️ 工具 {name} 因参数格式错误已跳过执行：{pe}"})
+                    # ★ 不再发第二遍 notice（2026-09-19 用户反馈"不明确"）：
+                    #   解析阶段（json.loads 失败处）已经发过一条更完整的
+                    #   「参数 JSON 格式不正确…请检查参数是否被截断」，
+                    #   这里再发一条措辞略不同的同义 notice，用户会看到
+                    #   两张几乎一样的警告卡，还以为是两个问题。
                 elif not allowed:
                     _why = _prep[c["id"]].get("deny_reason")
                     if _why:

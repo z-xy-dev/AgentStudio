@@ -346,7 +346,14 @@ Rules:
     ]
 
     if emit:
-        emit({"type": "notice", "text": f"🔍 正在进行代码审查（{depth}），约 {files_count} 个文件..."})
+        # ★ 文案必须点名审查对象（2026-09-19 用户反馈"代码审查那里不明确"）：
+        #   旧文案「约 1 个文件」不带文件名——自动审查是逐文件跑的，一次审 4 个
+        #   文件就发 4 条一模一样的卡片，用户既不知道在审什么，也没法把
+        #   "正在进行"和后面的"完成/未产出"对上号。
+        if scope == "file" and file:
+            emit({"type": "notice", "text": f"🔍 正在审查 {file}（{depth} 深度）…"})
+        else:
+            emit({"type": "notice", "text": f"🔍 正在进行代码审查（{depth}，{scope}），涉及约 {files_count} 个文件..."})
 
     try:
         parts = []
@@ -376,6 +383,7 @@ Rules:
             return (f"[CodeReview] 审查失败：模型未返回正文内容"
                     f"（可能 max_tokens 被思维链占满，或返回被截断）。"
                     f"可改用 standard/deep 深度，或换非推理模型重试。")
-        return f"[CodeReview] 审查完成（{depth} 深度，{files_count} 个文件）：\n\n{result}"
+        _label = file if (scope == "file" and file) else f"{scope}，约 {files_count} 个文件"
+        return f"[CodeReview] 审查完成（{depth} 深度，{_label}）：\n\n{result}"
     except Exception as e:
         return f"[CodeReview] 审查失败: {type(e).__name__}: {e}"
