@@ -1091,6 +1091,15 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     turn_usage = {"prompt": 0, "completion": 0, "cache_hit": 0}
     # 本轮被 AI 修改过的文件（用于结束时的自动代码审查）
     _turn_edited_files = set()
+    # ── 本轮写完后 lint 没过、已向用户许诺"AI 将尝试自动修复"的文件 ──
+    #   ★ 为什么必须记下来（2026-09-19 修的真实缺陷）：
+    #   以前 emit 完那句"⚠️ xx 检测到 N 个语法错误，AI 将尝试自动修复"就**没有下文**了——
+    #   全文 _lint_file 只在写完时调用一次，之后再无任何复检，也不存在
+    #   "修复成功/仍然失败"的回报文案。等于向用户开了一张空头支票：
+    #   模型修没修、有没有把错误改得更多，用户全程无从知晓。
+    #   现在记下这些文件，任务结束前统一复检并如实回报。
+    #   值为"最后一次看到的错误条数"，用于区分"变好了"和"变更糟了"。
+    _lint_pending = {}
     # 本轮"活跃"文件（编辑过 + 最近读过），按最近使用排序。
     # 上下文压缩时优先保护它们的工具输出，避免模型看不到自己刚写的代码。
     _active_files = []
@@ -1213,6 +1222,62 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                       f"🔍 自动代码审查有 {failed} 个文件未产出报告：{_names}。"
                       f"（不影响主任务；可稍后手动重跑审查）"})
             _log(f"[自动审查] {failed} 个未产出（其中限流 {rate_limited} 个）")
+
+    def _verify_lint_fix():
+        """复检那些"许诺过会自动修复"的文件，如实回报结果。
+
+        ★ 这是在补一个真实缺陷（2026-09-19）：以前写完文件发现语法错误时，
+          只 emit 一句"AI 将尝试自动修复"就没了下文 —— 不再复检、也不回报，
+          用户根本不知道到底修好没有。这里在任务结束前把账结清，分四种情况：
+            · 已修好           → ✅ 明确说"已修复"
+            · 还有错（变少/没变）→ ❌ 如实说"仍未修复"，附剩余错误
+            · 错得更多          → ⚠️ 明确指出"修复过程引入了新错误"（最需要警惕）
+            · 文件已不存在      → 跳过（可能被模型改名/删了）
+          只回报，不擅自改代码 —— 修不修是模型的判断，瞒不瞒是我们的选择。
+        """
+        if not _lint_pending:
+            return
+        fixed, still, worse, gone = [], [], [], []
+        for rel, before_n in _lint_pending.items():
+            fp = os.path.join(project_dir, rel)
+            if not os.path.isfile(fp):
+                gone.append(rel)
+                continue
+            try:
+                errs = _lint_file(fp)
+            except Exception as e:
+                _log(f"[lint 复检] {rel} 检查异常: {e}")
+                continue
+            n = len(errs)
+            if n == 0:
+                fixed.append(rel)
+            elif n > before_n:
+                worse.append((rel, before_n, n, errs))
+            else:
+                still.append((rel, n, errs))
+
+        if fixed:
+            emit({"type": "notice", "text":
+                  f"✅ 语法错误已修复：{'、'.join(fixed)}"})
+        if still:
+            parts = []
+            for rel, n, errs in still:
+                msg = (errs[0].get("message") or "").strip().splitlines()[0][:160]
+                parts.append(f"{rel}（仍有 {n} 个）{msg}")
+            emit({"type": "notice", "text":
+                  "❌ 以下文件仍有语法错误，自动修复**未成功**：\n  " + "\n  ".join(parts)
+                  + "\n建议：把上面的报错原文发给 AI，或手动检查这些文件。"})
+        if worse:
+            parts = []
+            for rel, before_n, n, errs in worse:
+                msg = (errs[0].get("message") or "").strip().splitlines()[0][:160]
+                parts.append(f"{rel}（{before_n} → {n} 个）{msg}")
+            emit({"type": "notice", "text":
+                  "⚠️ 自动修复过程中**引入了新的语法错误**：\n  " + "\n  ".join(parts)
+                  + "\n这些文件比修复前更糟，建议用右侧 Diff 面板核对，或回退改动。"})
+        if gone:
+            _log(f"[lint 复检] 文件已不存在，跳过：{gone}")
+        _log(f"[lint 复检] 修复={len(fixed)} 仍有={len(still)} 变糟={len(worse)} 消失={len(gone)}")
 
     # 初始化 checkpoint 和 staging 管理器（失败则跳过，不影响主流程）
     cp_mgr = None
@@ -1988,6 +2053,8 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                             if lint_errors:
                                 emit({"type": "lint_errors", "path": rel, "errors": lint_errors})
                                 emit({"type": "notice", "text": f"⚠️ {rel} 检测到 {len(lint_errors)} 个语法错误，AI 将尝试自动修复"})
+                                # 记下待复检（结束时统一核实"到底修没修"）
+                                _lint_pending[rel] = len(lint_errors)
                                 # 将 lint 错误附加到工具输出中，让 Agent 知道并修复
                                 lint_note = (
                                     f"\n\n[LINT ERROR] 检测到 {len(lint_errors)} 个语法错误：\n"
@@ -2139,6 +2206,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                         _auto_code_review()
                 except Exception as e:
                     _log(f"自动代码审查失败（不影响主流程）: {e}")
+                # ── lint 复检：把"AI 将尝试自动修复"那句许诺兑现掉（如实回报结果）──
+                try:
+                    _verify_lint_fix()
+                except Exception as e:
+                    _log(f"lint 复检失败（不影响主流程）: {e}")
                 _emit_done(assistant_content)
             return produced
     _log(f"达到最大轮次 {max_turns}，结束循环")
@@ -2166,6 +2238,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             emit({"type": "text", "text": final_text})
     # 达到最大轮次时提示用户
     emit({"type": "notice", "text": f"⚠️ 已达到最大执行轮次（{max_turns} 轮），任务可能未完成。你可以发送「继续」让 AI 接着完成剩余工作。"})
+    # ★ 这个分支同样要把 lint 的账结清：撞上限时模型很可能**正是修到一半**，
+    #   此时"还有语法错误"的信息对用户最要紧 —— 否则他以为任务只是没做完，
+    #   而实际上留下了一批编译不过的文件。
+    try:
+        _verify_lint_fix()
+    except Exception as e:
+        _log(f"lint 复检失败（不影响主流程）: {e}")
     # 如果最后一轮被截断，也提示
     if len(produced) > 0 and turn_finish_reason == "length":
         emit({"type": "notice", "text": "⚠️ 回答已达到输出长度上限，内容可能被截断。你可以发送「继续」让 AI 接着说。"})

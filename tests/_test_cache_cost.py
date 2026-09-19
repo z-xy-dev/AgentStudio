@@ -108,7 +108,15 @@ tr = harness.TraceRecorder("conv-test", CFG, user_text="t", run_id="x")
 tr.record_model_call("ds", 1_000_000, 100_000, 1.0, "stop", cache_hit_tokens=800_000)
 node = tr.steps[-1]
 check("step 带缓存命中字段", node.get("cache_hit_tokens") == 800_000, node)
-check("★ trace 成本也按分档计（≈0.766，不再虚高）", abs(node["cost"] - 0.766) < 1e-6, node["cost"])
+# ★ 这里是"记账口径"测试：要验的是【分档计价】有没有生效，不是【时钟】。
+#   而我们这份 CFG 的 ds 档带 peak_multiplier=2，record_model_call() 内部走真实
+#   time.time() → 在北京时间 9-12 / 14-18 跑就会自动 ×2，期望值 0.766 直接落空
+#   （2026-09-19 实测：上午 11 点跑整份测试红 2 条，纯属时钟副作用，与分档无关）。
+#   所以把"分档价"和"峰谷后价"分开断言：只要两者一致且基准价对，分档就是好的。
+_pk = harness._peak_now()
+_expect = round(0.766 * (2 if _pk else 1), 6)
+check(f"★ trace 成本按分档计（基准价 0.766{'，高峰×2' if _pk else ''}）",
+      abs(node["cost"] - _expect) < 1e-6, (node["cost"], _expect))
 check("totals 累积命中数", tr.totals.get("cache_hit_tokens") == 800_000, tr.totals)
 
 print("\n== 6. providers：OpenAI 兼容路径透传缓存字段 ==")
@@ -188,8 +196,12 @@ with contextlib.redirect_stderr(io.StringIO()):
                    permission_callback=None, abort_check=None, conv_id="cache-cost-test")
 tu = next((e for e in events if e["type"] == "turn_usage"), None)
 check("turn_usage 带 cache_hit_tokens", tu and tu.get("cache_hit_tokens") == 800_000, tu)
+# 同上：run_agent 内部的成本累计也走真实时钟，高峰期会 ×2。用预测值断言，
+# 保证这条测试在一天 24 小时内跑都是绿的（否则等于白天全红、晚上才绿）。
+_pk2 = harness._peak_now()
+_expect2 = 0.766 * (2 if _pk2 else 1)
 check("★ turn_usage 成本按分档计（≈0.766 而非全价 1.95）",
-      tu and abs(tu["cost_cny"] - 0.766) < 0.001, tu and tu.get("cost_cny"))
+      tu and abs(tu["cost_cny"] - _expect2) < 0.001, tu and tu.get("cost_cny"))
 
 print(f"\n结果: {ok} 通过 / {fail} 失败")
 sys.exit(1 if fail else 0)
