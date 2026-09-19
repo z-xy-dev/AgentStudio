@@ -467,7 +467,14 @@ def _chat_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
             if isinstance(obj, dict) and obj.get("error"):
                 yield {"type": "error", "message": str(obj["error"])}
                 return
-            # capture the usage chunk (arrives with empty choices when include_usage=True)
+            # ★ DeepSeek 与 OpenAI 官方协议不同：没有独立的空 choices usage chunk，
+            # 而是把 usage 塞进带 finish_reason 的最后一个 chunk（实测该 chunk 的
+            # delta 里还带最后一段 content，stop 与 length 两种形态均如此，
+            # 2026-09-19 探针实证）。旧代码在这里 continue，导致三重丢失：
+            # finish_reason 永远 None → loop 的 max_tokens 截断自动续写永久失效
+            # （表现：长报告生成一半戛然而止）；最后一段 content 丢失。
+            # 修法：不再 continue，让该 chunk 继续走下方通用处理路径——
+            # OpenAI 官方形态（choices 为空数组）走到下方也安全（无 fr 无 delta）。
             if isinstance(obj, dict) and obj.get("usage"):
                 u = obj["usage"]
                 usage = {
@@ -479,7 +486,7 @@ def _chat_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
                     # 别家没有该字段时为 0 → harness 全部按 input 全价兜底，不受影响。
                     "prompt_cache_hit_tokens": int(u.get("prompt_cache_hit_tokens", 0) or 0),
                 }
-                continue
+                # 故意不 continue：继续提取 finish_reason 与 delta.content
             choices = obj.get("choices") or [{}]
             if not choices:
                 continue
