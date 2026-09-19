@@ -428,7 +428,15 @@ def _chat_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
       {"type":"done"}
       {"type":"error","message":str}
     """
-    max_tokens = cap_max_tokens(max_tokens, cfg.get("model"), cfg.get("provider"))
+    # ★ cap 收敛必须吭声（2026-09-19 根治）：曾把用户配的 16384 静默砍到 8192
+    #   （V3 老经验值），长报告反复截断、用户不知道真实天花板被调小（截图⑥根因）。
+    #   被砍就在开工前明说；notice 事件 loop/bemit 都会转发，前端会弹。
+    _eff_mt = cap_max_tokens(max_tokens, cfg.get("model"), cfg.get("provider"))
+    if _eff_mt < max_tokens:
+        yield {"type": "notice", "text":
+               f"ℹ️ 输出上限：配置值 {max_tokens} 超过模型 {cfg.get('model') or '当前模型'}"
+               f"的安全上限，已按 {_eff_mt} 执行（输出按实际生成计费，调大上限不会多花钱）。"}
+    max_tokens = _eff_mt
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
     headers = {
         "Content-Type": "application/json",
@@ -633,7 +641,13 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
       {"type":"tool_calls","calls":[{"id","function":{"name","arguments"}}]}
       {"type":"done"} / {"type":"error","message":str}
     """
-    max_tokens = cap_max_tokens(max_tokens, cfg.get("model"), cfg.get("provider"))
+    # ★ 同 chat()：cap 收敛必须吭声，不静默砍用户配置
+    _eff_mt = cap_max_tokens(max_tokens, cfg.get("model"), cfg.get("provider"))
+    if _eff_mt < max_tokens:
+        yield {"type": "notice", "text":
+               f"ℹ️ 输出上限：配置值 {max_tokens} 超过模型 {cfg.get('model') or '当前模型'}"
+               f"的安全上限，已按 {_eff_mt} 执行（输出按实际生成计费，调大上限不会多花钱）。"}
+    max_tokens = _eff_mt
     base = cfg["base_url"].rstrip("/")
     # base may be "https://api.anthropic.com" or ".../v1"
     url = base + "/v1/messages" if not base.endswith("/v1") else base + "/messages"

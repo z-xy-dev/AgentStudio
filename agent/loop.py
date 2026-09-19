@@ -1046,7 +1046,8 @@ def _sanitize(messages, provider_is_vision):
 
 def _run_agent_inner(new_user, history, project_dir, config, emit,
                      permission_callback, abort_check=None, conv_id="", plan_callback=None,
-                     trace=None, balance_watch=None, inject_poll=None):
+                     trace=None, balance_watch=None, inject_poll=None,
+                     produced_out=None):
     """Run one conversation turn.
 
     new_user: {"content": str, "images": [{"type","data","name"}]}
@@ -1498,7 +1499,12 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
 
     messages = [system] + hist + [user_msg]
 
-    produced = [user_msg]
+    # ★ produced_out（2026-09-19 根治）：调用方可传入容器实时共享产出列表。
+    #   之前 produced 是纯局部变量，run_agent 一旦抛异常（工具 bug 等），已跑
+    #   几十轮的产出在 server 侧全部拿不到、整段丢失（"说了但没留下"的最重变种）。
+    #   传入容器后异常时调用方仍能拿到已产出的全部消息。默认 None 行为不变。
+    produced = produced_out if produced_out is not None else []
+    produced.append(user_msg)
     full_text = []
 
     # Compute full tool list: built-in + MCP tools
@@ -1640,6 +1646,12 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             elif ev["type"] == "error":
                 _log(f"模型错误: {ev['message']}")
                 emit({"type": "error", "message": ev["message"]})
+                # ★ 中断时保留已流式输出的半截文本（与下方 abort 分支同款处理）：
+                # 否则"说了但没留下"——UI 流式显示过、落盘和上下文里没有，
+                # 用户刷新就丢、后续也接不上（2026-09-19 全链路审计补）。
+                _err_partial = "".join(text_buf)
+                if _err_partial and not (got_tool and tool_calls):
+                    produced.append({"role": "assistant", "content": _err_partial})
                 if trace:
                     trace.set_status("error")
                 return _stash_notices(produced)
@@ -2448,7 +2460,7 @@ def _run_hooks(hooks, project_dir, emit, ctx):
 
 def run_agent(new_user, history, project_dir, config, emit,
               permission_callback, abort_check=None, conv_id="", plan_callback=None,
-              balance_watch=None, inject_poll=None):
+              balance_watch=None, inject_poll=None, produced_out=None):
     """Public entry — wraps the inner loop with a DSH-style run trace.
 
     This is the "Harness" in the DSH formula ``Agent = Model + Harness``:
@@ -2457,6 +2469,8 @@ def run_agent(new_user, history, project_dir, config, emit,
     completed, aborted, or errored — is traceable ("Every run is traceable").
 
     inject_poll: 见 _run_agent_inner 的说明（插话/追加对话，默认 None = 不支持）。
+    produced_out: 可选共享容器（list）。传入后异常时调用方仍能拿到已产出的消息
+                  （server 后台任务用：跑了几十轮的任务崩了不至于整段丢失）。
     """
     run_id = uuid.uuid4().hex[:12]
     user_text = (new_user or {}).get("content", "")
@@ -2466,7 +2480,7 @@ def run_agent(new_user, history, project_dir, config, emit,
             new_user, history, project_dir, config, emit,
             permission_callback, abort_check=abort_check, conv_id=conv_id,
             plan_callback=plan_callback, trace=trace, balance_watch=balance_watch,
-            inject_poll=inject_poll,
+            inject_poll=inject_poll, produced_out=produced_out,
         )
         if trace.status == "running":
             trace.set_status("done")

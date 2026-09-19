@@ -1387,19 +1387,27 @@ def chat_agent():
                 return ABORT.get(bg_turn_id, False)
 
         def bg_worker():
+            # ★ 产出共享容器（2026-09-19 根治）：之前 run_agent 抛异常时 produced
+            #   是内部局部变量，server 只能拿到 [user]，跑了几十轮的产出整段丢失。
+            #   传入容器后异常分支也能保留全部已产出消息，落盘不丢内容。
+            _produced_box = []
             try:
                 # 后台任务**不支持插话**（inject_poll 不传）：它在独立线程跑、前端
                 # 的 chat SSE 已关闭，没有承载"插话回执"的通道；用户要补充信息，
                 # 正常做法是等通知或直接发新消息。这不是漏改。
                 produced = agent_loop.run_agent(
                     new_user, history, project_dir, runtime, bemit, bperm, babort,
-                    conv_id=conv["id"], plan_callback=bplan, balance_watch=balance_watch)
+                    conv_id=conv["id"], plan_callback=bplan, balance_watch=balance_watch,
+                    produced_out=_produced_box)
             except Exception as e:
                 try:
                     friendly = agent_loop._friendly_error(e)
                 except Exception:
                     friendly = str(e)
-                produced = [{"role": "user", "content": new_user.get("content", ""), "timestamp": time.time()}]
+                # 异常时保留容器里已产出的全部消息（至少含 user_msg + 已完成轮次），
+                # 而不是像旧代码那样重置成只有 user 一条。
+                produced = list(_produced_box) or [
+                    {"role": "user", "content": new_user.get("content", "")}]
                 notify_all({"type": "notice", "text": f"⚠️ 后台任务失败：{friendly}"})
             # 落盘：以磁盘最新内容为底，追加本次任务产出，避免覆盖并发前台轮次
             _now = time.time()
