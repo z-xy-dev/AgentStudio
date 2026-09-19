@@ -17,8 +17,21 @@ function buildRow(msg) {
   }
   if (msg.role === 'user') {
     const bubble = document.createElement('div');
-    bubble.className = 'msg-bubble';
+    // ★ 插话（追加对话）：仍是用户发的，但语义是"运行中补充的信息"，
+    //   用独立配色 + 标记，避免和"重新提问"混淆。
+    bubble.className = 'msg-bubble' + (msg._injected ? ' interjection-bubble' : '')
+      + (msg._injectFailed ? ' inject-failed' : '');
     row.appendChild(bubble);
+    if (msg._injected) {
+      const tag = document.createElement('div');
+      tag.className = 'interjection-tag';
+      // 三态，别把"没送出去"渲染成"送出去了"：
+      //   刚发出还没回执 → 发送中；收到 inject_ack → 确认已交给 AI；失败 → 明确失败。
+      tag.textContent = msg._injectFailed
+        ? '⚠️ 插话未送达（这一轮可能已结束）'
+        : (msg._pending ? '📤 插话发送中…' : '📥 插话（已交给 AI，任务执行中补充）');
+      bubble.appendChild(tag);
+    }
     const content = document.createElement('div');
     content.className = 'bubble-content';
     bubble.appendChild(content);
@@ -88,6 +101,11 @@ function _rowKey(m) {
   const todos = m._todos || [];
   return [
     m.role || '', m._phase || '', m.model_id || '', m._ts || 0, m.queue_pos || 0,
+    // 插话标记必须进复用判据：同一批消息重新加载时 `_injected` 从落盘字段还原，
+    // 不进判据的话旧行会被复用，气泡上的「插话」标记就补不上。
+    // _pending / _injectFailed 同理 —— 标签文字会变（发送中→已送达→失败），
+    // 漏掉它们行就被复用，用户会一直看到"插话发送中…"。
+    m._injected ? 1 : 0, m._pending ? 1 : 0, m._injectFailed ? 1 : 0,
     m.content || '', m.thinking || '',
     (m.tools || []).length, (m.activities || []).length, imgs.length,
     // 文件要连 kind+status 一起比：同一个文件从 read 升级成 edit 时条数不变，
@@ -561,7 +579,12 @@ function rehydrateToolCards(msgs) {
   for (let i = 0; i < msgs.length; i += 1) {
     const m = msgs[i];
     if (!m) continue;
-    if (m.role === 'user') { flushTurn(); continue; }
+    if (m.role === 'user' && !m._injected) { flushTurn(); continue; }
+    // ★ 插话（追加对话）消息同样以 user 角色落盘，但它不是"新一轮的提问"，
+    //   而是**正在跑的那一轮里的补充信息** —— 它由 loop 注入、不重启 agent。
+    //   所以这里绝不能让它 flushTurn() 把当前气泡截断：否则刷新后一次插话
+    //   会把"一个气泡"劈成两个，实时渲染与刷新后的样子对不上。
+    //   `_injected` 由 loadConversation 按落盘的 token 字段还原。
     if (m.role === 'assistant') turn.push(m);
   }
   flushTurn();
@@ -1035,18 +1058,93 @@ async function ensureEnglish(text) {
   return text;
 }
 
+// ★ 发送按钮的两种语义：'inject'（任务执行中 = 插话）/ 'send'（空闲 = 普通发送）。
+//   不切标签的话，用户不知道此刻按下去是"补一句"还是"新开一轮"。
+function setSendButtonMode(mode) {
+  if (!el.btnSend) return;
+  if (mode === 'inject') {
+    el.btnSend.textContent = '插话';
+    el.btnSend.classList.add('btn-inject-mode');
+    el.btnSend.title = '任务执行中：发送＝插话，AI 会带着你的补充继续回答；'
+      + 'Alt+Enter＝排队（等当前任务跑完再发）';
+  } else {
+    el.btnSend.textContent = '发送';
+    el.btnSend.classList.remove('btn-inject-mode');
+    el.btnSend.title = 'Enter 发送（任务执行中发送＝插话，AI 带着你的补充继续）';
+  }
+}
+
+// ★ 插话（追加对话）：把运行中的补充信息送进正在执行的那一轮。
+//   与 sendMessage 的区别：不新开一轮、不重置 state.activeMsg / _streamGen，
+//   当前 SSE 流保持不动（AI 那边只是多收到一条用户消息继续跑）。
+async function injectMessage(text) {
+  const m0 = state.activeMsg;
+  if (!state.convId || !state.turnId) {
+    // 还没拿到 conv_created / turn_id（刚点发送的头几百毫秒），此时注入没有落脚点。
+    // 不静默吞掉：明确告诉用户没送出去，并把内容退回输入框，别让人以为发出去了。
+    showToast('⚠️ 对话刚启动，插话未送达，请稍后再试（内容已放回输入框）', 'error');
+    try { if (!el.input.value.trim()) el.input.value = text; } catch (e) { /* ignore */ }
+    return;
+  }
+
+  // 先本地落一条气泡：给即时反馈，也保证刷新前后一致。
+  // _pending 表示"还没收到服务端回执"，收到 reply 事件后清除。
+  const msg = { role: 'user', content: text, images: [], _ts: Date.now(), _injected: true, _pending: true };
+  state.messages.push(msg);
+  _appendMessageRow(msg);
+  scrollBottom();
+
+  const clearPending = () => {
+    msg._pending = false;
+    try { renderAll(); } catch (e) { /* ignore */ }
+  };
+
+  try {
+    const resp = await fetch('/api/inject', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation_id: state.convId, turn_id: state.turnId, text }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data || data.ok === false) {
+      clearPending();
+      msg._injectFailed = true;
+      msg._notices = [(data && data.error) || ('插话失败：HTTP ' + resp.status)];
+      try { renderAll(); } catch (e) { /* ignore */ }
+      showToast('插话失败：' + ((data && data.error) || resp.status), 'error');
+      return;
+    }
+    // 服务端确认已进队列。真正的"AI 已收到"回执走 SSE 的 inject_ack 事件；
+    // 但那条事件万一没到（比如这轮恰好收尾），也不该让气泡一直转圈。
+    setTimeout(() => { if (msg._pending) clearPending(); }, 8000);
+  } catch (e) {
+    clearPending();
+    msg._injectFailed = true;
+    msg._notices = ['插话请求失败：' + (e && e.message ? e.message : e)];
+    try { renderAll(); } catch (err) { /* ignore */ }
+    showToast('插话请求失败', 'error');
+  }
+}
+
 async function sendMessage(text, images, opts) {
   text = (text || '').trim();
   if (!text && (!images || !images.length)) return;
 
-  // 如果正在运行，加入队列
+  // ★ 正在运行 → 默认走「插话」：不打断 AI、不排队等它跑完，而是把这条补充
+  //   信息注入到**正在跑的那一轮**里，AI 会带着它继续回答原来的问题。
+  //   旧行为（排队等完成）保留在 opts.queue 下：长任务跑完后想接着提新问题时，
+  //   "排队"才是对的语义。用户可在输入区用 ⌥/Alt+Enter 强制排队。
   if (state.streaming) {
-    const queued = { text, images: images ? images.map(i => ({...i})) : [], opts };
-    messageQueue.push(queued);
-    const qMsg = { role: 'queued', content: text, queue_pos: messageQueue.length };
-    state.messages.push(qMsg);
-    _appendMessageRow(qMsg);   // 只追加本行，不再全量重建
-    scrollBottom();
+    if (opts && opts.queue) {
+      const queued = { text, images: images ? images.map(i => ({...i})) : [], opts };
+      messageQueue.push(queued);
+      const qMsg = { role: 'queued', content: text, queue_pos: messageQueue.length };
+      state.messages.push(qMsg);
+      _appendMessageRow(qMsg);   // 只追加本行，不再全量重建
+      scrollBottom();
+      return;
+    }
+    await injectMessage(text);
     return;
   }
 
@@ -1061,7 +1159,10 @@ async function sendMessage(text, images, opts) {
   _lastRenderedContent = '';
   state.aborting = false;
   state.turnId = null;   // 新一轮开始：旧 turn 作废，等 conv_created 下发新的
-  el.btnSend.disabled = true;
+  // ★ 不再禁用发送按钮：流式期间它的语义是「插话」（把补充送进正在跑的这一轮）。
+  //   以前禁用是因为流式期间唯一可做的事是排队；现在插话成为默认行为，
+  //   按钮必须保持可点，否则用户想补料根本没有入口。
+  el.btnSend.disabled = false;
   el.btnAbort.hidden = false;
   el.btnAbort.disabled = false;
   el.btnAbort.innerHTML = '<span class="abort-icon"></span>停止';
@@ -1087,6 +1188,9 @@ async function sendMessage(text, images, opts) {
   // 立即给出"模型正在思考"的反馈（首个 token 到达前）
   showThinkingPlaceholder();
   setStatus('🤔 模型正在思考…', 'thinking');
+  // ★ 发送按钮在流式期间语义变了（发送＝插话给正在跑的这一轮）：
+  //   不改标签的话用户会以为这条消息会"排队等它跑完"，从而不敢在任务中途补料。
+  setSendButtonMode('inject');
 
   // 发送前确保转成英文以省 token（在 UI 已渲染后才做，避免界面卡住）
   const sendText = await ensureEnglish(text);

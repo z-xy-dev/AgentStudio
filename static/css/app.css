@@ -14,6 +14,7 @@
   --warn: #e08600;
   --stop: #d23f3f;
   --user-bubble: #2b6cff;
+  --user-bubble-soft: rgba(43, 108, 255, .10);   /* 插话气泡底色（浅色主题） */
   --assistant-bubble: #ffffff;
   --code-bg: #f2f3f5;
 
@@ -68,6 +69,7 @@
   --warn: #f0a500;
   --stop: #ff6b6b;
   --user-bubble: #4b8bff;
+  --user-bubble-soft: rgba(75, 139, 255, .16);   /* 插话气泡底色（深色主题） */
   --assistant-bubble: #262a31;
   --code-bg: #262a31;
 
@@ -1674,6 +1676,26 @@ body.panel-resizing iframe { pointer-events: none; }
   border-bottom-left-radius: 4px; max-width: 85%; min-width: 280px; color: var(--text);
 }
 .msg-bubble.error-bubble { background: var(--danger-bg); border-color: var(--danger-border); color: #c0392b; }
+/* ★ 插话（任务执行中补充信息）：仍是用户发的，但语义是"给正在跑的任务补料"，
+   和"重新提问"必须一眼可分，否则用户分不清这次补充有没有被接住。
+   用虚线边框 + 略浅底色：不抢正文，但插在对话流里足够显眼。 */
+.msg-row.user .msg-bubble.interjection-bubble {
+  border: 1px dashed var(--user-bubble);
+  background: var(--user-bubble-soft, rgba(120, 130, 160, .16));
+  color: var(--text);
+}
+.interjection-tag {
+  font-size: 11px; opacity: .75; margin-bottom: 4px; letter-spacing: .02em;
+}
+/* 插话曾发送失败（turn 已结束等）：照样标出来，别让用户以为被收到了 */
+.msg-row.user .msg-bubble.interjection-bubble.inject-failed {
+  border-color: var(--danger-border, #e0a0a0);
+  background: var(--danger-bg, #fdecea);
+  color: var(--text);
+}
+/* 发送按钮在"插话"语义下换个颜色：让"这次按下去是补一句"一眼可见 */
+.btn-primary.btn-inject-mode { background: #7a5af8; }
+.btn-primary.btn-inject-mode:hover { background: #6a4ae8; }
 /* 模型徽章：标明每条回复由哪个模型生成（多模型同会话配合时可见） */
 .msg-header {
   display: flex; align-items: center; justify-content: space-between;

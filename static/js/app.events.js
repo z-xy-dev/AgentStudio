@@ -447,6 +447,35 @@ function handleEvent(ev) {
         }
       } catch (e) { /* ignore */ }
       break;
+    case 'inject_ack': {
+      // ★ 插话回执：服务端确认这条补充已经交到 agent 手里。
+      //   必须给明确反馈 —— 否则用户不知道插话是"送进去了"还是"掉地上了"，
+      //   只能干等，跟以前"限流不吭声"是同一类问题。
+      const _im = state.messages.find(x => x._pending && x._injected &&
+        String(x.content) === String(ev.text));
+      if (_im) { _im._pending = false; _im._ackedAt = ev.at || Date.now(); }
+      try { renderAll(); } catch (e) { /* ignore */ }
+      setStatus('📥 已把你的补充交给 AI，它会带着这条继续', 'tool');
+      setTimeout(() => { if (state.streaming) setStatus('✍️ 正在回复…', 'writing'); }, 2500);
+      break;
+    }
+    case 'inject_rejected': {
+      // 插话没能落地（任务先结束、插话晚到的竞态）：明确告知，别静默吞掉。
+      // 用 ev.texts 精确匹配是哪条插话失败，把它的气泡标红，而不是笼统一句提示。
+      const _badTexts = Array.isArray(ev.texts) ? ev.texts.map(String) : [];
+      state.messages.forEach((x) => {
+        if (x._pending && x._injected &&
+            (_badTexts.indexOf(String(x.content)) >= 0 || !_badTexts.length)) {
+          x._pending = false;
+          x._injectFailed = true;
+          x._notices = x._notices || [];
+          x._notices.push(ev.reason || '插话未送达，请作为新消息重新发送');
+        }
+      });
+      try { renderAll(); } catch (e) { /* ignore */ }
+      setStatus('⚠️ ' + (ev.reason || '插话未送达'), 'stopped');
+      break;
+    }
     case 'aborted':
       setStatus('⏹ 已停止', 'stopped');
       if (m) { m._phase = 'stopped'; m._stopped = true; if (!m.content) m.content = '⏹ 已停止生成'; else m.content += '\n\n⏹ 已停止生成'; try { renderActive(); } catch (e) { /* ignore */ } }
@@ -1310,6 +1339,8 @@ function finishStream() {
   state.streaming = false;
   state.aborting = false;
   el.btnSend.disabled = false;
+  // 流结束：按钮语义回到"普通发送"（下次按下就是新开一轮，不再是插话）
+  try { setSendButtonMode('send'); } catch (e) { /* ignore */ }
 
   // ★ 取消所有 pending RAF，防止 RAF 在 finishStream 之后覆盖状态栏
   _contentRafPending = false;

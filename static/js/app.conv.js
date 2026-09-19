@@ -264,6 +264,15 @@ async function loadConversation(id) {
           m.notices && m.notices.length) {
         m._notices = m.notices.slice();
       }
+      // ★ 复原插话标记。后端在注入时给消息打 `injected: true`（持久化字段，
+      //   独立于发给模型的 messages —— 注入正文走的是内存里的 list，不落盘），
+      //   前端渲染读 `_injected`。不做这个映射的话，刷新后插话气泡会退化成
+      //   普通用户气泡，用户就分不清"哪句是补充、哪句是新提问"了。
+      //   同时给它补 `_notices`：旧会话（改动前落的盘）没有 injected 字段，
+      //   正文里可能残留【用户补充】前缀，这里一并容忍。
+      if (m.role === 'user' && (m.injected || /^【用户补充】/.test(String(m.content || '')))) {
+        m._injected = true;
+      }
       return m;
     });
     // ★ 从落盘的 tool_calls + role:'tool' 结果复原工具卡片与文件卡片，
@@ -294,6 +303,7 @@ async function loadConversation(id) {
     el.btnSend.disabled = false;
     state.streaming = false;
     state.aborting = false;
+    try { setSendButtonMode('send'); } catch (e) { /* ignore */ }
     setStatus('');
     // 清空右侧面板（文件面板稍后按"最近一轮"复原，跟实时显示的一致）
     clearTerminal();

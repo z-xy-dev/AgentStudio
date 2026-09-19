@@ -1267,10 +1267,27 @@ function bind() {
     const imgs = state.images.slice();
     el.input.value = '';
     clearGhost();
+    // ★ 流式中的语义变化（2026-09-19）：默认从"排队等它跑完"改为"插话 ——
+    //   把这条补充注入正在跑的那一轮，AI 带着它继续回答原问题"。
+    //   之所以改默认值：长任务动辄几分钟，用户想纠偏/补料时排队只能干等；
+    //   而"等完成再接着问新问题"是低频场景，用 Alt+Enter（或按钮上的 ✍️ 排队）
+    //   显式表达更合适。不支持插话的场景仍会明确报错，不会静默丢消息。
     sendMessage(text, imgs, { background: state.backgroundMode });
   };
   el.input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); el.btnSend.click(); }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if ((e.altKey || e.metaKey) && state.streaming) {
+        // Alt/Option + Enter：强制排队（等当前任务跑完再发），保住旧行为
+        const text = el.input.value;
+        const imgs = state.images.slice();
+        el.input.value = '';
+        clearGhost();
+        sendMessage(text, imgs, { background: state.backgroundMode, queue: true });
+        return;
+      }
+      el.btnSend.click();
+    }
   });
   // 🚀 后台运行开关：点亮后本次发送转入后台线程，跑完通过通知通道提醒
   if (el.btnBackground) {

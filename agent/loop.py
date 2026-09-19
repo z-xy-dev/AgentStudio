@@ -1028,7 +1028,7 @@ def _sanitize(messages, provider_is_vision):
 
 def _run_agent_inner(new_user, history, project_dir, config, emit,
                      permission_callback, abort_check=None, conv_id="", plan_callback=None,
-                     trace=None, balance_watch=None):
+                     trace=None, balance_watch=None, inject_poll=None):
     """Run one conversation turn.
 
     new_user: {"content": str, "images": [{"type","data","name"}]}
@@ -1044,6 +1044,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                    None 绝不可当成"用户拒绝"，否则 agent 会去索要不存在的用户反馈。
     balance_watch: callable(run_cost_cny) -> (stop: bool, message: str)
                    每轮复查余额，低于阈值时返回 stop=True 让本轮停下并提醒。
+    inject_poll:  callable() -> list[str]
+                   ★ 插话（追加对话）：用户在任务执行中补充的信息。
+                   每个轮次边界（即将调用模型之前）调用一次，返回的文本会作为
+                   **user 消息追加进 messages** —— 于是模型带着这些补充继续回答
+                   原来的问题，而不是被当成一轮新对话（不打断当前执行、不重置上下文）。
+                   取走即清空（由调用方负责），因此不会重复注入。
+                   默认 None = 不支持插话，行为与旧版完全一致。
     Returns the list of new messages to append to history.
     """
     agent_cfg = config.get("agent", {})
@@ -1518,6 +1525,33 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 trace.set_status("aborted")
             emit({"type": "aborted"})
             return _stash_notices(produced)
+        # ── 插话（追加对话）：取走用户在任务执行中补充的信息 ──
+        #   注入点选在"轮次边界"（调用模型之前）而不是工具执行中途，原因：
+        #   ① 此刻 messages 处于合法状态（上一轮的工具结果都已回填），插入一条
+        #      普通 user 消息不会破坏 tool_calls/tool 的配对关系；
+        #   ② 不打断正在跑的工具（Bash / SubAgent 跑到一半被抢走上下文更糟）；
+        #   ③ 代价只是"晚到当前这一步"——通常几秒到几十秒，用户能接受。
+        #   注入的正文**原样**追加，不加任何前缀标记：带上【】标记会被模型当噪音、
+        #   也可能被复述进回答；"这是插话"的信息只走持久化字段和前端渲染。
+        if inject_poll:
+            try:
+                _injected = inject_poll() or []
+            except Exception as _ie:
+                # 插话通道故障绝不能拖垮主任务：记日志、继续跑。
+                _log(f"[插话] 取件失败（不影响主流程）: {type(_ie).__name__}: {_ie}")
+                _injected = []
+            for _jt in _injected:
+                _jt = str(_jt or "").strip()
+                if not _jt:
+                    continue
+                # messages（发给模型的）只放白名单字段，保持纯净；
+                # injected 标记只写在 produced（落盘的）上，供前端复原气泡样式。
+                messages.append({"role": "user", "content": _jt})
+                produced.append({"role": "user", "content": _jt, "injected": True})
+                _log(f"[插话] 已注入第 {turn} 轮（{len(_jt)} 字）")
+            if _injected:
+                emit({"type": "notice", "text":
+                      f"📥 已收到你的补充（{len(_injected)} 条），AI 会带着它继续回答原来的问题。"})
         msgs = _sanitize(messages, images_to_model)
         text_buf = []
         tool_calls = None
@@ -2343,13 +2377,15 @@ def _run_hooks(hooks, project_dir, emit, ctx):
 
 def run_agent(new_user, history, project_dir, config, emit,
               permission_callback, abort_check=None, conv_id="", plan_callback=None,
-              balance_watch=None):
+              balance_watch=None, inject_poll=None):
     """Public entry — wraps the inner loop with a DSH-style run trace.
 
     This is the "Harness" in the DSH formula ``Agent = Model + Harness``:
     it creates a :class:`TraceRecorder`, runs the inner agent loop, and always
     persists the trajectory in a ``finally`` block so that **every** run —
     completed, aborted, or errored — is traceable ("Every run is traceable").
+
+    inject_poll: 见 _run_agent_inner 的说明（插话/追加对话，默认 None = 不支持）。
     """
     run_id = uuid.uuid4().hex[:12]
     user_text = (new_user or {}).get("content", "")
@@ -2359,6 +2395,7 @@ def run_agent(new_user, history, project_dir, config, emit,
             new_user, history, project_dir, config, emit,
             permission_callback, abort_check=abort_check, conv_id=conv_id,
             plan_callback=plan_callback, trace=trace, balance_watch=balance_watch,
+            inject_poll=inject_poll,
         )
         if trace.status == "running":
             trace.set_status("done")

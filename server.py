@@ -58,6 +58,17 @@ PENDING = {}          # perm_id -> {"event": Event, "decision": bool}
 ABORT = {}            # turn_id -> bool
 ACTIVE_TURNS = {}     # conv_id -> set(turn_id)
 PLAN_APPROVAL = {}    # plan_id -> {"event": Event, "decision": bool}
+# ★ 插话信箱：turn_id -> list[str]
+#   用户可以在 agent 还在跑的时候补充信息，这些文本先存这里，由 loop 在
+#   下一个轮次边界取走并作为一条 user 消息追加进 messages —— 不打断当前这一轮，
+#   AI 带着新信息继续回答原来的问题。
+#   与 ACTIVE_TURNS / ABORT 同样按 turn_id 键控，生命周期一致（_unregister_turn 清理）。
+INJECT = {}           # turn_id -> list[str]
+# 插话正文的硬上限：注入是加进 messages 的，无上限时一条长文本能被反复重发给模型。
+MAX_INJECT_CHARS = 4000
+# 后台任务的 turn 集合：它们跑在独立线程、没有实时回执通道，插话进去了用户也
+# 看不到"已收到"，所以明确拒绝而不是收下再丢。
+BG_TURNS = set()
 _LOCK = threading.Lock()
 
 def _register_turn(conv_id, turn_id):
@@ -67,7 +78,12 @@ def _register_turn(conv_id, turn_id):
         ABORT[turn_id] = False
 
 def _unregister_turn(conv_id, turn_id):
-    """一轮结束：清理登记与标记，防止 dict 无限增长。"""
+    """一轮结束：清理登记与标记，防止 dict 无限增长。
+
+    返回该 turn 信箱里**还没被取走**的插话文本（正常结束时信箱已被取空，
+    返回空 list；只有"任务先结束、插话晚到"的竞态下才有残留）。
+    调用方拿到残留必须明确告知用户"这条没送进去"——静默丢弃 = 缺陷。
+    """
     with _LOCK:
         s = ACTIVE_TURNS.get(conv_id)
         if s:
@@ -75,6 +91,9 @@ def _unregister_turn(conv_id, turn_id):
             if not s:
                 ACTIVE_TURNS.pop(conv_id, None)
         ABORT.pop(turn_id, None)
+        leftover = INJECT.pop(turn_id, None) or []
+        BG_TURNS.discard(turn_id)
+        return leftover
 
 # background agent: server -> browser push bus (used when no chat SSE stream is open,
 # e.g. to notify the UI that a background task finished). One EventSource per tab subscribes.
@@ -1196,6 +1215,26 @@ def chat_agent():
         with _LOCK:
             return ABORT.get(turn_id, False)
 
+    def inject_poll():
+        """取走本轮信箱里所有待注入的插话（取走即清空，避免同一句被反复注入）。
+
+        agent 循环在每个轮次边界调用一次。返回非空 list 时，loop 会把它们作为
+        user 消息追加进 messages 并回报一条 notice —— 用户由此知道"补充确实被收到了"。
+        """
+        with _LOCK:
+            items = INJECT.pop(turn_id, None)
+        if not items:
+            return []
+        _log(f"[插话] conv={conv['id']} turn={turn_id} 注入 {len(items)} 条补充")
+        # 逐条 emit 回执：前端据此把"插话中…"的气泡转成"已送达"。
+        # 走 emit（而非 q.put）是为了让这些回执也进 _turn_notices、随会话落盘。
+        for _t in items:
+            try:
+                emit({"type": "inject_ack", "text": _t, "at": time.time()})
+            except Exception:
+                pass
+        return items
+
     # resolve the chat model: prefer an explicit per-request model_id (so a single
     # conversation can be continued by different models), fall back to global active
     runtime = copy.deepcopy(config)
@@ -1285,6 +1324,8 @@ def chat_agent():
         _unregister_turn(conv["id"], turn_id)
         bg_turn_id = uuid.uuid4().hex
         _register_turn(conv["id"], bg_turn_id)
+        with _LOCK:
+            BG_TURNS.add(bg_turn_id)
 
         def bemit(ev):
             if ev.get("type") == "usage":
@@ -1319,6 +1360,9 @@ def chat_agent():
 
         def bg_worker():
             try:
+                # 后台任务**不支持插话**（inject_poll 不传）：它在独立线程跑、前端
+                # 的 chat SSE 已关闭，没有承载"插话回执"的通道；用户要补充信息，
+                # 正常做法是等通知或直接发新消息。这不是漏改。
                 produced = agent_loop.run_agent(
                     new_user, history, project_dir, runtime, bemit, bperm, babort,
                     conv_id=conv["id"], plan_callback=bplan, balance_watch=balance_watch)
@@ -1602,7 +1646,8 @@ def chat_agent():
                 produced = agent_loop.run_agent(new_user, history, project_dir, runtime,
                                                emit, permission_callback, abort_check,
                                                conv_id=conv["id"], plan_callback=plan_callback,
-                                               balance_watch=balance_watch)
+                                               balance_watch=balance_watch,
+                                               inject_poll=inject_poll)
         except Exception as e:
             # ★ 以前这里只抛一句原始异常（如 "PermissionError: [WinError 32]..."）
             #   就结束，用户根本看不懂、也不知道该怎么办——表现为"AI 突然停了啥也不说"。
@@ -1665,7 +1710,14 @@ def chat_agent():
         try:
             worker()
         finally:
-            _unregister_turn(conv["id"], turn_id)
+            leftover = _unregister_turn(conv["id"], turn_id)
+            if leftover:
+                # ★ 插话晚到竞态：POST /api/inject 时 turn 还在登记里（POST 成功），
+                #   但 worker 紧接着跑完了，文本没人取。绝不能静默丢——
+                #   明确告诉前端"这条没送进去"，让它把气泡标红、提示用户重发。
+                q.put({"type": "inject_rejected",
+                       "reason": f"任务已结束，{len(leftover)} 条插话没来得及被 AI 取走（请作为新消息重新发送）",
+                       "texts": leftover})
 
     threading.Thread(target=_worker_wrapped, daemon=True).start()
 
@@ -1765,6 +1817,53 @@ def api_abort(cid):
             for active_tid in ACTIVE_TURNS.get(cid, set()):
                 ABORT[active_tid] = True
     return jsonify({"ok": True})
+
+@app.route("/api/inject", methods=["POST"])
+def api_inject():
+    """插话（追加对话）：给正在执行的那一轮补充信息，不打断它。
+
+    语义与 /api/chat/agent 的区别很关键：
+      - /api/chat/agent 开一轮新的 agent 运行；
+      - /api/inject **不开**新一轮，只把文本塞进该轮的信箱，由 agent 循环在
+        下一个轮次边界（即将调用模型之前）取走，作为一条 user 消息追加进
+        messages —— 于是模型带着这条补充继续回答**原来的问题**。
+
+    为什么按 turn_id 而不是 conv_id：用户可能在 A 标签页跑着任务、同时在 B 标签页
+    看同一个会话。按会话投递会把 B 的补充塞进 A 的任务里，和 ABORT 当初踩的是同一个坑。
+
+    返回 ok=False 是**正常结果**而非异常：那一轮恰好已经结束（turn_id 已被清理）时，
+    正确做法是告诉用户"这条没送进去"，让他作为新消息发送 —— 绝不能假装成功。
+    """
+    body = request.json or {}
+    cid = body.get("conversation_id") or ""
+    tid = body.get("turn_id") or ""
+    text = (body.get("text") or "").strip()
+    if not text:
+        return jsonify({"ok": False, "error": "补充内容为空"}), 400
+    if len(text) > MAX_INJECT_CHARS:
+        return jsonify({"ok": False,
+                        "error": f"补充内容过长（{len(text)} 字，上限 {MAX_INJECT_CHARS} 字）"}), 400
+    with _LOCK:
+        # turn_id 缺失时退化为"该会话唯一活跃轮"（只有一个时才能确定投给谁）；
+        # 有多个活跃轮却让调用方瞎猜，宁可明确拒绝。
+        if not tid:
+            actives = list(ACTIVE_TURNS.get(cid, set()))
+            if len(actives) == 1:
+                tid = actives[0]
+            elif len(actives) > 1:
+                return jsonify({"ok": False,
+                                "error": "该会话有多个任务在跑，无法确定插话目标（请刷新页面后重试）"}), 409
+        if not tid or tid not in ACTIVE_TURNS.get(cid, set()):
+            return jsonify({"ok": False,
+                            "error": "这一轮已经结束了，插话没有落脚点（请直接作为新消息发送）"}), 409
+        if tid in BG_TURNS:
+            # 后台任务明确不支持插话：它跑在独立线程，没有实时回执通道，
+            # "收下但用户永远看不到回执"和静默丢失一样糟。
+            return jsonify({"ok": False,
+                            "error": "后台任务暂不支持插话（无实时回执通道）。请等任务完成通知后再发新消息"}), 409
+        INJECT.setdefault(tid, []).append(text)
+        _log(f"[插话] conv={cid} turn={tid} 已入信箱（{len(text)} 字，待注入 {len(INJECT[tid])} 条）")
+    return jsonify({"ok": True, "turn_id": tid})
 
 @app.route("/api/notifications")
 def api_notifications():
@@ -3449,6 +3548,8 @@ def _spawn_automation(autom):
 
         def run():
             try:
+                # 微信通道**不支持插话**（inject_poll 不传）：消息来自手机 IM，
+                # 没有"当前正在看的这一轮"的概念，也无处渲染插话气泡。不是漏改。
                 produced = agent_loop.run_agent(new_user, history, project_dir, runtime, bemit,
                                                 bperm, babort, conv_id=conv["id"], plan_callback=bplan,
                                                 balance_watch=balance_watch)
