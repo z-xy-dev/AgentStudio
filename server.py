@@ -1336,6 +1336,34 @@ def chat_agent():
                                        u.get("total_tokens", 0))
                 except Exception:
                     pass
+            # ★ 后台任务的活动必须实时可见（2026-09-19"又停了"：后台跑 8 分钟 UI 纹丝
+            #   不动、任务列表冻结、通知零条——bemit 原来只攒 bg_buf（仅收尾判产出用），
+            #   运行期间前端零感知，用户必然以为卡死）。现在把用户可感知的事件实时
+            #   广播到通知流（浏览器常开的 /api/notifications，notify_all 扇出）：
+            #     notice      → 进度/审查/续写/限流提醒（前端 toast）
+            #     todo_update → 任务面板实时刷新
+            #     tool        → 状态栏显示当前工具（剥离 output/input 大载荷）
+            #     error       → 失败必须立刻吭声
+            #   text/thinking/tool_calls 不转发：量大且通知流只放摘要级信息；
+            #   事件带 background/conversation_id/task_id，前端据此区分与归属。
+            _t = ev.get("type")
+            if _t in ("notice", "todo_update", "error", "tool"):
+                try:
+                    fwd = {"type": _t, "background": True,
+                           "conversation_id": conv["id"], "task_id": task_id}
+                    if _t == "notice":
+                        fwd["text"] = ev.get("text", "")
+                    elif _t == "todo_update":
+                        fwd["todos"] = ev.get("todos") or []
+                    elif _t == "tool":
+                        fwd.update({"name": ev.get("name"), "status": ev.get("status"),
+                                    "input": ev.get("input") or {},
+                                    "tool_id": ev.get("tool_id")})
+                    elif _t == "error":
+                        fwd["message"] = ev.get("message", "")
+                    notify_all(fwd)
+                except Exception:
+                    pass  # 转发失败绝不影响任务本身
             with _LOCK:
                 # 后台任务可能跑很久，事件无上限地攒着会持续增长直到 OOM。
                 # 只保留最近 N 条（bg_buf 仅用于收尾时判定是否有产出）。

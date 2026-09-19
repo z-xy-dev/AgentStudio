@@ -8,15 +8,54 @@ function connectNotifications() {
       try {
         const ev = JSON.parse(e.data);
         if (ev && ev.type === 'background_done') handleBackgroundDone(ev);
+        // ★ 后台任务实时活动（服务端 bemit 转发，2026-09-19）：notice/todo_update/
+        //   tool/error 带着运行期间就推过来，用户不再盯着冻结界面猜"是不是停了"。
+        else if (ev && ev.background) handleBackgroundEvent(ev);
       } catch (_) { /* ignore malformed */ }
     };
     es.onerror = () => { /* 浏览器会自动重连，无需处理 */ };
   } catch (_) { /* EventSource 不可用时静默降级 */ }
 }
 
+// 后台任务的实时事件：只做轻量呈现（toast / 状态栏 / 任务面板），
+// 绝不碰 chat 流的状态（state.streaming/activeMsg 是前台 SSE 的领地）。
+function handleBackgroundEvent(ev) {
+  // 不是当前会话的后台任务：只弹 notice 摘要，不动本地状态栏/任务列表
+  const isCurrent = !ev.conversation_id || ev.conversation_id === state.convId;
+  switch (ev.type) {
+    case 'notice':
+      if (ev.text) {
+        const warn = /限流|429|余额|错误|失败|不可用/.test(ev.text);
+        showToast((warn ? '⚠️ ' : '🚀 ') + ev.text, warn ? 'warn' : 'info');
+      }
+      break;
+    case 'todo_update':
+      // 任务面板实时刷新——后台跑多久，进度条就动多久（0/5 冻结问题的直接解药）
+      if (isCurrent && Array.isArray(ev.todos)) {
+        state.todos = ev.todos;
+        renderTodos();
+      }
+      break;
+    case 'tool':
+      if (!isCurrent) break;
+      if (ev.status === 'running') {
+        setStatus('🚀 ' + formatToolStatus(ev), 'tool');
+      } else if (ev.status === 'done') {
+        setStatus('🚀 后台运行中…（可继续聊天）', 'thinking');
+      }
+      break;
+    case 'error':
+      showToast('❌ 后台任务出错：' + String(ev.message || '').slice(0, 120), 'error');
+      break;
+  }
+}
+
 function handleBackgroundDone(ev) {
   try { startDoneBlink('✅'); } catch (_) {}
   try { playDoneBeep(false); } catch (_) {}
+  // ★ 任务已结束：清掉 handleBackgroundEvent 留下的"🚀 后台运行中…"状态，
+  //   否则状态栏永远显示在跑（冻结感的另一半来源）。
+  try { if (!state.streaming) setStatus('✅ 后台任务已完成', 'done'); } catch (_) {}
   const sum = (ev.summary || '').trim();
   const fromPhone = ev.via === 'wechat';
   // 来源标签：手机侧跑完的要说清"是手机上那条"，否则用户不知道这条通知指哪来的
