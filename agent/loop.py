@@ -26,7 +26,9 @@ def _log(msg):
 def _lint_file(filepath):
     """Lint a single file, return list of error dicts or empty list if clean.
 
-    Supports Python (py_compile), JS/TS (node --check), JSON (json.load).
+    Supports Python (py_compile), plain JS (.js/.mjs via node --check),
+    JSON (json.load). TS/JSX (.ts/.tsx/.jsx) are SKIPPED on purpose —
+    see the comment in the branch below (node --check misreports them).
     Returns [{"line": int, "message": str, "severity": "error"}, ...]
     """
     if not os.path.isfile(filepath):
@@ -44,7 +46,18 @@ def _lint_file(filepath):
                 for line in r.stderr.split('\n'):
                     if 'Error' in line or 'error' in line:
                         errors.append({"line": 0, "message": line.strip(), "severity": "error"})
-        elif ext in ('.js', '.ts', '.tsx', '.jsx', '.mjs'):
+        elif ext in ('.ts', '.tsx', '.jsx'):
+            # ★ 2026-09-19 真实误报缺陷：node --check 不认识 JSX/TS 语法——
+            #   实测（node v22.22.2）：.tsx **恒报** ERR_UNKNOWN_FILE_EXTENSION
+            #   （rc=1，无论代码对错）；.ts 恰好能过（22 原生 type-stripping），
+            #   但该行为随 node 版本漂移，不可依赖。
+            #   误报的代价极大：每次写完前端文件都会 emit"检测到 N 个语法错误，
+            #   AI 将尝试自动修复"→ 模型被注入的 [LINT ERROR] 带去修一个
+            #   不存在的错误 → 结账复检仍误报 → 用户看到"❌ 自动修复未成功"
+            #   的假警报（AgentLearn 会话实翻车，用户："还是没和我说干了什么"）。
+            #   语法验证交给项目自己的 tsc / vite build 流程——宁可跳过，不可误报。
+            return []
+        elif ext in ('.js', '.mjs'):
             try:
                 r = subprocess.run(
                     ["node", "--check", filepath],
@@ -52,7 +65,12 @@ def _lint_file(filepath):
                     encoding="utf-8", errors="replace",
                 )
                 if r.returncode != 0 and r.stderr:
-                    errors.append({"line": 0, "message": r.stderr.strip()[:500], "severity": "error"})
+                    # 报错首行常是 "node:internal/..." 堆栈，对用户没意义；
+                    # 取第一条人类可读的错误行（如 SyntaxError 描述）。
+                    lines = [l.strip() for l in r.stderr.strip().splitlines() if l.strip()]
+                    msg = next((l for l in lines if not l.startswith('node:internal')),
+                               lines[0] if lines else r.stderr.strip())
+                    errors.append({"line": 0, "message": msg[:500], "severity": "error"})
             except Exception:
                 pass
         elif ext == '.json':
