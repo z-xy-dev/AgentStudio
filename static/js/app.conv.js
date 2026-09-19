@@ -255,6 +255,15 @@ async function loadConversation(id) {
       if (m.role === 'assistant' && m.files) {
         Object.values(m.files).forEach(f => { if (f.status === 'running') f.status = 'done'; });
       }
+      // ★ 复原落盘的 notice（自动代码审查报告 / lint 结果 / 限流提示…）。
+      //   后端存的是 notices（不带下划线，避免下划线字段被序列化层过滤掉），
+      //   前端渲染读的是 _notices —— 这里做一次映射。
+      //   以前这些提示只活在内存里，刷新就没了，事后完全查不到"到底审了什么、
+      //   有没有问题"，用户只能干着急。
+      if (m.role === 'assistant' && (!m._notices || !m._notices.length) &&
+          m.notices && m.notices.length) {
+        m._notices = m.notices.slice();
+      }
       return m;
     });
     // ★ 从落盘的 tool_calls + role:'tool' 结果复原工具卡片与文件卡片，

@@ -1100,6 +1100,31 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     #   现在记下这些文件，任务结束前统一复检并如实回报。
     #   值为"最后一次看到的错误条数"，用于区分"变好了"和"变更糟了"。
     _lint_pending = {}
+    # ── 本轮所有面向用户的 notice 正文（按发出顺序）──
+    #   ★ 为什么要在后端留存一份（2026-09-19 修的真实缺陷）：
+    #   以前 notice 只作为 SSE 事件发给前端、由前端塞进 m._notices 数组，
+    #   而那个数组**从不落盘**（实测会话文件 187 条 assistant 消息，含
+    #   _notices 字段的 = 0 条）。后果是：自动代码审查报告、lint 警告、
+    #   限流提示……**刷新页面就全没了**，回头再打开这个对话查不到任何痕迹。
+    #   用户原话："我要的是你要把审查结果也告诉我啊，不然我怎么知道什么情况呢"
+    #   —— 只在"当时"闪一下不算告诉。这里收一份，随会话一起落盘。
+    _turn_notices = []
+    # ★ 把 emit 包一层：所有 notice 都留一份到 _turn_notices。
+    #   为什么在**入口**包而不是在每个 emit 点手动记：
+    #   本项目 notice 的发出点有几十处（限流/成本/审查/lint/计划/余额…），
+    #   逐个去加既容易漏、又会随着将来新增而悄悄失效。
+    #   包一次，天然覆盖全部（含子模块通过 emit 参数发出来的那些）。
+    _emit_raw = emit
+
+    def emit(ev, _raw=_emit_raw, _sink=_turn_notices):  # noqa: F811
+        try:
+            if isinstance(ev, dict) and ev.get("type") == "notice":
+                _t = str(ev.get("text") or "").strip()
+                if _t:
+                    _sink.append(_t)
+        except Exception:
+            pass
+        return _raw(ev)
     # 本轮"活跃"文件（编辑过 + 最近读过），按最近使用排序。
     # 上下文压缩时优先保护它们的工具输出，避免模型看不到自己刚写的代码。
     _active_files = []
@@ -1148,6 +1173,36 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         cap = int(agent_cfg.get("active_files_max", 12) or 12)
         while len(_active_files) > cap:
             _active_files.pop(0)
+
+    def _stash_notices(produced):
+        """把本轮收集的 notice 正文挂到**最后一条 assistant 消息**上，随会话落盘。
+
+        ★ 为什么要这么做（2026-09-19 修的真实缺陷）：
+          前端收到 notice 只塞进内存里的 m._notices，从不落盘 —— 实测会话文件
+          187 条 assistant 消息，含 _notices 的 **0 条**。于是自动代码审查报告、
+          lint 警告、限流提示……**刷新即消失**，事后完全查不到。
+          用户原话："我要的是你要把审查结果也告诉我啊，不然我怎么知道什么情况呢"
+
+        挂最后一条 assistant 是因为：前端渲染时本来就按消息渲染气泡，
+          挂在承载本轮结论的那条上，重新打开对话就能连结论带提示一起看到。
+          没有任何 notice 时**不写字段**（避免给所有历史消息加噪音）。
+        """
+        try:
+            if not _turn_notices:
+                return produced
+            for m in reversed(produced or []):
+                if isinstance(m, dict) and m.get("role") == "assistant":
+                    # 去重：同一句重复发（如多轮都撞成本上限）只留一份
+                    seen, uniq = set(), []
+                    for t in _turn_notices:
+                        if t not in seen:
+                            seen.add(t)
+                            uniq.append(t)
+                    m["notices"] = uniq
+                    break
+        except Exception as e:
+            _log(f"[notice 落盘] 失败（不影响主流程）: {e}")
+        return produced
 
     def _emit_done(text):
         """统一收口：先报本轮用量，再发 done，保证每条回复都能看到成本。"""
@@ -1462,7 +1517,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             if trace:
                 trace.set_status("aborted")
             emit({"type": "aborted"})
-            return produced
+            return _stash_notices(produced)
         msgs = _sanitize(messages, images_to_model)
         text_buf = []
         tool_calls = None
@@ -1500,7 +1555,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 emit({"type": "error", "message": ev["message"]})
                 if trace:
                     trace.set_status("error")
-                return produced
+                return _stash_notices(produced)
             elif ev["type"] == "usage":
                 _u = ev.get("usage", {}) or {}
                 turn_usage["prompt"] += int(_u.get("prompt_tokens", 0) or 0)
@@ -1579,7 +1634,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 else:
                     produced.append({"role": "assistant", "content": summary})
                 _emit_done(summary)
-                return produced
+                return _stash_notices(produced)
             else:
                 # 默认「问用户是否继续」，而不是直接硬停。
                 # 硬停的问题：长任务被截断、用户还得手动发「继续」，而大上下文任务
@@ -1627,7 +1682,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     else:
                         produced.append({"role": "assistant", "content": summary})
                     _emit_done(summary)
-                    return produced
+                    return _stash_notices(produced)
         if (_cost_cap_effective > 0 and not _cost_warned
                 and _run_cost_cny >= _cost_cap_effective * 0.8):
             _cost_warned = True
@@ -1661,7 +1716,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 else:
                     produced.append({"role": "assistant", "content": _bsum})
                 _emit_done(_bsum)
-                return produced
+                return _stash_notices(produced)
         if stream_aborted:
             # 立即释放底层 HTTP 连接，避免后端继续空跑
             try:
@@ -1676,7 +1731,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             if trace:
                 trace.set_status("aborted")
             emit({"type": "aborted"})
-            return produced
+            return _stash_notices(produced)
         assistant_content = "".join(text_buf)
         if got_tool and tool_calls:
             # ★ 叙述切分标记：这一轮说的话到此为止，紧接着要执行下面这些工具。
@@ -2212,7 +2267,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 except Exception as e:
                     _log(f"lint 复检失败（不影响主流程）: {e}")
                 _emit_done(assistant_content)
-            return produced
+            return _stash_notices(produced)
     _log(f"达到最大轮次 {max_turns}，结束循环")
     # ★ 自动标记未完成任务为中断状态，让用户看到哪些没做完
     try:
@@ -2249,7 +2304,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     if len(produced) > 0 and turn_finish_reason == "length":
         emit({"type": "notice", "text": "⚠️ 回答已达到输出长度上限，内容可能被截断。你可以发送「继续」让 AI 接着说。"})
     _emit_done(final_text)
-    return produced
+    return _stash_notices(produced)
 
 
 def _run_hooks(hooks, project_dir, emit, ctx):
