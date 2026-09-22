@@ -7033,3 +7033,32 @@ kbd {
 /* 网页预览面板（iframe 渲染本地 dev server；内置浏览器已移除） */
 #pvWebWrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 #pvWebWrap[hidden] { display: none; }
+
+/* ── 断点续跑：上次没跑完的任务（2026-09-22）──
+   长任务被中断后把"做到哪了"摆出来，给继续/放弃两个选择。
+   注意显式声明 white-space: normal —— 旁边气泡是 pre-wrap，
+   不重置的话多行模板会被渲染成一堆空行。 */
+.interrupted-card {
+  margin: 10px 0 0;
+  padding: 12px 14px;
+  border: 1px solid rgba(217,145,0,0.35);
+  border-left: 4px solid #d99100;
+  border-radius: 10px;
+  background: rgba(255,250,240,0.9);
+  white-space: normal;
+}
+.interrupted-card .ic-head {
+  font-size: 13px; font-weight: 600; color: #8a5a00; margin-bottom: 6px;
+}
+.interrupted-card .ic-body {
+  font-size: 12px; line-height: 1.7; color: #6b4c00; white-space: normal;
+}
+.interrupted-card .ic-actions { margin-top: 10px; display: flex; gap: 8px; }
+.interrupted-card .ic-btn {
+  font-size: 12px; padding: 5px 14px; border-radius: 6px;
+  cursor: pointer; border: 1px solid transparent; font-family: inherit;
+}
+.interrupted-card .ic-go { background: #d99100; color: #fff; border-color: #d99100; }
+.interrupted-card .ic-go:hover { background: #c07f00; }
+.interrupted-card .ic-no { background: #fff; color: #6b4c00; border-color: #e0cba0; }
+.interrupted-card .ic-no:hover { background: rgba(127,127,127,0.08); }

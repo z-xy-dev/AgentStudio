@@ -26,6 +26,7 @@ import agent.billing as billing
 import agent.usage_store as usage_store
 import agent.providers as providers
 import agent.harness as harness
+import agent.runstate as runstate
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -1121,6 +1122,12 @@ def chat_agent():
     # turn_id 会随 conv_created 事件下发，前端停止时带回，只停自己这一轮。
     turn_id = uuid.uuid4().hex
     _register_turn(conv["id"], turn_id)
+    # 长任务运行态：立刻落盘。这样即使这一轮跑到一半服务没了（崩溃 / 宿主回收
+    # 进程），下次启动也能告诉用户"有个任务没跑完、做到哪了"，而不是一片空白。
+    runstate.start(conv["id"], turn_id,
+                   user_text=str(new_user.get("content") or ""),
+                   project_dir=project_dir,
+                   model_id=str(config.get("active_model_id") or ""))
     history = conv.get("messages", [])
     q = queue.Queue()
     # 让前端尽早拿到会话 id，便于立即停止（新建会话的第一条也能立刻 abort）
@@ -1141,6 +1148,37 @@ def chat_agent():
                 )
             except Exception:
                 pass
+        # ── 长任务运行态：从事件流里捡进度 ──
+        # 刻意放在 server 侧而不是 loop.py 里：loop 一行都不用改，回归面最小。
+        try:
+            _ty = ev.get("type")
+            if _ty == "tool":
+                _nm = str(ev.get("name") or "")
+                _inp = ev.get("input")
+                _hint = ""
+                if isinstance(_inp, dict):
+                    for _k in ("path", "file_path", "command", "query", "pattern"):
+                        if _inp.get(_k):
+                            _hint = str(_inp[_k])[:120]
+                            break
+                runstate.update(turn_id,
+                                last_action=(("%s %s" % (_nm, _hint)).strip() if _hint else _nm),
+                                bump=1)
+            elif _ty == "text":
+                runstate.update(turn_id, last_text=str(ev.get("text") or ""), bump=1)
+            elif _ty == "done":
+                runstate.update(turn_id, last_text=str(ev.get("text") or ""), force=True)
+                runstate.finish(turn_id, runstate.STATUS_DONE)
+            elif _ty == "aborted":
+                runstate.finish(turn_id, runstate.STATUS_ABORTED, "用户中止")
+            elif _ty == "error":
+                runstate.update(turn_id,
+                                last_text=str(ev.get("message") or ""), force=True)
+                runstate.finish(turn_id, runstate.STATUS_ERROR,
+                                str(ev.get("message") or "")[:200])
+        except Exception:
+            # 运行态只是"事后查断点"的辅助信息，绝不能因为它把主流程搞挂
+            pass
         q.put(ev)
 
     # 直生图标记：前端生图按钮设为 true，绕过主模型直接调 Wanx
@@ -1746,6 +1784,13 @@ def chat_agent():
         try:
             worker()
         finally:
+            # 兜底收尾：正常路径会先 finish(done/aborted/error)，这里 finish 会
+            # 发现记录已被取走而直接返回；只有"异常退出、没人显式收尾"时才生效，
+            # 避免留下一条永远 running 的幽灵记录。
+            try:
+                runstate.finish(turn_id, runstate.STATUS_ERROR, "worker 异常结束")
+            except Exception:
+                pass
             leftover = _unregister_turn(conv["id"], turn_id)
             if leftover:
                 # ★ 插话晚到竞态：POST /api/inject 时 turn 还在登记里（POST 成功），
@@ -1900,6 +1945,56 @@ def api_inject():
         INJECT.setdefault(tid, []).append(text)
         _log(f"[插话] conv={cid} turn={tid} 已入信箱（{len(text)} 字，待注入 {len(INJECT[tid])} 条）")
     return jsonify({"ok": True, "turn_id": tid})
+
+def _find_interrupted_run(turn_id, conv_id=""):
+    for r in runstate.list_interrupted(conv_id=conv_id or None, limit=200):
+        if str(r.get("turn_id")) == str(turn_id):
+            return r
+    return None
+
+
+@app.route("/api/runs/interrupted", methods=["GET"])
+def api_runs_interrupted():
+    """列出被中断的长任务，供前端弹「继续」卡片。"""
+    cid = request.args.get("conv_id") or ""
+    try:
+        items = runstate.list_interrupted(conv_id=cid or None)
+    except Exception as e:
+        return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+    return jsonify({"runs": items, "count": len(items)})
+
+
+@app.route("/api/runs/<turn_id>/resume", methods=["POST"])
+def api_runs_resume(turn_id):
+    """把断点翻译成一条「继续」指令文本，交回前端发送。
+
+    刻意不在这里自动开新一轮：中断时的上下文未必可信（半截工具输出、未落盘的
+    diff、做到一半的编辑），让机器自己接着跑容易在错误前提上狂奔。这里只负责
+    把"做到哪了"摆清楚，按不按下发送键由用户决定。
+    """
+    body = request.json or {}
+    cid = body.get("conversation_id") or request.args.get("conv_id") or ""
+    rec = _find_interrupted_run(turn_id, cid)
+    if not rec:
+        return jsonify({"error": "找不到这条未完成的任务（可能已被清理或已恢复）"}), 404
+    return jsonify({
+        "ok": True,
+        "conversation_id": rec.get("conv_id", ""),
+        "turn_id": str(turn_id),
+        "resume_text": runstate.build_resume_prompt(rec),
+        "run": rec,
+    })
+
+
+@app.route("/api/runs/<turn_id>/discard", methods=["POST"])
+def api_runs_discard(turn_id):
+    """用户选择「放弃」：删掉记录，不再提示。"""
+    try:
+        ok = runstate.discard(turn_id)
+    except Exception as e:
+        return jsonify({"error": f"{type(e).__name__}: {e}"}), 500
+    return jsonify({"ok": bool(ok)})
+
 
 @app.route("/api/notifications")
 def api_notifications():
@@ -4117,6 +4212,16 @@ def api_wechat_config():
 
 if __name__ == "__main__":
     init_wechat_bridge()
+    # ── 启动即扫描：上一进程留下的 running 记录一律算被中断 ──
+    # 少了这一步，用户永远看不到"上次有个任务没跑完"——那些进度就真的白丢了。
+    # 失败只打印不中断：运行态是辅助信息，不能因为它挡住服务启动。
+    try:
+        _orphans = runstate.scan_interrupted(mark=True)
+        if _orphans:
+            print("[runstate] 上次有 %d 个任务没跑完，已标记为 interrupted" % len(_orphans))
+        runstate.prune()
+    except Exception as _e:
+        print("[runstate] 启动扫描失败（不影响服务）: %s" % _e)
     host = config.get("server", {}).get("host", "127.0.0.1")
     port = int(config.get("server", {}).get("port", 8999))
     app.run(host=host, port=port, threaded=True, debug=False)

@@ -316,12 +316,107 @@ async function loadConversation(id) {
     if (ind) ind.hidden = true;
     renderAll();
     refreshConvList();
+    checkInterruptedRuns(id);
   } catch (e) {
     // 修复: 添加错误处理
     console.error('加载会话失败:', e);
     showToast('加载会话失败: ' + (e.message || e), 'error');
   }
 }
+// ===================== 断点续跑：上次没跑完的任务 =====================
+// 长任务被中断（服务重启 / 崩溃 / 进程被回收）后，后端会在 data/runs 里留下
+// 一条 interrupted 记录。这里把它摆到用户面前：告诉用户做到哪了，给「继续」
+// 和「放弃」两个选择。
+//
+// ★ 刻意不做自动续跑：中断时的上下文未必可信（半截工具输出、没落盘的 diff、
+//   做到一半的编辑），让机器自己接着跑容易在错误前提上狂奔。后端只负责把
+//   断点说明准备好，按不按下发送键由用户决定。
+function _icEscape(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function removeInterruptedCard() {
+  const old = document.getElementById('interruptedRunCard');
+  if (old && old.parentNode) old.parentNode.removeChild(old);
+}
+
+async function checkInterruptedRuns(convId) {
+  try {
+    removeInterruptedCard();
+    if (!convId) return;
+    const r = await fetch('/api/runs/interrupted?conv_id=' + encodeURIComponent(convId));
+    if (!r.ok) return;
+    const d = await r.json();
+    if (!d.count || !d.runs || !d.runs.length) return;
+    showInterruptedCard(d.runs[0]);
+  } catch (e) {
+    // 查不到就算了：这是辅助信息，绝不能因为它把会话加载搞挂
+    console.warn('[runstate] 查询未完成任务失败:', e);
+  }
+}
+
+function showInterruptedCard(run) {
+  removeInterruptedCard();
+  const box = document.createElement('div');
+  box.id = 'interruptedRunCard';
+  box.className = 'interrupted-card';
+  const when = run.updated_at
+    ? new Date(run.updated_at * 1000).toLocaleString() : '未知';
+  const act = run.last_action ? _icEscape(run.last_action) : '（没有记录到最后一步）';
+  box.innerHTML =
+    '<div class="ic-head">⚠️ 上次有个任务没跑完</div>' +
+    '<div class="ic-body">中断时间：' + _icEscape(when) +
+    '　已执行动作：' + (run.events || 0) + ' 个<br>' +
+    '最后一步：' + act + '<br>' +
+    '原因：' + _icEscape(run.reason || '未知') + '</div>' +
+    '<div class="ic-actions">' +
+    '<button class="ic-btn ic-go" id="icResume">继续</button>' +
+    '<button class="ic-btn ic-no" id="icDiscard">放弃</button>' +
+    '</div>';
+  // 插在消息容器**外面**，避免干扰 renderAll 的行复用逻辑
+  const msgs = document.getElementById('messages');
+  const host = msgs && msgs.parentNode;
+  if (host) host.insertBefore(box, msgs);
+  else document.body.appendChild(box);
+  const go = document.getElementById('icResume');
+  const no = document.getElementById('icDiscard');
+  if (go) go.onclick = function () { resumeInterruptedRun(run.turn_id); };
+  if (no) no.onclick = function () { discardInterruptedRun(run.turn_id); };
+}
+
+async function resumeInterruptedRun(turnId) {
+  try {
+    const r = await fetch('/api/runs/' + encodeURIComponent(turnId) + '/resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation_id: state.convId })
+    });
+    const d = await r.json().catch(function () { return {}; });
+    if (!r.ok) {
+      showToast('恢复失败：' + (d.error || r.status), 'error');
+      return;
+    }
+    removeInterruptedCard();
+    const input = document.getElementById('input');
+    if (input) input.value = d.resume_text || '';
+    // 走正常发送流程：用户看得见要发什么，也还能改
+    if (typeof sendMessage === 'function') sendMessage();
+  } catch (e) {
+    showToast('恢复失败：' + (e.message || e), 'error');
+  }
+}
+
+async function discardInterruptedRun(turnId) {
+  try {
+    await fetch('/api/runs/' + encodeURIComponent(turnId) + '/discard', { method: 'POST' });
+    removeInterruptedCard();
+    showToast('已放弃这个未完成的任务', 'ok');
+  } catch (e) {
+    showToast('放弃失败：' + (e.message || e), 'error');
+  }
+}
+
 // ===================== 确认弹窗 =====================
 function showConfirm(title, text, onOk, okLabel) {
   el.confirmTitle.textContent = title;
@@ -361,6 +456,7 @@ function newChat() {
   state.activeBubble = null;
   state.messages = [];
   state.convId = '';
+  removeInterruptedCard();   // 换到新会话，上一条未完成任务卡片不再适用
   state._streamEnded = false;
   _userScrolledUp = false;
   resetCtxUsage();   // 新会话：上下文占用指示归零重算
