@@ -1117,6 +1117,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     turn_usage = {"prompt": 0, "completion": 0, "cache_hit": 0}
     # 本轮被 AI 修改过的文件（用于结束时的自动代码审查）
     _turn_edited_files = set()
+    # ── 本轮跑过测试吗（2026-09-23）──
+    #   用于结束时提醒"改了源码但从没验证过"。注意 **exec_cmd 自己跑的测试
+    #   不算**：那种跑法不会被识别成测试，也就无法据此判定结论可靠。
+    #   只认 RunTests —— 它的返回里明确写着结果是失败还是通过，口径统一。
+    _tests_ran = False
     # ── 本轮写完后 lint 没过、已向用户许诺"AI 将尝试自动修复"的文件 ──
     #   ★ 为什么必须记下来（2026-09-19 修的真实缺陷）：
     #   以前 emit 完那句"⚠️ xx 检测到 N 个语法错误，AI 将尝试自动修复"就**没有下文**了——
@@ -1360,6 +1365,39 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             _log(f"[lint 复检] 文件已不存在，跳过：{gone}")
         _log(f"[lint 复检] 修复={len(fixed)} 仍有={len(still)} 变糟={len(worse)} 消失={len(gone)}")
 
+    def _verify_tests_ran():
+        """本轮改了源码却从没跑过一次测试时，如实说清"结论未经验证"。
+
+        ★ 补的是长项目里最隐蔽的一类问题（2026-09-23）：agent 改完代码直接
+          宣布"完成"，用户以为验证过了。语法没问题**不等于**逻辑正确 ——
+          lint 只能证明能解析，证明不了行为没坏。
+
+        刻意**不自动跑**（不做"无授权副作用"）：测试可能很慢、可能有副作用、
+          可能本来就在红。这里只把事实摆出来，跑不跑由模型/用户决定。
+        与项目既有的"出错必须吭声"一致：不假装做了没做的事。
+        """
+        nonlocal _tests_ran
+        try:
+            if _tests_ran or not _turn_edited_files:
+                return
+            # 只有真源码才算：只看文档/配置的改动不该催测试
+            code_exts = (".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+                         ".java", ".go", ".rs", ".rb", ".php", ".cs", ".c",
+                         ".cc", ".cpp", ".h", ".hpp", ".kt", ".swift", ".scala",
+                         ".vue", ".svelte", ".sql", ".sh")
+            src = sorted(f for f in _turn_edited_files
+                         if f and str(f).lower().endswith(code_exts))
+            if not src:
+                return
+            shown = "、".join(src[:8])
+            more = f" 等 {len(src)} 个" if len(src) > 8 else ""
+            emit({"type": "notice", "text":
+                  f"⚠️ 本轮修改了源码（{shown}{more}），但**从未运行过测试**。\n"
+                  "上面的结论按语法检查通过来算，行为正确性未经验证。"
+                  "如果项目有测试，建议调用 RunTests 跑一遍再下结论。"})
+        except Exception as e:
+            _log(f"[测试复检] 检查失败（不影响主流程）: {e}")
+
     # 初始化 checkpoint 和 staging 管理器（失败则跳过，不影响主流程）
     cp_mgr = None
     staging_mgr = None
@@ -1483,8 +1521,17 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     except Exception:
         _hist_cap = 0
     _hist_thresh_eff = threshold if _hist_cap <= 0 else min(threshold, _hist_cap)
-    flat = " ".join(str(m.get("content", "")) for m in hist)
-    if _est_tokens(flat) > _hist_thresh_eff and len(hist) > 8:
+    # ★ 判据必须和模型"真正看到的东西"同口径（2026-09-23 修）：
+    #   旧实现是 _est_tokens(" ".join(m["content"]))，**完全漏掉 tool_calls**。
+    #   而 assistant 消息的 content 常常只有"好的"两个字，真正的编辑内容全在
+    #   tool_calls[].function.arguments 里 —— 实测 40 轮编辑类调用：
+    #   判据只算出 90 token，模型那边实际是 24680 token（差 274 倍）。
+    #   后果：历史明明早该压缩却永远不触发，一路膨胀到模型窗口上限才报错，
+    #   中间还白烧大量输入 token（输入按量计费，这部分钱是纯浪费）。
+    #   改用 _messages_tokens —— 它本来就带 tool_calls 口径，且是 _context_tokens
+    #   的同一来源，避免"两套口径打架"。
+    _hist_tokens = _messages_tokens(hist)
+    if _hist_tokens > _hist_thresh_eff and len(hist) > 8:
         # Split: summarize older messages, keep recent in full
         keep_count = min(10, len(hist))
         old_msgs = hist[:-keep_count]
@@ -2155,6 +2202,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                             emit({"type": "notice",
                                   "text": f"⚠️ 工具 {name} 执行出错：{_friendly_error(te)}。已把错误交给 AI，它会尝试换一种方法。"})
 
+                    # ── 记录"本轮跑过测试"（2026-09-23）──
+                    #   放在所有分支汇合之后：prefetched（预取）与异常兜底两条
+                    #   路径都会经过这里，漏掉任意一条都会误报"从没跑过测试"。
+                    #   非 local 绑定：上面的闭包 _verify_tests_ran 要读到它。
+                    if name == "RunTests":
+                        _tests_ran = True
+
                     # ---- 记录活跃文件（编辑 / 读取都算，供上下文压缩保护）----
                     if name not in ("Bash", "WebSearch", "WebFetch", "ImageGen", "TodoWrite"):
                         for _k in ("path", "file"):
@@ -2383,6 +2437,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     _verify_lint_fix()
                 except Exception as e:
                     _log(f"lint 复检失败（不影响主流程）: {e}")
+                # ── 测试复检：改了源码却没跑过测试时说清"结论未经验证"──
+                try:
+                    _verify_tests_ran()
+                except Exception as e:
+                    _log(f"测试复检失败（不影响主流程）: {e}")
                 _emit_done(assistant_content)
             return _stash_notices(produced)
     _log(f"达到最大轮次 {max_turns}，结束循环")
