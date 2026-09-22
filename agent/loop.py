@@ -13,6 +13,7 @@ from . import context
 from . import providers
 from . import memory as mem
 from . import harness
+from . import compaction
 from .checkpoint import CheckpointManager
 from .diff_engine import StagingManager
 
@@ -822,7 +823,8 @@ def drop_old_tool_outputs(messages, keep_recent=8, protected_ids=None):
 
 def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                            compress_fn=None, abort_check=None, active_files=None,
-                           overhead=0, budget=None, config=None):
+                           overhead=0, budget=None, config=None,
+                           compress_project_dir="", compress_conv_id=""):
     """按预算逐级压缩上下文。返回 (最终估算token数, 采取的动作描述)。
 
     active_files: 当前正在编辑/阅读的文件。与这些文件相关的工具输出会被
@@ -896,7 +898,15 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
             body = messages[1:] if head else list(messages)
             if len(body) > keep + 2:
                 old = body[:-keep]
-                summary = compress_fn(old, prov_cfg, 4096, emit, abort_check)
+                # 把 project_dir / conv_id 一并传下去 —— 压缩前要归档完整原文，
+                # 否则第 3 级压缩（最容易丢信息、也最不可逆的那一级）没有归档。
+                # 老签名不接受这两个参数时退回直接调用，避免破坏测试桩。
+                try:
+                    summary = compress_fn(old, prov_cfg, 4096, emit, abort_check,
+                                          project_dir=compress_project_dir,
+                                          conv_id=compress_conv_id)
+                except TypeError:
+                    summary = compress_fn(old, prov_cfg, 4096, emit, abort_check)
                 if summary:
                     new_msgs = ([head] if head else []) + [
                         {"role": "system", "content": f"[前序对话摘要]\n{summary}"}
@@ -951,42 +961,68 @@ def _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check):
     return "".join(summary_buf)
 
 
-def _compress_history(old_messages, prov_cfg, max_tokens, emit, abort_check):
-    """Compress older conversation history into a concise summary using LLM.
+def _compress_history(old_messages, prov_cfg, max_tokens, emit, abort_check,
+                      project_dir="", conv_id=""):
+    """把较早的对话历史压缩成一份**信息完整**的摘要（调用 LLM）。
 
-    Replaces the crude 'keep last N' truncation with an LLM-generated summary
-    that preserves key decisions, tool results, and task dependencies.
+    ═══ 2026-09-23 重写：从"丢信息"到"保清单" ═══
+
+    旧实现有两个致命缺陷（证据见 agent/compaction.py 的模块说明）：
+
+      ① transcript 构建时 assistant 只取 `content[:200]`，**完全丢掉
+         tool_calls 的参数**。本机真实会话实测：Write 调用的 content 长度
+         为 0、arguments 长度 18141 —— 压缩器拿到的是「[AI调用工具: Write]」
+         这十几个字，对"写了什么代码"一无所知。压完模型立刻失忆，
+         于是重读文件、重想方案，长任务越跑越贵越乱。
+
+      ② 提示词只说"保留关键信息"，没有定义关键信息是什么。
+         长任务真正致命的是具体清单（改了哪个文件哪个函数、测试报的
+         原始错误、已拍板的决策），这些一旦丢失就会做出前后矛盾的修改。
+
+    现在的做法：
+      · transcript 用 compaction.build_transcript —— 展开工具参数
+      · system 提示词用 compaction.COMPACT_SYSTEM_PROMPT —— 显式列 6 类必留信息
+      · 压缩前把**完整原文**归档到 data/compaction_archive/，并在摘要末尾
+        附上路径。归档不可逆的压缩才有回头路可走。
+
+    归档失败**不阻断**压缩（压不动就会爆窗口，代价更大），但会在摘要里
+    注明"归档失败"—— 默默丢掉历史是最坏的结果。
     """
-    # Build a condensed transcript of old messages
-    transcript = []
-    for m in old_messages:
-        role = m.get("role", "")
-        content = str(m.get("content", "") or "")
-        if role == "tool":
-            # 修复：tool 消息本身没有 tool_calls 字段（那是 assistant 消息的字段），
-            # 应该用 m.get("name", "") 直接获取工具名称。
-            tool_name = m.get("name", "")
-            transcript.append(f"[工具结果: {tool_name}] {content[:300]}")
-        elif role == "assistant":
-            if m.get("tool_calls"):
-                names = [tc.get("function", {}).get("name", "?") for tc in m["tool_calls"]]
-                transcript.append(f"[AI调用工具: {', '.join(names)}] {content[:200]}")
-            else:
-                transcript.append(f"[AI回复] {content[:500]}")
-        elif role == "user":
-            transcript.append(f"[用户] {content[:300]}")
-    transcript_text = "\n".join(transcript)
+    transcript_text = compaction.build_transcript(old_messages)
     if not transcript_text.strip():
         return ""
 
+    # 压缩前归档原文。label 用消息条数，便于在目录里对照规模。
+    archive_note = ""
+    try:
+        ap = compaction.archive_transcript(
+            project_dir, conv_id, old_messages,
+            label="pre-compact",
+            meta={"触发原因": "上下文预算接近上限"},
+        )
+        if ap:
+            rel = compaction.relative_archive_path(project_dir, ap)
+            archive_note = (
+                "\n\n---\n（本次压缩前的完整对话原文已归档：%s\n"
+                "如需回查被压缩掉的细节，可读取该文件。）" % rel)
+        else:
+            archive_note = "\n\n---\n（⚠️ 压缩前归档失败，被压缩的历史已无法回查。）"
+    except Exception:
+        archive_note = "\n\n---\n（⚠️ 压缩前归档失败，被压缩的历史已无法回查。）"
+
     prompt_msgs = [
-        {"role": "system", "content": "你是一个对话历史压缩器。将以下对话历史压缩为简洁的摘要，保留关键信息：用户意图、AI的决策和操作、工具调用结果、重要发现。不要保留冗余细节。摘要用中文，300字以内。"},
-        {"role": "user", "content": f"请压缩以下对话历史：\n\n{transcript_text[:6000]}"},
+        {"role": "system", "content": compaction.COMPACT_SYSTEM_PROMPT},
+        {"role": "user", "content":
+            "以下是需要压缩的对话历史。请按系统提示的要求输出摘要。\n\n"
+            "════════ 对话历史开始 ════════\n%s\n════════ 对话历史结束 ════════"
+            % transcript_text},
     ]
     summary_buf = []
     try:
         # providers.chat 已统一分派 anthropic / openai-compatible
-        stream = providers.chat(prov_cfg, prompt_msgs, tools=None, max_tokens=1024, temperature=0.3)
+        # max_tokens 提到 2048：旧值 1024 在"宁可具体而略长"的要求下会被
+        # 中途截断，摘要断在半句比不摘要更坏。
+        stream = providers.chat(prov_cfg, prompt_msgs, tools=None, max_tokens=2048, temperature=0.3)
         for ev in stream:
             if abort_check and abort_check():
                 break
@@ -996,7 +1032,10 @@ def _compress_history(old_messages, prov_cfg, max_tokens, emit, abort_check):
                 return ""
     except Exception:
         return ""
-    return "".join(summary_buf)
+    out = "".join(summary_buf).strip()
+    if not out:
+        return ""
+    return out + archive_note
 
 
 def _user_message(content, images):
@@ -1536,7 +1575,8 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         keep_count = min(10, len(hist))
         old_msgs = hist[:-keep_count]
         recent = hist[-keep_count:]
-        summary = _compress_history(old_msgs, helper_cfg, max_tokens, emit, abort_check)
+        summary = _compress_history(old_msgs, helper_cfg, max_tokens, emit, abort_check,
+                                    project_dir=project_dir, conv_id=conv_id)
         if summary:
             hist = [{"role": "system", "content": f"[对话历史摘要]\n{summary}"}] + recent
             emit({"type": "notice", "text": f"（较早的 {len(old_msgs)} 条对话已自动压缩为摘要，保留最近 {keep_count} 条）"})
@@ -2346,6 +2386,9 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 messages, agent_cfg, emit,
                 prov_cfg=helper_cfg,
                 compress_fn=_compress_history,
+                # 归档需要知道压的是哪个项目/会话（压缩不可逆，原文必须留）
+                compress_project_dir=project_dir,
+                compress_conv_id=conv_id,
                 abort_check=abort_check,
                 # 活跃文件（最近编辑/读取）的工具输出优先保留
                 active_files=list(_active_files) + list(_turn_edited_files),

@@ -22,11 +22,17 @@ from .helpers import (
     _extract_preview_url,
 )
 def _subagent(project_dir, task, focus_files=None, mode="standard", extra_context="",
-              config=None, emit=None, abort_check=None):
+              config=None, emit=None, abort_check=None, agent=""):
     """SubAgent tool: delegate a sub-task to an independent child agent.
 
     The sub-agent runs a mini agent loop with its own context and tool access.
     It returns a summary of what it accomplished when done.
+
+    agent: 角色名（见 agentdefs）。指定后：
+             · 叠加该角色的系统提示（做法/纪律/输出格式都不一样）
+             · 按角色裁剪工具清单 —— 只读角色**拿不到** Write/Edit/Bash，
+               这是执行层面的边界，不是提示词里的"请你不要"
+             · 可按角色的 model 字段路由到别的模型
     """
     from .registry import (
         execute,
@@ -35,6 +41,7 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     )
     from .. import context as _ctx
     from .. import providers as _prov
+    from .. import agentdefs
 
     focus_files = focus_files or []
 
@@ -49,6 +56,18 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     }
     mc = mode_configs.get(mode, mode_configs["standard"])
 
+    # ── 角色解析 ──
+    # 指定的角色找不到时**不静默降级成通用**：那会让主 Agent 以为"这次是审查员
+    # 做的"，实际是个匿名临时工。明确回告并让主 Agent 决定重试还是换角色。
+    agent_def = None
+    agent_note = ""
+    if agent:
+        agent_def, err = agentdefs.get_agent(project_dir, agent)
+        if agent_def is None:
+            return ("[SubAgent] ⚠️ 无法启动：%s\n"
+                    "（本次**没有**执行任何子任务。请检查角色名，或省略 agent 参数用通用角色。）"
+                    % (err or ("未知角色 %s" % agent)))
+
     # 子 Agent 用独立作用域的任务板：它调 TodoWrite 时写自己那份，
     # 不碰主 Agent 的列表（否则主列表被整个冲掉，见 task._store_for 的注释）。
     # 并行跑多个 SubAgent 时各自 scope 不同，也不会互相踩。
@@ -56,23 +75,16 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
 
     if emit:
         file_info = f"，关注 {len(focus_files)} 个文件" if focus_files else ""
-        emit({"type": "notice", "text": f"🧩 子 Agent 启动（{mc['label']}模式）{file_info}：{task[:60]}..."})
-        emit({"type": "subagent_start", "task": task, "mode": mode})
+        role_info = f" · 角色 {agent_def['name']}" if agent_def else ""
+        emit({"type": "notice", "text": f"🧩 子 Agent 启动（{mc['label']}模式{role_info}）{file_info}：{task[:60]}..."})
+        emit({"type": "subagent_start", "task": task, "mode": mode,
+              "agent": agent_def["name"] if agent_def else ""})
 
     # Build the system prompt for the sub-agent
     sys_prompt_base = _ctx.build_system_prompt(project_dir, config)
-    sub_agent_role = (
-        f"\n\n══════════════════════════════════════════════\n"
-        f"【子 Agent 模式】\n"
-        f"══════════════════════════════════════════════\n\n"
-        f"你是一个子 Agent，正在执行主 Agent 委派给你的子任务。\n"
-        f"你的职责：专注完成以下任务，完成后给出简洁的结果总结。\n"
-        f"工作模式：{mc['label']}（最多 {mc['max_turns']} 轮）\n\n"
-        f"任务描述：\n{task}\n"
-    )
-
-    if extra_context:
-        sub_agent_role += f"\n额外上下文：\n{extra_context}\n"
+    sub_agent_role = agentdefs.build_agent_prompt(
+        agent_def, task, project_dir=project_dir, extra_context=extra_context,
+        mode_label=mc["label"], max_turns=mc["max_turns"])
 
     if focus_files:
         sub_agent_role += f"\n重点关注文件：\n"
@@ -102,8 +114,50 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     system_msg = {"role": "system", "content": sys_prompt_base + sub_agent_role}
 
     # Get tool schemas (built-in + MCP tools)
-    tool_schemas = get_all_tool_schemas(project_dir, config)
+    tool_schemas_all = get_all_tool_schemas(project_dir, config)
+    # ★ 按角色裁剪工具 —— 执行层面的能力边界。
+    #   只读角色（explore / reviewer）拿到的清单里根本没有 Write/Edit/Bash，
+    #   模型即使被任务描述诱导也无从调用。若裁剪后为空则**不启用**裁剪（fail-open）：
+    #   一个写错工具名的角色定义不该让子 Agent 变成哑巴。
+    tool_schemas = agentdefs.apply_tool_scope(tool_schemas_all, agent_def)
+    if agent_def and not tool_schemas:
+        tool_schemas = tool_schemas_all
+        agent_note = "（⚠️ 角色 %s 的工具白名单与该环境不匹配，本次未裁剪）" % agent_def["name"]
+    elif agent_def and len(tool_schemas) < len(tool_schemas_all):
+        agent_note = "（工具范围：%d/%d）" % (len(tool_schemas), len(tool_schemas_all))
+
+    # ★ 子 Agent 的工具名闸门（2026-09-23）。
+    #   主循环早就有一道"模型幻觉出工具名"的闸门（loop.py 里向 toolmod.TOOLS
+    #   要权威清单），但子 Agent 这条路径上**没有** —— 它直接把模型给的
+    #   tc_name 丢给 execute()。在引入角色裁剪之前这只是个"报错很难看"的问题；
+    #   有了裁剪之后它变成**安全漏洞**：explore 角色的清单里没有 Write，
+    #   但只读清单只是"没发给模型"，模型仍可能凭训练记忆幻觉出 Write 并调用，
+    #   而 execute() 是会真写文件的 —— 白名单就被绕过去了。
+    #   这里用**下发的那份清单**作闸门是刻意的：裁剪后的清单就是本次的能力
+    #   边界本身。清单为空（裁剪 fail-open 或环境异常拿不到）时不启用闸门，
+    #   避免把子 Agent 变成哑巴。
+    _allowed_names = set()
+    for _s in tool_schemas or []:
+        _n = (_s.get("function") or {}).get("name") or _s.get("name") or ""
+        if _n:
+            _allowed_names.add(_n)
+    _gate_on = bool(_allowed_names)
+
+    # 模型路由：角色可指定模型；找不到该模型时**回退到当前模型**并如实说明
+    # （不静默回退 —— 用户会以为是按角色配置跑的）
     prov_cfg = (config or {}).get("main") or {}
+    if agent_def and agent_def.get("model"):
+        want = agent_def["model"]
+        models = (config or {}).get("models") or []
+        hit = None
+        for m in models:
+            if str(m.get("id")) == want or str(m.get("name")) == want:
+                hit = m
+                break
+        if hit:
+            prov_cfg = hit
+        else:
+            agent_note += "（⚠️ 角色指定的模型 %r 不存在，本次沿用当前模型）" % want
 
     messages = [system_msg]
     user_msg = {"role": "user", "content": "请开始执行任务。完成后给出最终结果总结。"}
@@ -169,6 +223,25 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
                         "subagent": True,
                         "todo_scope": scope,  # 子 Agent 用自己的任务板
                     }
+
+                    # ★ 闸门：不在本次下发清单里的工具名**一律不执行**。
+                    #   必须在 execute() 之前判 —— 执行完再拒绝等于"已经写进去
+                    #   了才说不行"，副作用无法收回。
+                    #   mcp__ 前缀放行：MCP 工具是用户自己配的、可信的，且名字
+                    #   不稳定，逐个列入角色定义不现实（与 apply_tool_scope 同规则）。
+                    if _gate_on and tc_name not in _allowed_names \
+                            and not str(tc_name).startswith("mcp__"):
+                        result = (
+                            "[工具被拒绝] 不存在的工具 %r —— 你本次可用的工具是：%s。\n"
+                            "请改用其中的工具，或直接在结论里说明你无法完成这一步。"
+                            % (tc_name, "、".join(sorted(_allowed_names)))
+                        )
+                        tool_results.append({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": result,
+                        })
+                        continue
 
                     result, _ = execute(tc_name, tc_args, tool_ctx)
 
@@ -237,9 +310,10 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     if emit:
         emit({"type": "subagent_end", "turns": turn, "status": "completed" if turn < max_turns else "max_turns"})
 
+    role_head = f" · 角色 {agent_def['name']}" if agent_def else ""
     # Return formatted result
     return (
-        f"[SubAgent] 子任务完成（{mc['label']}模式 · {turn}/{max_turns} 轮）\n\n"
+        f"[SubAgent] 子任务完成（{mc['label']}模式{role_head} · {turn}/{max_turns} 轮）{agent_note}\n\n"
         f"📋 任务：{task[:80]}{'...' if len(task) > 80 else ''}\n\n"
         f"📝 结果：\n{final_output}{todo_note}"
     )

@@ -68,9 +68,13 @@ def _extract(name, stop_marker):
 
 
 LINT_SRC = _extract("_lint_file", "def _est_tokens")
-# _verify_lint_fix 是 run_agent 内部的闭包（缩进 4 空格），
-# 它后面紧跟的锚点是 checkpoint 初始化的那句
-V_SRC = _extract("_verify_lint_fix", "cp_mgr = None")
+# _verify_lint_fix 是 run_agent 内部的闭包（缩进 4 空格）。
+# ★ 停止锚点必须是「紧随其后的那个 def」，不能是更后面的普通语句：
+#   2026-09-23 在此之后插入了 `def _verify_tests_ran` 闭包，它内部有
+#   `nonlocal _tests_ran` —— 若把它一起提取到模块级命名空间里编译，
+#   会直接 SyntaxError（模块级没有可绑定的 nonlocal 目标）。
+#   锚点写成下一个 def，提取范围就精确到这一个函数。
+V_SRC = _extract("_verify_lint_fix", "def _verify_tests_ran")
 
 
 def build_verify(project_dir, pending, emitted, log_lines, lint_impl=None):
@@ -203,6 +207,17 @@ def main():
                  if isinstance(n, _ast.Call)
                  and isinstance(n.func, _ast.Name)
                  and n.func.id == "_verify_lint_fix"]
+        # ★ 提取锚点漂移守卫（2026-09-23 加）：_extract 用"下一个 def"当停止锚点，
+        #   而 .index() 找不到锚点会抛 ValueError 整个测试崩掉、报成"未收集到结果"。
+        #   更阴的是锚点**找到了但不对**：若 anchor 不是紧随其后的那个 def，
+        #   提取范围会多吃进别的闭包（比如带 nonlocal 的），于是在模块级
+        #   exec 时 SyntaxError。这里把约束显式写出来，下次改动立刻定位。
+        _vs = _extract("_verify_lint_fix", "def _verify_tests_ran")
+        check("★ 提取的是单个函数（内部不含第二个 def）",
+              _vs.count("\n    def ") == 0 and "\n    def " not in _vs,
+              "提取片段内出现了嵌套 def，锚点需修正")
+        check("★ 提取片段不含 nonlocal（模块级 exec 会失败）",
+              "nonlocal " not in _vs)
         check("_verify_lint_fix 至少被调用 2 处（正常结束 + 撞轮次上限）",
               len(calls) >= 2, "实际 %d 处" % len(calls))
         check("_lint_pending 在 lint 报错分支被写入",

@@ -345,6 +345,16 @@ def build_system_prompt(project_dir, config):
     rules_prompt = load_project_rules(project_dir)
     skills = load_available_skills(project_dir)
 
+    # 子 Agent 角色清单 + 委派纪律。动态从权威注册表读（用户可在
+    # .agentstudio/agents/ 增删角色），清单与实际可用保持一致。
+    # 这是长任务不"上下文爆炸"的主要手段：用独立上下文的子 Agent
+    # 吸收高噪声操作，主 Agent 只留结论。
+    try:
+        from . import agentdefs
+        agents_prompt = agentdefs.build_agents_prompt(project_dir)
+    except Exception:
+        agents_prompt = ""
+
     # Build skills section
     # 渐进式披露（Agent Skills 标准）：清单里只给 id / name / description，
     # 技能正文不占上下文 —— 模型判断相关时自己用 Skill 工具按需加载。
@@ -558,6 +568,11 @@ def build_system_prompt(project_dir, config):
 ══════════════════════════════════════════════
 
 {skills_prompt if skills_prompt else '（暂无技能。技能包可从三处加载，同名以优先级高的为准：① 内置 builtin_skills/ ② 用户级 ~/.agentstudio/skills/ ③ 项目级 .agentstudio/skills/。每个技能一个文件夹，含 SKILL.md。）'}
+
+══════════════════════════════════════════════
+【子 Agent 委派】
+══════════════════════════════════════════════
+{agents_prompt if agents_prompt else '（当前没有可用的子 Agent 角色定义。）'}
 
 ══════════════════════════════════════════════
 【项目结构概览】

@@ -464,11 +464,19 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "SubAgent",
-            "description": "委派一个子 Agent 独立完成一个子任务。子 Agent 拥有完整的工具能力（读写文件、运行命令、搜索代码库等），完成后将结果返回给你。适合将大任务拆分为独立的子任务并行或串行执行，例如：写测试、修复某个模块的 bug、实现某个独立功能。",
+            "description": ("委派一个子 Agent 独立完成一个子任务。子 Agent 有自己独立的上下文窗口，"
+                            "它跑几十轮探索都不会污染你的上下文 —— 只会把最终结论返回给你。\n"
+                            "**特别适合丢给它做的活**：\n"
+                            "  · 高噪声操作：跑测试、读大日志、批量 grep（输出很长但对结论没用的）\n"
+                            "  · 独立可并行的子任务：多个模块同时改、多处同时查\n"
+                            "  · 需要换个视角的活：让 reviewer 审查、让 explore 摸陌生代码\n"
+                            "指定 agent 角色可以让它按该角色的做法工作（见下方角色清单）；"
+                            "不指定则为通用角色。互不依赖的多个子任务请在同一轮里一起委派。"),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "子任务的详细描述：要做什么、目标是什么、输入输出要求"},
+                    "task": {"type": "string", "description": "子任务的详细描述：要做什么、目标是什么、输入输出要求。子 Agent **看不到**你的对话历史，缺的背景必须写在这里"},
+                    "agent": {"type": "string", "description": "角色名（可选）。指定后子 Agent 会按该角色的做法与输出格式工作，工具范围也随之收窄。留空=通用角色"},
                     "focus_files": {"type": "array", "items": {"type": "string"}, "description": "建议子 Agent 重点关注的文件路径列表（可选），会预先注入上下文"},
                     "mode": {"type": "string", "enum": ["standard", "fast", "deep"], "description": "子 Agent 模式：fast=快速简洁（减少轮次，适合简单任务），standard=标准平衡，deep=深度彻底（适合复杂任务）", "default": "standard"},
                     "extra_context": {"type": "string", "description": "额外的上下文信息，如相关代码、设计约束、接口约定等（可选）"},
@@ -775,6 +783,7 @@ def execute(name, args, ctx):
             focus_files=args.get("focus_files", []),
             mode=args.get("mode", "standard"),
             extra_context=args.get("extra_context", ""),
+            agent=args.get("agent", "") or "",
             config=ctx.get("config"),
             emit=ctx.get("emit"),
             abort_check=ctx.get("abort_check"),
