@@ -909,7 +909,11 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                     summary = compress_fn(old, prov_cfg, 4096, emit, abort_check)
                 if summary:
                     new_msgs = ([head] if head else []) + [
-                        {"role": "system", "content": f"[前序对话摘要]\n{summary}"}
+                        # 与主压缩路径同一句提醒：模型失忆后最容易做出与先前
+                        # 不一致的修改，明确告知"先读再改"
+                        {"role": "system", "content":
+                            "[前序对话摘要]\n（注意：更早的对话已被压缩，细节你看不到了。"
+                            "若下一步动作依赖某文件的当前内容，**先读一遍再改**。）\n" + summary}
                     ] + body[-keep:]
                     messages[:] = new_msgs
                     now = _context_tokens(messages, overhead)
@@ -1011,7 +1015,9 @@ def _compress_history(old_messages, prov_cfg, max_tokens, emit, abort_check,
         archive_note = "\n\n---\n（⚠️ 压缩前归档失败，被压缩的历史已无法回查。）"
 
     prompt_msgs = [
-        {"role": "system", "content": compaction.COMPACT_SYSTEM_PROMPT},
+        # 项目可在 .agentstudio/compaction.md 里补充"本项目压缩时必留什么"
+        # （通用提示词只能写通常重要的，项目特有的信息类型得项目自己说）
+        {"role": "system", "content": compaction.build_compact_system_prompt(project_dir)},
         {"role": "user", "content":
             "以下是需要压缩的对话历史。请按系统提示的要求输出摘要。\n\n"
             "════════ 对话历史开始 ════════\n%s\n════════ 对话历史结束 ════════"
@@ -1578,7 +1584,18 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         summary = _compress_history(old_msgs, helper_cfg, max_tokens, emit, abort_check,
                                     project_dir=project_dir, conv_id=conv_id)
         if summary:
-            hist = [{"role": "system", "content": f"[对话历史摘要]\n{summary}"}] + recent
+            # ★ 在摘要头部加一句"你刚被压缩过，先核对再动手"。
+            #   调研依据（Claude Code 已知问题）：auto-compact 命中后
+            #   "Claude loses the thread of what it was doing" —— 模型失忆后
+            #   最容易做出与先前不一致的修改（重复改、改错文件、推翻已定方案）。
+            #   摘要本身的措辞要求是"别丢信息"，但模型并不知道自己失忆了；
+            #   明确告知能让它先读文件确认现状，而不是凭残留印象直接动手。
+            _head = ("[对话历史摘要]"
+                     "\n（注意：你这轮开始前的对话历史已被压缩为下面的摘要，"
+                     "更早的细节你**看不到**了 —— 档案路径见摘要末尾。"
+                     "继续工作前，如果接下来的动作依赖某个具体文件的当前内容或某个函数的现有实现，"
+                     "**先读一遍再改**，不要凭印象动手。）\n")
+            hist = [{"role": "system", "content": _head + summary}] + recent
             emit({"type": "notice", "text": f"（较早的 {len(old_msgs)} 条对话已自动压缩为摘要，保留最近 {keep_count} 条）"})
         else:
             hist = recent

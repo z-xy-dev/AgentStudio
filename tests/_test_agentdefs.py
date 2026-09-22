@@ -483,6 +483,48 @@ check("反向：旧提示词上限仅 300 字（长任务必然丢信息）", "3
 
 
 # ══════════════════════════════════════════════════════════════════
+print("\n== J2. 项目自定义压缩指令（.agentstudio/compaction.md）==")
+# ══════════════════════════════════════════════════════════════════
+# 通用提示词只能写"通常什么重要"；每个项目的关键信息不一样。Claude Code
+# 允许在 CLAUDE.md 里写 "When compacting, always preserve …"，这里对应
+# .agentstudio/compaction.md。
+
+loop_src = open(os.path.join(ROOT, "agent", "loop.py"), encoding="utf-8").read()
+cust_proj = os.path.join(tmp, "custproj")
+os.makedirs(cust_proj, exist_ok=True)
+
+check("没有自定义文件时返回通用提示词",
+      CP.build_compact_system_prompt(cust_proj) == CP.COMPACT_SYSTEM_PROMPT)
+check("project_dir 为空时不崩",
+      CP.build_compact_system_prompt("") == CP.COMPACT_SYSTEM_PROMPT)
+
+_w(os.path.join("custproj", ".agentstudio", "compaction.md"),
+   "- 必须保留所有 API 接口签名\n- 必须保留数据库字段变更清单")
+sp2 = CP.build_compact_system_prompt(cust_proj)
+check("有自定义文件时注入", "API 接口签名" in sp2)
+check("仍保留通用要求", "已改动的文件" in sp2)
+check("自定义指令标注为更高优先级", "优先级高于" in sp2 or "以此为准" in sp2)
+check("自定义段有明确标题", "本项目指定的必留信息" in sp2)
+check("读的是 compaction.md 而不是 rules/",
+      CP.CUSTOM_COMPACT_FILE.replace("\\", "/").endswith(".agentstudio/compaction.md"))
+
+# 空文件 / 超长文件
+_w(os.path.join("custproj", ".agentstudio", "compaction.md"), "   \n  ")
+check("空文件不注入（返回通用提示词）",
+      CP.build_compact_system_prompt(cust_proj) == CP.COMPACT_SYSTEM_PROMPT)
+
+_w(os.path.join("custproj", ".agentstudio", "compaction.md"), "x" * 20000)
+sp3 = CP.build_compact_system_prompt(cust_proj)
+check("超长自定义指令被截断", "已截断" in sp3 and len(sp3) < len(CP.COMPACT_SYSTEM_PROMPT) + 6000,
+      len(sp3))
+check("截断上限常量存在", CP.MAX_CUSTOM_CHARS == 4000)
+
+# loop 接线
+check("★ loop 用 build_compact_system_prompt（不再是写死的常量）",
+      "compaction.build_compact_system_prompt(project_dir)" in loop_src)
+
+
+# ══════════════════════════════════════════════════════════════════
 print("\n== K. 接线（改了模块但没接上等于没做）==")
 # ══════════════════════════════════════════════════════════════════
 
@@ -503,6 +545,18 @@ check("enforce_context_budget 接受归档参数",
       "compress_project_dir=\"\"" in loop_src)
 check("旧 compress_fn 桩兼容（TypeError 退回）",
       "except TypeError:" in loop_src)
+
+# ★ 压缩后必须告诉模型"你失忆了，先读再改"
+#   依据：Claude Code 的已知问题 —— auto-compact 命中后模型会
+#   "loses the thread of what it was doing"，做出与先前不一致的修改。
+#   摘要要求模型"别丢信息"，但模型不知道自己失忆了，得明说。
+check("★ 压缩后在摘要头部提醒模型刚被压缩",
+      "已被压缩为下面的摘要" in loop_src or "更早的细节你" in loop_src)
+check("★ 要求模型「先读一遍再改」（防凭印象动手）",
+      "先读一遍再改" in loop_src)
+check("提示里指出档案路径可回查", "档案路径" in loop_src)
+check("第 3 级压缩路径也有同样提醒",
+      loop_src.count("先读一遍再改") >= 2, "出现 %d 次" % loop_src.count("先读一遍再改"))
 
 reg_src = open(os.path.join(ROOT, "agent", "tools", "registry.py"), encoding="utf-8").read()
 check("SubAgent schema 有 agent 参数", '"agent"' in reg_src)

@@ -283,3 +283,60 @@ def relative_archive_path(project_dir, abs_path):
     except Exception:
         pass
     return abs_path.replace("\\", "/")
+
+
+# ══════════════════════════════════════════════════════════════════
+# 项目自定义压缩指令
+# ══════════════════════════════════════════════════════════════════
+
+CUSTOM_COMPACT_FILE = os.path.join(".agentstudio", "compaction.md")
+MAX_CUSTOM_CHARS = 4000
+
+
+def load_custom_compact_instructions(project_dir):
+    """读取项目自定义的压缩指令。返回文本，没有则返回 ""。
+
+    ═══ 为什么需要这一层 ═══
+
+    通用提示词只能写"什么通常重要"，但每个项目的关键信息不一样：
+      · 后端项目：压缩时绝不能丢接口签名与数据库字段变更
+      · 前端项目：绝不能丢组件 props 与样式约定
+      · 迁移类任务：绝不能丢"已经改了哪些文件"的完整清单
+    写死在通用提示词里既不准确又浪费 token（对别的项目是噪音）。
+
+    Claude Code 的做法是在 CLAUDE.md 里写 "When compacting, always preserve …"。
+    这里对应 `.agentstudio/compaction.md`。放在**独立文件**而不是项目规则里，
+    是因为它注入的是**压缩器的**系统提示（一个一次性的摘要调用），
+    与注入主 Agent 的 AGENTS.md / rules 是两条完全不同的路径 ——
+    混在一起会让人以为写进 rules 就能影响压缩，其实不能。
+    """
+    if not project_dir:
+        return ""
+    path = os.path.join(project_dir, CUSTOM_COMPACT_FILE)
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read().strip()
+    except Exception:
+        return ""
+    if not text:
+        return ""
+    if len(text) > MAX_CUSTOM_CHARS:
+        text = text[:MAX_CUSTOM_CHARS] + "\n\n（自定义压缩指令过长，已截断）"
+    return text
+
+
+def build_compact_system_prompt(project_dir=""):
+    """通用压缩提示词 + 项目自定义指令（若有）。"""
+    custom = load_custom_compact_instructions(project_dir)
+    if not custom:
+        return COMPACT_SYSTEM_PROMPT
+    return (
+        COMPACT_SYSTEM_PROMPT
+        + "\n\n══════════════════════════════════════════════\n"
+          "【本项目指定的必留信息】（优先级高于上面的通用要求）\n"
+          "══════════════════════════════════════════════\n\n"
+        + custom
+        + "\n\n以上是本项目的额外要求，与通用要求冲突时以此为准。"
+    )

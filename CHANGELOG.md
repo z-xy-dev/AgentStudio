@@ -206,6 +206,26 @@ transcript.append(f"[AI调用工具: {', '.join(names)}] {content[:200]}")
 新增 `tests/_test_agentdefs.py` 里 P6 部分 50 项，含**反向用例**：退化成旧
 transcript 后，代码内容/命令参数/文件规模标注**全部丢失**（参数类信息 3 条 → 0 条）。
 
+#### 追加：项目自定义压缩指令 + 压缩后"先读再改"提醒
+
+调研 Claude Code 文档时发现两点值得跟进（`code.claude.com/docs/en/best-practices`）：
+
+**① 项目可以自定义压缩时保留什么。** Claude Code 允许在 `CLAUDE.md` 里写
+"When compacting, always preserve the full list of modified files and any test
+commands"。我们的通用提示词只能写"通常什么重要"，但每个项目的关键信息不同
+（后端项目要保接口签名与字段变更、前端要保组件 props）。新增
+`.agentstudio/compaction.md` —— 放在独立文件而不是项目规则里，是因为它注入的是
+**压缩器的**系统提示（一次性的摘要调用），与注入主 Agent 的 `AGENTS.md` / `rules`
+是两条完全不同的路径；混在一起会让人误以为写进 rules 就能影响压缩。
+
+**② 压缩后要明说"你失忆了"。** Claude Code 的已知问题：auto-compact 命中后模型
+"loses the thread of what it was doing"，做出与先前不一致的修改（重复改、改错文件、
+推翻已定方案）。摘要的写作要求是"别丢信息"，但**模型不知道自己失忆了** ——
+所以两条压缩路径（主压缩 + 第 3 级）都在摘要头部加了一句提醒：更早的细节你看不到
+了、档案路径在哪、**下一步若依赖某文件的当前内容就先读一遍再改**。
+
+新增 15 项测试（含"空文件不注入""超长截断""第 3 级路径也有提醒"）。
+
 ### 八、子 Agent 角色定义 + 上下文隔离（P5/P7）
 
 长任务的另一条主线是**上下文经济**：主 Agent 的上下文是最稀缺资源，
