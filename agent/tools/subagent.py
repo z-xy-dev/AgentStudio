@@ -49,6 +49,11 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     }
     mc = mode_configs.get(mode, mode_configs["standard"])
 
+    # 子 Agent 用独立作用域的任务板：它调 TodoWrite 时写自己那份，
+    # 不碰主 Agent 的列表（否则主列表被整个冲掉，见 task._store_for 的注释）。
+    # 并行跑多个 SubAgent 时各自 scope 不同，也不会互相踩。
+    scope = "sub_%s" % uuid.uuid4().hex[:10]
+
     if emit:
         file_info = f"，关注 {len(focus_files)} 个文件" if focus_files else ""
         emit({"type": "notice", "text": f"🧩 子 Agent 启动（{mc['label']}模式）{file_info}：{task[:60]}..."})
@@ -162,6 +167,7 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
                         "abort_check": abort_check,
                         "tool_id": tc_id,
                         "subagent": True,
+                        "todo_scope": scope,  # 子 Agent 用自己的任务板
                     }
 
                     result, _ = execute(tc_name, tc_args, tool_ctx)
@@ -201,6 +207,33 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     except Exception as e:
         final_output = f"[子 Agent 错误] {type(e).__name__}: {e}"
 
+    # 子 Agent 自己的任务清单：不进主面板（多个并行子 Agent 混在一起反而看不清），
+    # 但必须回传给主 Agent —— 尤其"有子任务没做完"，这直接说明主任务没完成。
+    todo_note = ""
+    try:
+        from .task import _SUB_TODO_STORES
+        sub_todos = list(_SUB_TODO_STORES.get(scope) or [])
+    except Exception:
+        sub_todos = []
+    if sub_todos:
+        done = sum(1 for t in sub_todos if (t.get("status") == "completed"))
+        todo_note = "\n\n📋 子任务清单：%d/%d 完成" % (done, len(sub_todos))
+        for t in sub_todos:
+            st = t.get("status") or "pending"
+            mark = "✓" if st == "completed" else ("…" if st == "in_progress" else "○")
+            todo_note += "\n  %s %s" % (mark, (t.get("content") or "")[:60])
+        undone = [t for t in sub_todos if (t.get("status") != "completed")]
+        if undone:
+            todo_note += ("\n⚠️ 有 %d 个子任务未完成，主任务很可能没做完：%s"
+                          % (len(undone), "、".join(str(t.get("id")) for t in undone[:5])))
+
+    # 释放子 Agent 的任务板（上面无论有没有出岔子都要放，否则长会话里越积越多）
+    try:
+        from .task import drop_sub_store
+        drop_sub_store(scope)
+    except Exception:
+        pass
+
     if emit:
         emit({"type": "subagent_end", "turns": turn, "status": "completed" if turn < max_turns else "max_turns"})
 
@@ -208,5 +241,5 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     return (
         f"[SubAgent] 子任务完成（{mc['label']}模式 · {turn}/{max_turns} 轮）\n\n"
         f"📋 任务：{task[:80]}{'...' if len(task) > 80 else ''}\n\n"
-        f"📝 结果：\n{final_output}"
+        f"📝 结果：\n{final_output}{todo_note}"
     )

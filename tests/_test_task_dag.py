@@ -270,5 +270,54 @@ src = open(os.path.join(ROOT, "agent", "tools", "task.py"), encoding="utf-8").re
 check("Plan 不再手抄拓扑分层", "just add all remaining as last layer" not in src)
 check("复用 workflow 引擎", "_wf._detect_cycle" in src and "_wf._topo_layers" in src)
 
+print("\n== I. 子 Agent 任务板隔离（并行委派不该互相踩）==")
+# 背景（实测确认）：子 Agent 跑在同进程，`_TODO_STORE` 是模块级全局。
+# 子 Agent 调一次 TodoWrite 就把主 Agent 的任务列表整个冲掉，而它的 emit
+# 是 None（刻意不外发工具事件），界面根本不刷新 —— 主 Agent 再 TaskUpdate
+# 只会得到"未找到 ID=1"。长项目越依赖 SubAgent 越致命。
+_reset()
+main_ctx = {"project_dir": ".", "config": {}, "emit": None, "abort_check": None}
+sub_a = {"project_dir": ".", "config": {}, "emit": None, "abort_check": None,
+         "subagent": True, "todo_scope": "subA"}
+sub_b = {"project_dir": ".", "config": {}, "emit": None, "abort_check": None,
+         "subagent": True, "todo_scope": "subB"}
+
+check("主 Agent 用主任务板", task._store_for(main_ctx) is task._TODO_STORE)
+check("子 Agent 不共用主任务板", task._store_for(sub_a) is not task._TODO_STORE)
+check("两个子 Agent 各自一块板", task._store_for(sub_a) is not task._store_for(sub_b))
+check("同一个 scope 复用同一块板", task._store_for(sub_a) is task._store_for(sub_a))
+
+task._todo_write([_t("1", "建表", status="completed"),
+                  _t("2", "DAO", depends_on=["1"])], None, main_ctx)
+before = [t["id"] for t in task._TODO_STORE]
+from agent.tools.registry import execute as _exec
+_exec("TodoWrite", {"todos": [_t("a1", "子A-1")]}, sub_a)
+_exec("TodoWrite", {"todos": [_t("b1", "子B-1")]}, sub_b)
+check("子 Agent 写任务不冲掉主列表", [t["id"] for t in task._TODO_STORE] == before,
+      [t["id"] for t in task._TODO_STORE])
+check("子A 有自己的板", [t["id"] for t in task._store_for(sub_a)] == ["a1"])
+check("子B 有自己的板", [t["id"] for t in task._store_for(sub_b)] == ["b1"])
+check("主 Agent 仍能更新自己的任务",
+      "未找到 ID" not in _exec("TaskUpdate", {"task_id": "1", "status": "completed"}, main_ctx)[0])
+check("子 Agent 也能更新自己的任务",
+      "未找到 ID" not in _exec("TaskUpdate", {"task_id": "a1", "status": "completed"}, sub_a)[0])
+
+task.drop_sub_store("subA")
+task.drop_sub_store("subB")
+check("释放后不留残留", task._SUB_TODO_STORES == {}, task._SUB_TODO_STORES)
+check("释放未知 scope 不炸", task.drop_sub_store("不存在的") is None)
+
+sub_src = open(os.path.join(ROOT, "agent", "tools", "subagent.py"), encoding="utf-8").read()
+check("子 Agent 每次派发生成唯一 scope", "uuid.uuid4().hex" in sub_src)
+check("scope 传进工具上下文", '"todo_scope": scope' in sub_src)
+check("结束/异常都释放任务板", "drop_sub_store(scope)" in sub_src)
+check("回传子任务完成情况", "子任务清单" in sub_src)
+check("未完成子任务要吭声", "主任务很可能没做完" in sub_src)
+reg2 = open(os.path.join(ROOT, "agent", "tools", "registry.py"), encoding="utf-8").read()
+check("registry 把 ctx 透传给 TodoWrite",
+      "_todo_write(args.get(\"todos\", []), ctx.get(\"emit\"), ctx)" in reg2)
+check("registry 把 ctx 透传给 TaskUpdate",
+      "ctx.get(\"emit\"), ctx)" in reg2)
+
 print("\n结果: %d 通过 / %d 失败" % (_ok, _fail))
 sys.exit(1 if _fail else 0)

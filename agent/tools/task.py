@@ -169,15 +169,34 @@ def _ready_hint(analysis, max_ready=8, max_blocked=6):
     return "\n".join(lines)
 
 
-def _todo_write(todos, emit):
+def _store_for(ctx=None):
+    """按作用域取任务板。
+
+    ★ 为什么要分作用域：子 Agent 跑在同进程里，`_TODO_STORE` 是模块级全局。
+      以前子 Agent 调一次 TodoWrite 就把主 Agent 的任务列表**整个冲掉**，
+      而它的 emit 是 None（刻意不外发工具事件），界面根本不刷新 ——
+      主 Agent 再 TaskUpdate 只会得到"未找到 ID=x"。长项目越用 SubAgent 越致命。
+
+    ★ 为什么不做"共享一块板"：主循环 execute_tools_parallel 会并发跑多个
+      SubAgent，共享可变列表就是竞态。隔离 + 结束时把结果写回文本，
+      既不会互相踩，主 Agent 也看得到子 Agent 做了什么。
+    """
+    if not ctx or not ctx.get("subagent"):
+        return _TODO_STORE
+    scope = str(ctx.get("todo_scope") or "sub")
+    return _SUB_TODO_STORES.setdefault(scope, [])
+
+
+def _todo_write(todos, emit, ctx=None):
     """TodoWrite tool: create/update a task list shown in the UI.
 
     支持 depends_on 声明依赖；工具会回告哪些任务已解除阻塞、可并行。
+    子 Agent 作用域下写自己的板，不碰主 Agent 的列表。
     """
-    global _TODO_STORE
+    store = _store_for(ctx)
     analysis = _todo_ready(todos)
     norm = analysis["todos"]
-    _TODO_STORE[:] = norm  # sync to store so TaskUpdate can modify individual items
+    store[:] = norm  # sync to store so TaskUpdate can modify individual items
     if emit:
         emit({"type": "todo_update", "todos": norm})
     completed = sum(1 for t in norm if t.get("status") == "completed")
@@ -193,9 +212,20 @@ def _todo_write(todos, emit):
     return msg
 
 # In-process task store for TaskUpdate (lightweight single-task status updates)
+# 主 Agent 的任务板。loop.py 直接读它做"收尾时自动标记完成"，形状不能变。
 _TODO_STORE = []
+# 子 Agent 的独立任务板：scope -> list。_subagent 每次派发生成唯一 scope，
+# 结束时清掉，避免长会话里越积越多。
+_SUB_TODO_STORES = {}
 
-def _task_update(task_id, status, emit):
+
+def drop_sub_store(scope):
+    """子 Agent 结束/中断后释放它的任务板。"""
+    if scope:
+        _SUB_TODO_STORES.pop(str(scope), None)
+
+
+def _task_update(task_id, status, emit, ctx=None):
     """TaskUpdate tool: update a single task's status by ID.
 
     Much cheaper than TodoWrite (no need to re-send the full list).
@@ -205,14 +235,14 @@ def _task_update(task_id, status, emit):
     依赖图失真（下游会以为可以开工了）。这里**不硬拦**（模型有时确实提前
     做完了），但必须吭声，并回告更新后的可开工集合。
     """
-    global _TODO_STORE
-    if not _TODO_STORE:
+    store = _store_for(ctx)
+    if not store:
         # No tasks created yet — nothing to update
         return f"[TaskUpdate] 错误：没有活跃的任务列表（需要先调用 TodoWrite）"
     # Find and update the task
     updated = False
     hit = None
-    for t in _TODO_STORE:
+    for t in store:
         if t.get("id") == str(task_id) or t.get("id") == task_id:
             t["status"] = status
             hit = t
@@ -223,7 +253,7 @@ def _task_update(task_id, status, emit):
 
     guard = ""
     if hit is not None and status in ("completed", "in_progress"):
-        st = {x.get("id"): (x.get("status") or "pending") for x in _TODO_STORE}
+        st = {x.get("id"): (x.get("status") or "pending") for x in store}
         unmet = sorted(d for d in (hit.get("depends_on") or []) if st.get(d) != "completed")
         if unmet:
             guard = ("\n⚠️ 依赖未满足：任务 %s 依赖 %s 还没标记 completed，"
@@ -232,10 +262,10 @@ def _task_update(task_id, status, emit):
                      % (hit["id"], "、".join(unmet), status))
 
     if emit:
-        emit({"type": "todo_update", "todos": list(_TODO_STORE)})
-    completed = sum(1 for t in _TODO_STORE if t.get("status") == "completed")
-    msg = f"[TaskUpdate] 任务 {task_id}: {status} ({completed}/{len(_TODO_STORE)} 完成)"
-    hint = _ready_hint(_todo_ready(_TODO_STORE))
+        emit({"type": "todo_update", "todos": list(store)})
+    completed = sum(1 for t in store if t.get("status") == "completed")
+    msg = f"[TaskUpdate] 任务 {task_id}: {status} ({completed}/{len(store)} 完成)"
+    hint = _ready_hint(_todo_ready(store))
     if hint:
         msg += "\n" + hint
     return msg + guard

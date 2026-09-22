@@ -63,6 +63,7 @@ from .task import (
     _plan,
     _task_update,
     _todo_write,
+    drop_sub_store,
 )
 
 from .testing import (
@@ -712,9 +713,12 @@ def execute(name, args, ctx):
     if name == "Memory":
         return _memory(args.get("action", "read"), args.get("category", ""), args.get("text", ""), args.get("active_context", ""), project_dir), []
     if name == "TodoWrite":
-        return _todo_write(args.get("todos", []), ctx.get("emit")), []
+        # ★ ctx 必须透传：子 Agent 靠 ctx['subagent'] + ctx['todo_scope'] 用
+        #   自己的任务板，否则会把主 Agent 的列表整个冲掉
+        return _todo_write(args.get("todos", []), ctx.get("emit"), ctx), []
     if name == "TaskUpdate":
-        return _task_update(args.get("task_id", ""), args.get("status", ""), ctx.get("emit")), []
+        return _task_update(args.get("task_id", ""), args.get("status", ""),
+                            ctx.get("emit"), ctx), []
     if name == "Plan":
         return _plan(args.get("summary", ""), args.get("steps", []), ctx.get("emit"), ctx.get("abort_check"), ctx.get("plan_callback")), []
     if name == "MultiEdit":
