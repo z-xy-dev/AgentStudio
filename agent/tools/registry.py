@@ -230,14 +230,31 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Memory",
-            "description": "记忆或检索项目知识。action=save 时保存经验（类别：tech_stack/conventions/error_lessons/project_facts/user_preferences），action=read 读取完整记忆，action=update_active 更新当前活跃上下文。遇到重要的项目信息、错误解决方案、用户偏好时主动保存。",
+            "description": ("记忆或检索项目知识，以及记录结构化决策。\n"
+                            "· action=save：保存经验（类别 tech_stack/conventions/error_lessons/project_facts/user_preferences）\n"
+                            "· action=read：读取完整记忆\n"
+                            "· action=update_active：更新当前活跃上下文\n"
+                            "· action=decide：记录一条**决策**（定了什么 / 为什么 / 考虑过哪些替代方案 / 代价）。"
+                            "凡是在多个方案里做了选择、或用户明确拍板了某个方向（技术选型、数据模型、依赖策略、接口约定、"
+                            "以及明确的否决），都应记录。它是后续会话「不重复讨论已定方案」的唯一依据。\n"
+                            "· action=list_decisions：查已有决策（改方案前先查，避免推翻已定结论而不自知）"),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["save", "read", "update_active"], "description": "save=保存记忆, read=读取全部记忆, update_active=更新活跃上下文"},
-                    "category": {"type": "string", "enum": ["tech_stack", "conventions", "error_lessons", "project_facts", "user_preferences"], "description": "记忆类别"},
+                    "action": {"type": "string", "enum": ["save", "read", "update_active", "decide", "list_decisions"], "description": "save=保存记忆, read=读取全部记忆, update_active=更新活跃上下文, decide=记录决策, list_decisions=查询决策"},
+                    "category": {"type": "string", "enum": ["tech_stack", "conventions", "error_lessons", "project_facts", "user_preferences"], "description": "记忆类别（action=save 时用）"},
                     "text": {"type": "string", "description": "要记住的内容（action=save 时必填）"},
                     "active_context": {"type": "string", "description": "当前活跃上下文（action=update_active 时必填）"},
+                    "title": {"type": "string", "description": "决策标题：一句话说明定了什么（action=decide 时必填，同标题视为同一条决策，会就地更新）"},
+                    "decision": {"type": "string", "description": "决策结论：具体定了什么（action=decide 时必填）"},
+                    "rationale": {"type": "string", "description": "为什么这么定（最关键的一项，别省）"},
+                    "alternatives": {"type": "string", "description": "考虑过但没选的替代方案，以及为什么没选"},
+                    "consequences": {"type": "string", "description": "这个决定的代价 / 影响 / 后续约束"},
+                    "decision_category": {"type": "string", "enum": ["architecture", "data", "deps", "api", "process", "security", "perf", "other"], "description": "决策类别（action=decide / list_decisions 时用）"},
+                    "status": {"type": "string", "enum": ["accepted", "superseded", "rejected"], "description": "决策状态（默认 accepted；list_decisions 时可按此过滤）"},
+                    "related_files": {"type": "array", "items": {"type": "string"}, "description": "相关文件路径"},
+                    "supersedes": {"type": "string", "description": "被本决策取代的旧决策编号（如 '0003'）"},
+                    "limit": {"type": "integer", "description": "list_decisions 最多返回几条（默认全部，最近在前）"},
                 },
                 "required": ["action"],
             },
@@ -711,7 +728,15 @@ def execute(name, args, ctx):
     if name == "ImageGen":
         return _image_gen(args.get("prompt", ""), args.get("size"), ctx["config"], ctx.get("emit"))
     if name == "Memory":
-        return _memory(args.get("action", "read"), args.get("category", ""), args.get("text", ""), args.get("active_context", ""), project_dir), []
+        # 只透传 _memory 自己认识的可选参数：整包 **args 会把 action/category/
+        # text/active_context 再传一遍，直接 TypeError（"multiple values for argument"）
+        extra = {k: args[k] for k in (
+            "title", "decision", "rationale", "alternatives", "consequences",
+            "decision_category", "status", "related_files", "supersedes", "limit",
+        ) if k in args}
+        return _memory(args.get("action", "read"), args.get("category", ""),
+                       args.get("text", ""), args.get("active_context", ""),
+                       project_dir, **extra), []
     if name == "TodoWrite":
         # ★ ctx 必须透传：子 Agent 靠 ctx['subagent'] + ctx['todo_scope'] 用
         #   自己的任务板，否则会把主 Agent 的列表整个冲掉

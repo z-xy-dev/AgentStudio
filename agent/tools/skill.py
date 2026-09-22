@@ -55,8 +55,13 @@ def _skill(skill_id, project_dir):
         "═══ end of skill ═══" % (s.get("name", sid), s.get("path", ""), s.get("content", ""))
     )
 
-def _memory(action, category, text, active_context, project_dir):
-    """Memory tool: save/read project knowledge."""
+def _memory(action, category, text, active_context, project_dir, **kw):
+    """Memory tool: save/read project knowledge + 结构化决策记录（ADR 式）。
+
+    action 分两组：
+      save / read / update_active —— 项目知识（原有）
+      decide / list_decisions      —— 决策记录（2026-09-22 新增）
+    """
     from .. import memory as mem
     if action == "read":
         md = mem.load_memory_md(project_dir)
@@ -78,4 +83,62 @@ def _memory(action, category, text, active_context, project_dir):
         mem.save_memory_json(project_dir, data)
         mem._sync_to_markdown(project_dir, data)
         return f"[Memory] 活跃上下文已更新。"
+    elif action == "decide":
+        title = kw.get("title") or ""
+        body = kw.get("decision") or text or ""
+        if not title and not body:
+            return "[Memory] 记录决策需要提供 title（一句话说明定了什么）和 decision（结论）。"
+        entry = mem.add_decision(
+            project_dir,
+            title=title,
+            decision=body,
+            rationale=kw.get("rationale") or "",
+            alternatives=kw.get("alternatives") or "",
+            consequences=kw.get("consequences") or "",
+            category=kw.get("decision_category") or category or "other",
+            status=kw.get("status") or "accepted",
+            related_files=kw.get("related_files") or [],
+            supersedes=kw.get("supersedes") or "",
+        )
+        if not entry:
+            return "[Memory] 决策内容为空，未记录。"
+        msg = (f"[Memory] 决策已记录 D{entry['id']} [{entry['category']}] "
+               f"{entry['title']} → {entry['decision'][:120]}")
+        missing = [k for k in ("rationale", "alternatives", "consequences")
+                   if not entry.get(k)]
+        if missing:
+            # 缺的是「为什么」，而这恰恰是决策记录唯一不可替代的部分
+            msg += ("\n⚠️ 这条决策缺少：" +
+                    "、".join({"rationale": "理由", "alternatives": "考虑过的替代方案",
+                               "consequences": "影响/代价"}[k] for k in missing) +
+                    "。补上这几项，它才对后续会话有用（可用同 title 再调一次 decide 就地补齐）。")
+        if entry.get("supersedes"):
+            msg += f"\n（已把 D{entry['supersedes']} 标记为被取代）"
+        return msg
+    elif action == "list_decisions":
+        rows = mem.list_decisions(
+            project_dir,
+            status=kw.get("status") or None,
+            category=kw.get("decision_category") or None,
+            limit=kw.get("limit") or None,
+        )
+        if not rows:
+            return "[Memory] 还没有决策记录。用 action=decide 记录第一条。"
+        icon = {"accepted": "✅", "superseded": "🔁", "rejected": "❌"}
+        out = [f"[Memory] 共 {len(rows)} 条决策（最近在前）："]
+        for d in rows:
+            out.append("\n%s D%s [%s] %s" % (icon.get(d.get("status"), "•"),
+                                             d.get("id"), d.get("category", "other"),
+                                             d.get("title", "")))
+            out.append("\n    决定：%s" % d.get("decision", ""))
+            if d.get("rationale"):
+                out.append("\n    理由：%s" % d["rationale"])
+            if d.get("consequences"):
+                out.append("\n    影响：%s" % d["consequences"])
+            if d.get("related_files"):
+                out.append("\n    涉及：%s" % "、".join(str(x) for x in d["related_files"]))
+            if d.get("superseded_by"):
+                out.append("\n    （已被 D%s 取代）" % d["superseded_by"])
+            out.append("\n    记录于 %s\n" % d.get("last_updated", d.get("time", "?")))
+        return "".join(out)
     return f"[Memory] 未知 action: {action}"

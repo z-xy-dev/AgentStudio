@@ -12,6 +12,25 @@ from datetime import datetime
 MEMORY_DIR = ".agentstudio"
 MEMORY_FILE = "memory.md"
 MEMORY_JSON = "memory.json"
+DECISIONS_FILE = "decisions.json"
+
+# 决策记录（ADR 式）的单条上限。决策是"为什么这么定"，不是日志：
+# 超过这个长度说明它在记过程，该去写文档。
+MAX_DECISION_CHARS = 2000
+MAX_DECISIONS = 200          # 条数上限：超了淘汰最旧的**已废弃**条目，见 add_decision
+DECISION_STATUSES = ("accepted", "superseded", "rejected")
+
+# 决策类别：不写自由文本，只在这几类里选，避免模型造出无穷多种标签
+DECISION_CATEGORIES = (
+    "architecture",   # 架构选型（框架、分层、通信方式）
+    "data",           # 数据模型 / 存储 / 迁移
+    "deps",           # 依赖与版本策略
+    "api",            # 对外接口约定
+    "process",        # 工程流程 / 约定
+    "security",       # 安全与权限
+    "perf",           # 性能取舍
+    "other",
+)
 
 
 def _ensure_dir(project_dir):
@@ -58,6 +77,201 @@ def load_memory_json(project_dir):
             "active_context": "",
             "updated_at": None,
         }
+
+
+def _load_decisions(project_dir):
+    """读决策台账。文件不存在返回骨架（不落盘，避免只读操作产生副作用）。"""
+    path = os.path.join(project_dir, MEMORY_DIR, DECISIONS_FILE)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("decisions"), list):
+            return data
+    except Exception:
+        pass
+    return {"decisions": []}
+
+
+def _save_decisions(project_dir, data):
+    d = _ensure_dir(project_dir)
+    path = os.path.join(d, DECISIONS_FILE)
+    data["updated_at"] = datetime.now().isoformat()
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)     # 原子写：半截文件比没有文件更坏
+        return True
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return False
+
+
+def _next_decision_id(decisions):
+    """ADR 编号：单调整数，永不复用（复用会让历史引用指错人）。"""
+    mx = 0
+    for d in decisions or []:
+        try:
+            mx = max(mx, int(str(d.get("id", "0"))))
+        except Exception:
+            continue
+    return "%04d" % (mx + 1)
+
+
+def _norm_decision_text(text):
+    """归一化，用于判重：去掉空白与标点差异。"""
+    s = (text or "").lower()
+    s = re.sub(r"[\s，。、；：！？,.;:!?`'\"（）()\[\]【】]+", "", s)
+    return s
+
+
+def add_decision(project_dir, title, decision, rationale="", alternatives="",
+                 consequences="", category="other", status="accepted",
+                 related_files=None, supersedes=""):
+    """记录一条决策（ADR 式）。
+
+    为什么单独一套而不是塞进 error_lessons：错误经验回答"别再踩这个坑"，
+    决策回答"当初为什么这么定"。长项目里后者才是新成员/新会话真正缺的——
+    没有它，模型（或人）会不断把已经否决的方案重新提一遍。
+
+    同一件事的决策重复写入时**就地更新**而不是追加：重复条目会让上下文
+    膨胀，而且"哪条是当前有效版本"变得不可判断。
+    """
+    title = (title or "").strip()[:200]
+    decision = (decision or "").strip()[:MAX_DECISION_CHARS]
+    if not title and not decision:
+        return None
+    if not title:
+        title = decision[:60]
+    if category not in DECISION_CATEGORIES:
+        category = "other"
+    if status not in DECISION_STATUSES:
+        status = "accepted"
+    if isinstance(related_files, str):
+        related_files = [related_files]
+
+    data = _load_decisions(project_dir)
+    decisions = data.setdefault("decisions", [])
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    # 判重按标题骨架：同一标题视为同一件事
+    key = _norm_decision_text(title)
+    for d in decisions:
+        if _norm_decision_text(d.get("title", "")) == key:
+            d.update({
+                "decision": decision or d.get("decision", ""),
+                "rationale": rationale or d.get("rationale", ""),
+                "alternatives": alternatives or d.get("alternatives", ""),
+                "consequences": consequences or d.get("consequences", ""),
+                "category": category,
+                "status": status,
+                "last_updated": now,
+            })
+            if related_files:
+                d["related_files"] = sorted(set(d.get("related_files") or []) | set(related_files))
+            _save_decisions(project_dir, data)
+            return d
+
+    entry = {
+        "id": _next_decision_id(decisions),
+        "title": title,
+        "decision": decision,
+        "rationale": (rationale or "").strip()[:MAX_DECISION_CHARS],
+        "alternatives": (alternatives or "").strip()[:MAX_DECISION_CHARS],
+        "consequences": (consequences or "").strip()[:MAX_DECISION_CHARS],
+        "category": category,
+        "status": status,
+        "related_files": list(related_files or []),
+        "supersedes": supersedes or "",
+        "time": now,
+        "last_updated": now,
+    }
+    decisions.append(entry)
+
+    # 封顶：优先淘汰最旧的**已废弃**条目（历史价值最低），都不够再淘汰最旧的
+    if len(decisions) > MAX_DECISIONS:
+        excess = len(decisions) - MAX_DECISIONS
+        dropped = 0
+        for d in list(decisions):
+            if dropped >= excess:
+                break
+            if d.get("status") in ("superseded", "rejected"):
+                decisions.remove(d)
+                dropped += 1
+        if dropped < excess:
+            del decisions[:excess - dropped]
+
+    # 被取代的旧决策标黄，形成链条
+    if supersedes:
+        for d in decisions:
+            if str(d.get("id")) == str(supersedes):
+                d["status"] = "superseded"
+                d["superseded_by"] = entry["id"]
+                break
+
+    _save_decisions(project_dir, data)
+    return entry
+
+
+def list_decisions(project_dir, status=None, category=None, limit=None):
+    """读取决策台账，按编号倒序（最近的在前面）。"""
+    data = _load_decisions(project_dir)
+    out = list(data.get("decisions") or [])
+    if status:
+        out = [d for d in out if d.get("status") == status]
+    if category:
+        out = [d for d in out if d.get("category") == category]
+    out.sort(key=lambda d: str(d.get("id", "")), reverse=True)
+    if limit:
+        out = out[:int(limit)]
+    return out
+
+
+def decisions_path(project_dir):
+    return os.path.join(project_dir, MEMORY_DIR, DECISIONS_FILE)
+
+
+def build_decisions_prompt(project_dir, max_items=8, max_chars=2200):
+    """把决策台账压成可注入系统提示的一段文本。
+
+    只带「已生效」的（accepted）—— 被取代/否决的留在文件里供查阅，
+    但塞进上下文只会让模型以为它们还有效。超预算时先砍后果、再砍理由，
+    最后才截断，保证「决定了什么」永远看得见。
+    """
+    live = [d for d in list_decisions(project_dir, status="accepted")]
+    if not live:
+        return ""
+    live.sort(key=lambda d: str(d.get("id", "")))
+    lines = []
+    used = 0
+    for d in live[-max_items:]:
+        head = "D%s [%s] %s → %s" % (d.get("id"), d.get("category", "other"),
+                                    d.get("title", ""), d.get("decision", ""))
+        extra = ""
+        if d.get("rationale"):
+            extra += "\n    理由：%s" % d["rationale"]
+        if d.get("consequences"):
+            extra += "\n    影响：%s" % d["consequences"]
+        if d.get("related_files"):
+            extra += "\n    涉及：%s" % "、".join(str(x) for x in d["related_files"][:5])
+        block = head + extra
+        if used + len(block) > max_chars:
+            # 退一步：只留标题+结论
+            block = head
+            if used + len(block) > max_chars:
+                break
+        lines.append(block)
+        used += len(block)
+    if not lines:
+        return ""
+    more = len(live) - len(lines)
+    tail = "\n（另有 %d 条更早的决策，需要时用 Memory tool 查）" % more if more > 0 else ""
+    return ("\n【已定决策（不要重新讨论已定的方案；确需推翻请说明并记录新决策）】\n"
+            + "\n".join(lines) + tail + "\n")
 
 
 def save_memory_md(project_dir, content):

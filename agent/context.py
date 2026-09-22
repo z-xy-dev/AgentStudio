@@ -336,6 +336,12 @@ def build_system_prompt(project_dir, config):
     caps.append("Memory（项目知识记忆系统）")
 
     memory_prompt = memory.build_memory_prompt(project_dir)
+    # 已生效的决策单独注入：它是"不重复讨论已定方案"的唯一依据，
+    # 也是长项目里新会话最缺的一块（错误经验解决"别再踩坑"，决策解决"为什么这么定"）
+    try:
+        decisions_prompt = memory.build_decisions_prompt(project_dir)
+    except Exception:
+        decisions_prompt = ""
     rules_prompt = load_project_rules(project_dir)
     skills = load_available_skills(project_dir)
 
@@ -527,7 +533,19 @@ def build_system_prompt(project_dir, config):
 5. 了解技术栈、启动方式、关键路径后保存，下次对话不用重新探索。
 6. 每轮对话结束前回顾是否有值得记住的新知识。
 
+★ 决策记录（长项目里最容易被忽略、代价最大的一项）：
+7. 凡是「在多个方案里做了选择」或「用户明确拍板/否决了某个方向」，都要用
+   `Memory(action=decide)` 记一条：title（定了什么）+ decision（结论）+
+   rationale（为什么）+ alternatives（考虑过什么、为什么没选）+ consequences（代价）。
+   **理由和替代方案是最关键的两项** —— 只记结论等于没记，下一轮会话会重新把
+   已被否决的方案提一遍。
+8. 要改动某个已有设计前，先用 `Memory(action=list_decisions)` 查一遍，
+   确认不是在推翻一个已经定好、且当时有理由的结论。确需推翻，就用
+   `supersedes` 指向旧编号记录新决策，而不是悄悄改掉。
+9. 已生效的决策会自动注入到下方上下文。
+
 {memory_prompt}
+{decisions_prompt}
 
 ══════════════════════════════════════════════
 【项目规则】
