@@ -21,17 +21,176 @@ from .helpers import (
     _strip_ansi,
     _extract_preview_url,
 )
+# ────────────────────── 任务依赖图（DAG）──────────────────────
+#
+# 背景：TodoWrite 原本是一张**平铺列表**，模型看不出哪些任务互不依赖，
+# 于是再并行的活也是一个一个串行做。而 workflow.py 里早就有一套可用的
+# DAG 引擎（_detect_cycle / _topo_layers），只是从来没接到任务列表上。
+# 这里不另写一套：直接复用，并把"哪些已解除阻塞、可并行下发"翻译成
+# 模型每次触碰任务列表都能看到的一句话。
+#
+# 刻意**不做**调度器：workflow.run_workflow 已经负责"按层并行跑"，
+# 主循环 execute_tools_parallel 也能并发执行同一轮里的多个 SubAgent。
+# 缺的一直不是调度能力，而是模型不知道该并发哪些。
+
+def _analyze_dag(steps):
+    """对 [{"id":..,"depends_on":[..]}] 做环检测 + 拓扑分层。
+
+    复用 workflow 的实现（唯一真源）。返回 {"cycle": str, "layers": [[id,..],..]}。
+    cycle 非空表示成环，此时 layers 是不完整的（环上的节点不会出现）。
+    """
+    steps = steps or []
+    if not steps:
+        return {"cycle": "", "layers": []}
+    try:
+        from .. import workflow as _wf
+        cycle = _wf._detect_cycle(steps) or ""
+        layers = _wf._topo_layers(steps) or []
+    except Exception as e:  # 依赖分析不能拖垮主流程
+        return {"cycle": "依赖分析失败：%s: %s" % (type(e).__name__, e), "layers": []}
+    return {"cycle": cycle, "layers": layers}
+
+
+def _normalize_todos(todos):
+    """把模型给的 todo 列表洗成可判依赖的形状。返回 (normalized, warnings)。
+
+    三件必须做的事，缺一件后面的 DAG 计算就会炸或失真：
+      1. id 缺失/重复 —— 重复 id 会让依赖指向错人；
+      2. depends_on 可能是字符串而不是数组（模型常这么给）；
+      3. 悬空依赖（指向不存在的 id）—— _detect_cycle 里会直接 KeyError。
+    清洗掉的每一项都记进 warnings，让模型知道自己的输入被改了什么。
+    """
+    out, warnings = [], []
+    seen = set()
+    for i, t in enumerate(todos or []):
+        if not isinstance(t, dict):
+            warnings.append("第 %d 项不是对象，已忽略" % (i + 1))
+            continue
+        tid = str(t.get("id") or ("task-%d" % (i + 1)))
+        if tid in seen:
+            warnings.append("任务 ID 重复：%s（同名后续项已忽略）" % tid)
+            continue
+        seen.add(tid)
+
+        deps_raw = t.get("depends_on") or []
+        if isinstance(deps_raw, str):
+            deps_raw = [deps_raw]
+        deps = []
+        for d in deps_raw or []:
+            ds = str(d)
+            if ds == tid:
+                warnings.append("任务 %s 依赖自己，已忽略" % tid)
+                continue
+            if ds not in deps:
+                deps.append(ds)
+
+        item = dict(t)
+        item["id"] = tid
+        item["content"] = t.get("content") or ""
+        item["status"] = t.get("status") or "pending"
+        item["priority"] = t.get("priority") or "medium"
+        item["depends_on"] = deps
+        out.append(item)
+
+    ids = {t["id"] for t in out}
+    for t in out:
+        kept = []
+        for d in t["depends_on"]:
+            if d in ids:
+                kept.append(d)
+            else:
+                warnings.append("任务 %s 依赖了不存在的任务 %s，已忽略该依赖" % (t["id"], d))
+        t["depends_on"] = kept
+    return out, warnings
+
+
+def _todo_ready(todos):
+    """算「现在能开工什么」。返回 dict。
+
+    ready   —— 待执行且依赖全部 completed 的任务 id（同一批可并行）
+    blocked —— 待执行但有依赖没完成，waiting_on 列出还差谁
+    """
+    norm, warnings = _normalize_todos(todos)
+    dag = _analyze_dag([{"id": t["id"], "depends_on": list(t["depends_on"])} for t in norm])
+    status = {t["id"]: t.get("status") or "pending" for t in norm}
+
+    ready, blocked = [], []
+    for t in norm:
+        tid = t["id"]
+        if status.get(tid) != "pending":
+            continue
+        unmet = sorted(d for d in t["depends_on"] if status.get(d) != "completed")
+        if unmet:
+            blocked.append({"id": tid, "waiting_on": unmet})
+        else:
+            ready.append(tid)
+
+    return {
+        "todos": norm,
+        "warnings": warnings,
+        "cycle": dag["cycle"],
+        "layers": dag["layers"],
+        "ready": ready,
+        "blocked": blocked,
+    }
+
+
+def _ready_hint(analysis, max_ready=8, max_blocked=6):
+    """把可开工/阻塞翻译成模型看得懂的一句话（纯函数）。"""
+    by_id = {t["id"]: t for t in (analysis.get("todos") or [])}
+    lines = []
+    if analysis.get("cycle"):
+        lines.append("⚠️ 依赖成环，无法拓扑分层：%s（成环的任务永远不会被判定为可开工）"
+                     % analysis["cycle"])
+
+    ready = analysis.get("ready") or []
+    blocked = analysis.get("blocked") or []
+
+    def _label(tid):
+        c = (by_id.get(tid, {}).get("content") or "").strip()
+        return "%s %s" % (tid, c[:20]) if c else str(tid)
+
+    if ready:
+        shown = "、".join(_label(i) for i in ready[:max_ready])
+        more = " 等 %d 个" % (len(ready) - max_ready) if len(ready) > max_ready else ""
+        if len(ready) > 1:
+            lines.append("▶ 可立即开工（这 %d 个互不依赖，**可在同一轮里并行下发**）：%s%s"
+                         % (len(ready), shown, more))
+        else:
+            lines.append("▶ 可立即开工：%s" % shown)
+    elif not blocked:
+        lines.append("▶ 没有待执行的任务")
+
+    if blocked:
+        shown = "、".join("%s（等 %s）" % (b["id"], "、".join(b["waiting_on"]))
+                         for b in blocked[:max_blocked])
+        more = " 等 %d 个" % (len(blocked) - max_blocked) if len(blocked) > max_blocked else ""
+        lines.append("⛓ 被阻塞：%s%s" % (shown, more))
+    return "\n".join(lines)
+
+
 def _todo_write(todos, emit):
-    """TodoWrite tool: create/update a task list shown in the UI."""
+    """TodoWrite tool: create/update a task list shown in the UI.
+
+    支持 depends_on 声明依赖；工具会回告哪些任务已解除阻塞、可并行。
+    """
     global _TODO_STORE
-    _TODO_STORE[:] = list(todos)  # sync to store so TaskUpdate can modify individual items
+    analysis = _todo_ready(todos)
+    norm = analysis["todos"]
+    _TODO_STORE[:] = norm  # sync to store so TaskUpdate can modify individual items
     if emit:
-        emit({"type": "todo_update", "todos": todos})
-    completed = sum(1 for t in todos if t.get("status") == "completed")
-    in_progress = sum(1 for t in todos if t.get("status") == "in_progress")
-    pending = sum(1 for t in todos if t.get("status") == "pending")
-    return (f"[TodoWrite] 任务列表已更新："
-            f"{completed}/{len(todos)} 完成，{in_progress} 进行中，{pending} 待执行")
+        emit({"type": "todo_update", "todos": norm})
+    completed = sum(1 for t in norm if t.get("status") == "completed")
+    in_progress = sum(1 for t in norm if t.get("status") == "in_progress")
+    pending = sum(1 for t in norm if t.get("status") == "pending")
+    msg = (f"[TodoWrite] 任务列表已更新："
+           f"{completed}/{len(norm)} 完成，{in_progress} 进行中，{pending} 待执行")
+    hint = _ready_hint(analysis)
+    if hint:
+        msg += "\n" + hint
+    if analysis["warnings"]:
+        msg += "\n⚠️ 输入已修正：" + "；".join(analysis["warnings"][:5])
+    return msg
 
 # In-process task store for TaskUpdate (lightweight single-task status updates)
 _TODO_STORE = []
@@ -41,6 +200,10 @@ def _task_update(task_id, status, emit):
 
     Much cheaper than TodoWrite (no need to re-send the full list).
     Modifies the in-place store and emits todo_update with the full list.
+
+    附带依赖守卫：把还没满足依赖的任务标成 completed / in_progress 会让
+    依赖图失真（下游会以为可以开工了）。这里**不硬拦**（模型有时确实提前
+    做完了），但必须吭声，并回告更新后的可开工集合。
     """
     global _TODO_STORE
     if not _TODO_STORE:
@@ -48,18 +211,34 @@ def _task_update(task_id, status, emit):
         return f"[TaskUpdate] 错误：没有活跃的任务列表（需要先调用 TodoWrite）"
     # Find and update the task
     updated = False
+    hit = None
     for t in _TODO_STORE:
         if t.get("id") == str(task_id) or t.get("id") == task_id:
-            old = t.get("status", "?")
             t["status"] = status
+            hit = t
             updated = True
             break
     if not updated:
         return f"[TaskUpdate] 警告：未找到 ID={task_id} 的任务"
+
+    guard = ""
+    if hit is not None and status in ("completed", "in_progress"):
+        st = {x.get("id"): (x.get("status") or "pending") for x in _TODO_STORE}
+        unmet = sorted(d for d in (hit.get("depends_on") or []) if st.get(d) != "completed")
+        if unmet:
+            guard = ("\n⚠️ 依赖未满足：任务 %s 依赖 %s 还没标记 completed，"
+                     "现在就标 %s 会让下游误以为可以开工。"
+                     "如果确实提前做完了，请先把依赖任务补标为 completed。"
+                     % (hit["id"], "、".join(unmet), status))
+
     if emit:
         emit({"type": "todo_update", "todos": list(_TODO_STORE)})
     completed = sum(1 for t in _TODO_STORE if t.get("status") == "completed")
-    return f"[TaskUpdate] 任务 {task_id}: {status} ({completed}/{len(_TODO_STORE)} 完成)"
+    msg = f"[TaskUpdate] 任务 {task_id}: {status} ({completed}/{len(_TODO_STORE)} 完成)"
+    hint = _ready_hint(_todo_ready(_TODO_STORE))
+    if hint:
+        msg += "\n" + hint
+    return msg + guard
 
 def _plan(summary, steps, emit, abort_check, plan_callback=None):
     """Plan tool: submit a plan for user approval. Blocks until user decides.
@@ -100,22 +279,18 @@ def _plan(summary, steps, emit, abort_check, plan_callback=None):
             total_files.add(f)
 
     # Compute parallel groups (topological layers)
+    #
+    # ★ 这里以前手抄了一份拓扑分层，而且成环时把剩余步骤**静默**塞进最后一层。
+    #   后果：环上的步骤看起来进了某一层，实际永远不会被判定为可执行，
+    #   界面上却一切正常。现在改成复用 workflow 的 DAG 引擎（唯一真源），
+    #   成环就明确报错 —— 静默是这类缺陷最难排查的部分。
     step_ids = {s["id"] for s in normalized_steps}
-    deps_map = {s["id"]: set(s["depends_on"]) & step_ids for s in normalized_steps}
-    layers = []
-    remaining = set(step_ids)
-    placed = set()
-    while remaining:
-        layer = set()
-        for sid in remaining:
-            if deps_map[sid].issubset(placed):
-                layer.add(sid)
-        if not layer:
-            # Circular dependency — just add all remaining as last layer
-            layer = remaining
-        layers.append(sorted(layer))
-        placed |= layer
-        remaining -= layer
+    for s in normalized_steps:
+        s["depends_on"] = [d for d in s["depends_on"] if d in step_ids and d != s["id"]]
+    dag = _analyze_dag([{"id": s["id"], "depends_on": list(s["depends_on"])}
+                        for s in normalized_steps])
+    layers = dag["layers"]
+    cycle_err = dag["cycle"]
 
     # Build enriched plan data
     plan_data = {
@@ -127,9 +302,27 @@ def _plan(summary, steps, emit, abort_check, plan_callback=None):
             "total_files": len(total_files),
             "risk_counts": risk_counts,
             "parallel_layers": len(layers),
+            "has_cycle": bool(cycle_err),
         },
         "parallel_layers": layers,
+        "cycle_error": cycle_err,
     }
+
+    # 成环提示：四条返回路径都要带上，别只在某一支说
+    cycle_note = ""
+    if cycle_err:
+        cycle_note = ("\n\n⚠️ 计划的步骤依赖成环：%s\n"
+                      "成环的步骤无法被分层执行（它们永远等不到上游完成）。"
+                      "请修正 depends_on 后重新提交。" % cycle_err)
+
+    # 并行批次：告诉模型哪些步骤可以在同一轮里一起下发
+    def _batch_note():
+        if len(layers) <= 1:
+            return ""
+        parts = ["\n\n🔀 并行批次（同批次内互不依赖，可在同一轮里并行下发）："]
+        for i, layer in enumerate(layers, 1):
+            parts.append("\n  第 %d 批：%s" % (i, "、".join(layer)))
+        return "".join(parts)
 
     if plan_callback:
         # ★ 三态返回（2026-09-16）：
@@ -161,7 +354,7 @@ def _plan(summary, steps, emit, abort_check, plan_callback=None):
                 "  3) 把你已经确认的结论先完整讲给用户听 —— 哪怕计划没批，"
                 "分析结果也不该被浪费。"
             )
-            return note
+            return note + cycle_note
         if approved:
             msg = f"[Plan] ✅ 计划已批准！\n\n{summary}\n\n"
             msg += f"📊 共 {len(normalized_steps)} 个步骤，预估约 {total_estimate} 分钟"
@@ -172,8 +365,9 @@ def _plan(summary, steps, emit, abort_check, plan_callback=None):
                 risk_icon = {"low": "🟢", "medium": "🟡", "high": "🔴"}.get(s["risk"], "⚪")
                 time_str = f"（~{s['estimated_minutes']}min）" if s["estimated_minutes"] else ""
                 msg += f"\n  {s['id']}. {risk_icon} {s['title']}{time_str}"
-            return msg
-        return "[Plan] ❌ 计划被用户拒绝。请根据用户反馈调整方案后重新提交。"
+            return msg + _batch_note() + cycle_note
+        return ("[Plan] ❌ 计划被用户拒绝。请根据用户反馈调整方案后重新提交。"
+                + cycle_note)
 
     if emit:
         emit({"type": "plan_submitted", "plan": plan_data})
@@ -187,4 +381,4 @@ def _plan(summary, steps, emit, abort_check, plan_callback=None):
         risk_icon = {"low": "🟢", "medium": "🟡", "high": "🔴"}.get(s["risk"], "⚪")
         time_str = f"（~{s['estimated_minutes']}min）" if s["estimated_minutes"] else ""
         msg += f"\n  {s['id']}. {risk_icon} {s['title']}{time_str}"
-    return msg
+    return msg + _batch_note() + cycle_note

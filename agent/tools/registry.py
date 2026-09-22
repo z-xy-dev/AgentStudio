@@ -247,7 +247,10 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "TodoWrite",
-            "description": "创建或更新任务列表，用于跟踪多步骤工作的进度。首次调用时传入完整的任务列表，后续调用更新各任务状态。前端会实时渲染任务面板。",
+            "description": ("创建或更新任务列表，用于跟踪多步骤工作的进度。首次调用时传入完整的任务列表，"
+                            "后续调用更新各任务状态。前端会实时渲染任务面板。\n"
+                            "可用 depends_on 声明任务间的依赖关系；工具会回告哪些任务已解除阻塞、"
+                            "可以在同一轮里并行下发（互不依赖的任务不要串行做）。"),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -260,7 +263,8 @@ TOOLS = [
                                 "id": {"type": "string", "description": "任务ID（如 '1', '2', '3'）"},
                                 "content": {"type": "string", "description": "任务描述"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "pending=待执行, in_progress=执行中, completed=已完成"},
-                                "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"}
+                                "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"},
+                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "本任务依赖的任务ID列表；只有这些任务全部 completed 后本任务才可开工。不依赖任何任务就留空或不传。"}
                             },
                             "required": ["id", "content", "status", "priority"],
                         },
@@ -275,7 +279,10 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "TaskUpdate",
-            "description": "更新单个任务的状态（完成/进行中）。比 TodoWrite 更轻量，只需传 task_id 和新状态。每完成一个子步骤就应调用一次，让用户实时看到进度。",
+            "description": ("更新单个任务的状态（完成/进行中）。比 TodoWrite 更轻量，只需传 task_id 和新状态。"
+                            "每完成一个子步骤就应调用一次，让用户实时看到进度。"
+                            "调用后会回告哪些任务因此解除阻塞、可以开工（多个互不依赖的可并行下发）；"
+                            "若依赖还没完成就标 completed，会被提示依赖未满足。"),
             "parameters": {
                 "type": "object",
                 "properties": {

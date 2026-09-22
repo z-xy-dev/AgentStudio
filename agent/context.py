@@ -317,7 +317,7 @@ def build_system_prompt(project_dir, config):
         "Write（创建或覆盖文件）",
         "Glob / Grep（文件名匹配 / 内容正则搜索）",
         "SearchCodebase（语义搜索代码库，基于 BM25，理解代码意图而非字符串匹配）",
-        "TodoWrite（任务列表管理，跟踪多步骤进度）",
+        "TodoWrite（任务列表管理，支持 depends_on 依赖，跟踪多步骤进度）",
         "Plan（提交实施计划，等待用户审批后再执行）",
         "MultiEdit（同一文件多处批量替换）",
         "Git 工具（GitStatus / GitDiff / GitLog / GitCommit）",
@@ -405,6 +405,11 @@ def build_system_prompt(project_dir, config):
    - 分步骤说明（每步做什么、改哪些文件、预期效果）
    - 用户审批后才执行
 3. **任务跟踪**：多步骤工作用 TodoWrite 工具创建任务列表，实时更新各任务状态（pending → in_progress → completed）。
+   - 任务之间有先后依赖时，用 `depends_on` 声明（值为依赖的任务 ID 列表）。工具会据此算出依赖图，
+     并在每次调用后回告「哪些任务已解除阻塞、可以开工」。
+   - **回告里标记为互不依赖的多个任务，必须在同一轮里一起下发**（并行），不要一个一个串行做。
+     已具备并行执行能力，串行只会白白拉长耗时。
+   - 不要依赖还没完成就把它标成 completed —— 会让下游误判为可开工，工具也会提示依赖未满足。
 4. **精确编辑**：修改文件优先用 Edit 或 MultiEdit（同一文件多处修改用 MultiEdit）。新建文件用 Write。
 5. **审查意识**：你的每次文件修改都会生成 diff 供用户审查。请确保修改精确、最小化。
 

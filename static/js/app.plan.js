@@ -96,6 +96,21 @@ async function checkPendingPlans(force) {
 }
 
 // ===================== Todo 列表 =====================
+
+// 依赖图：算出每个 pending 任务还在等谁（后端 TaskWrite 已按同一套规则算过，
+// 这里只是把它显示出来，保证界面和模型看到的口径一致）
+function _todoWaitingMap(todos) {
+  const st = {};
+  (todos || []).forEach(t => { st[String(t.id)] = t.status || 'pending'; });
+  const out = {};
+  (todos || []).forEach(t => {
+    if ((t.status || 'pending') !== 'pending') return;
+    const unmet = (t.depends_on || []).filter(d => st[String(d)] !== 'completed');
+    if (unmet.length) out[String(t.id)] = unmet.map(String);
+  });
+  return out;
+}
+
 function renderTodos() {
   if (!state.todos || state.todos.length === 0) {
     el.todoPanel.hidden = true;
@@ -108,14 +123,22 @@ function renderTodos() {
     in_progress: '<span class="todo-status-spinner"></span>',
     completed: '<span class="todo-status-check">✓</span>'
   };
-  el.todoList.innerHTML = state.todos.map((t, i) => `
+  const waitingMap = _todoWaitingMap(state.todos);
+  el.todoList.innerHTML = state.todos.map((t, i) => {
+    const waiting = waitingMap[String(t.id)];
+    const depHtml = waiting
+      ? `<span class="todo-dep" title="被阻塞：等待任务 ${escapeHtml(waiting.join('、'))} 完成">⛓${escapeHtml(waiting.join('、'))}</span>`
+      : '';
+    return `
     <div class="todo-item todo-${t.status || 'pending'}" draggable="true" data-todo-idx="${i}">
       <span class="todo-drag-handle" title="拖拽排序">⠿</span>
       <span class="todo-status">${statusHtml[t.status] || statusHtml.pending}</span>
       <span class="todo-priority">${priorityIcon[t.priority] || '🟡'}</span>
       <span class="todo-content ${t.status === 'completed' ? 'todo-done' : ''}">${escapeHtml(t.content || '')}</span>
+      ${depHtml}
     </div>
-  `).join('');
+  `;
+  }).join('');
   _setupTodoDragSort();
 }
 
