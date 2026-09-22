@@ -88,11 +88,19 @@ check("大批量变更时 _try_incremental 返回 False", idx5._try_incremental(
 idx5.build()
 check("退回全量后仍能检索", any("mod1" in x.get("path", "") for x in idx5.search("gamma_1", top_k=5)))
 
-print("\n== max_files 可配置 ==")
-from agent.codeindex import DEFAULT_MAX_FILES
-check("默认上限已提高到 2000", DEFAULT_MAX_FILES == 2000, DEFAULT_MAX_FILES)
+print("\n== 容量预算可配置 ==")
+from agent.codeindex import DEFAULT_MAX_FILES, DEFAULT_MAX_CHUNKS
+# 断言属性而非写死数字：默认值会随模型/仓库规模调整，绑死数字是定时炸弹
+check("默认文件上限够企业级仓库（>=10000）", DEFAULT_MAX_FILES >= 10000, DEFAULT_MAX_FILES)
+# chunk 预算必须独立于文件数：旧实现的 max_files*10 把两层预算耦合死了，
+# 文件上限一提，chunk 上限跟着变，等于换了个隐形天花板
+check("chunk 预算独立于文件上限", DEFAULT_MAX_CHUNKS > DEFAULT_MAX_FILES,
+      f"files={DEFAULT_MAX_FILES} chunks={DEFAULT_MAX_CHUNKS}")
 i6 = CodeIndex(proj, max_files=2)
 check("可显式传入上限", i6.max_files == 2, i6.max_files)
+i6.build()
+check("小上限时截断被记进台账", i6.truncation_info()["walk_truncated"] is True,
+      i6.truncation_info())
 
 shutil.rmtree(tmp, ignore_errors=True)
 print(f"\n结果: {ok} 通过 / {fail} 失败")

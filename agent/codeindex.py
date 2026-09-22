@@ -340,13 +340,85 @@ def _fuzzy_match(query_term, vocab, max_dist=2):
 # CodeIndex
 # ──────────────────────────────────────────────
 
-# 单项目最多索引多少个文件。原先硬编码 500，稍大一点的项目就会被截断、
-# 检索结果缺斤少两。可用环境变量 AGENTSTUDIO_INDEX_MAX_FILES 覆盖。
-DEFAULT_MAX_FILES = int(os.environ.get("AGENTSTUDIO_INDEX_MAX_FILES", "2000"))
+# ── 索引容量预算（2026-09-22 改：企业级长项目不再按文件数硬砍）──
+#
+# 旧默认值 2000 会在 _walk_files() 里被静默截断，而且是按 os.walk 的遍历顺序砍
+# —— 表现为"某个子目录凭空消失"，检索看起来正常、其实残缺，模型拿着不完整的
+# 证据下结论。现在拆成两层各自独立的预算：
+#   ① max_files：参与索引的文件数上限（兜底级，默认 20000）
+#   ② max_chunks：切块总数上限（真正的内存约束，默认 60000）
+# 任一命中都必须记进 truncation_info() 并对用户吭声 —— 绝不静默。
+# 覆盖方式：环境变量，或 config.json 的 agent.code_index_max_files / code_index_max_chunks。
+DEFAULT_MAX_FILES = int(os.environ.get("AGENTSTUDIO_INDEX_MAX_FILES", "20000"))
+DEFAULT_MAX_CHUNKS = int(os.environ.get("AGENTSTUDIO_INDEX_MAX_CHUNKS", "60000"))
+
+# 收集路径阶段的绝对上限（只遍历目录项、不读文件内容，很便宜）。
+# 这是防病态仓库（比如忘了 ignore 的 node_modules）把扫描拖死的保险丝。
+DEFAULT_SCAN_LIMIT = int(os.environ.get("AGENTSTUDIO_INDEX_SCAN_LIMIT", "100000"))
 
 # 增量重建的触发上限：变更文件数超过这个比例就走全量（增量反而更慢更复杂）
 INCREMENTAL_MAX_CHANGE_RATIO = 0.3
 INCREMENTAL_MAX_CHANGE_FILES = 200
+
+# ── 截断时"保留谁"的启发式 ──
+# 按遍历顺序砍会整目录消失；按分数砍至少能保住主干源码。
+_PRIORITY_BOOST_DIRS = (
+    "src/", "lib/", "app/", "core/", "pkg/", "packages/", "internal/",
+    "server/", "api/", "service/", "services/", "model/", "models/",
+    "controller/", "controllers/", "domain/", "usecase/", "usecases/",
+)
+# 轻惩罚：有语义只是优先级低（测试、文档、示例）—— 丢了可惜，但可丢
+_PRIORITY_PENALTY_PARTS = (
+    "test", "tests", "spec", "specs", "__tests__", "docs", "doc",
+    "examples", "example", "demo", "demos", "fixtures", "mocks", "migrations",
+)
+# 重惩罚：生成物与第三方代码 —— 检索它们几乎没有价值，最先丢
+_PRIORITY_JUNK_PARTS = (
+    "vendor", "third_party", "thirdparty", "dist", "build", "generated",
+    "node_modules", "__pycache__", ".cache", "coverage", "site-packages",
+)
+_PRIORITY_PENALTY_SUFFIX = (".min.js", ".min.css", ".lock", ".map", ".snap")
+
+
+def _resolve_int(value, default, minimum=1):
+    """把配置值解析成 >= minimum 的整数；None / 空串 / 非法值一律回落 default。
+
+    刻意不用 `value or default`：`0` 与 `'0'` 会被 or 吞掉，静默变成默认值，
+    这种"配了却不生效"最伤信任。
+    """
+    if value is None or value == "":
+        return default
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return n if n >= minimum else default
+
+
+def _file_priority(rel):
+    """索引预算不足时决定保留哪些文件，分数高的先保留。
+
+    刻意做成纯函数（无 IO、无状态）以便单测。判据只依赖路径本身——walk 阶段
+    还没读文件内容，用大小/内容做判据会让收集过程变贵。
+    """
+    low = rel.lower()
+    score = 1.0
+    if "/" + low in _PRIORITY_BOOST_DIRS or any(
+        low.startswith(d) or ("/" + d) in low for d in _PRIORITY_BOOST_DIRS
+    ):
+        score += 0.6
+    parts = low.split("/")
+    penalty_hits = sum(1 for p in parts if p in _PRIORITY_PENALTY_PARTS)
+    if penalty_hits:
+        score -= 0.3 * penalty_hits
+    junk_hits = sum(1 for p in parts if p in _PRIORITY_JUNK_PARTS)
+    if junk_hits:
+        score -= 0.8 * junk_hits
+    if low.endswith(_PRIORITY_PENALTY_SUFFIX):
+        score -= 0.8
+    # 同分时浅路径优先：贴着根目录的通常是主干，嵌套极深的常是生成物
+    score -= 0.02 * min(low.count("/"), 20)
+    return score
 
 
 class CodeIndex:
@@ -354,9 +426,24 @@ class CodeIndex:
 
     def __init__(self, project_dir, max_files=None, config=None):
         self.project_dir = os.path.abspath(project_dir)
-        self.max_files = int(max_files or DEFAULT_MAX_FILES)
         # 配置快照（含 embedding 后端信息）。为空时纯 BM25，功能不受影响。
         self._config = config or {}
+        _cfg_agent = (self._config.get("agent") or {})
+        # 优先级：显式参数 > config.json > 环境变量/内置默认
+        self.max_files = _resolve_int(
+            max_files if max_files is not None else _cfg_agent.get("code_index_max_files"),
+            DEFAULT_MAX_FILES)
+        self.max_chunks = _resolve_int(_cfg_agent.get("code_index_max_chunks"),
+                                       DEFAULT_MAX_CHUNKS)
+        self.scan_limit = _resolve_int(_cfg_agent.get("code_index_scan_limit"),
+                                       DEFAULT_SCAN_LIMIT)
+
+        # ── 截断台账：任何一次裁剪都要能事后查到，绝不静默 ──
+        self._files_total = 0      # 扫描到的候选文件数
+        self._files_dropped = 0    # 因超预算被丢掉的文件数
+        self._scan_truncated = False   # 扫描阶段就撞到 scan_limit
+        self._walk_truncated = False   # 参与索引的文件不全
+        self._chunks_truncated = False # 切块数撞到 max_chunks
         self._built = False
         self._build_time = 0
         # 下一个可用的 doc_id（增量重建时不能从 0 开始，否则会覆盖已有 doc）
@@ -417,8 +504,18 @@ class CodeIndex:
                 if is_ignored(rel) or not self._should_index(fp):
                     continue
                 files.append((fp, rel))
-            if len(files) >= self.max_files:
+            # 只在扫描阶段撞上限时才停。这一档比索引预算高得多，目的是
+            # "先摸清全貌再决定留谁"，而不是像旧实现那样"遍历到哪算哪"——
+            # 后者会按目录遍历顺序把整个子目录砍掉，且毫无提示。
+            if len(files) >= self.scan_limit:
+                self._scan_truncated = True
                 break
+        self._files_total = len(files)
+        if len(files) > self.max_files:
+            files.sort(key=lambda item: (-_file_priority(item[1]), item[1]))
+            files = files[:self.max_files]
+        self._files_dropped = max(0, self._files_total - len(files))
+        self._walk_truncated = bool(self._files_dropped or self._scan_truncated)
         return files
 
     # ──────────────────────────────────────────────
@@ -705,7 +802,8 @@ class CodeIndex:
 
             self._next_doc_id += 1
             added += 1
-            if self._next_doc_id >= self.max_files * 10:
+            if self._next_doc_id >= self.max_chunks:
+                self._chunks_truncated = True
                 break
         return added
 
@@ -939,7 +1037,8 @@ class CodeIndex:
         self._vectors = {}
         for rel, content in file_contents.items():
             self._add_file_chunks(rel, content, pending=pending)
-            if self._next_doc_id >= self.max_files * 10:
+            if self._next_doc_id >= self.max_chunks:
+                self._chunks_truncated = True
                 break
 
         # Phase 3: 语义向量（可选；无后端时内部直接返回，不拖慢建索引）
@@ -1115,6 +1214,24 @@ class CodeIndex:
         except Exception:
             return ''
 
+    def truncation_info(self):
+        """索引有没有被裁过、裁了多少 —— 任何一次裁剪都必须在这里查得到。
+
+        存在的理由：检索结果"看着正常其实是残缺的"是最难发现的一类错误，
+        模型会拿着不完整的证据下结论。宁可多报，不可静默。
+        """
+        return {
+            'walk_truncated': bool(self._walk_truncated),
+            'scan_truncated': bool(self._scan_truncated),
+            'chunks_truncated': bool(self._chunks_truncated),
+            'files_total': int(self._files_total),
+            'files_kept': int(max(0, self._files_total - self._files_dropped)),
+            'files_dropped': int(self._files_dropped),
+            'max_files': int(self.max_files),
+            'max_chunks': int(self.max_chunks),
+            'scan_limit': int(self.scan_limit),
+        }
+
     def stats(self):
         return {
             'built': self._built,
@@ -1134,6 +1251,7 @@ class CodeIndex:
                 'coverage': round(len(self._vectors) / self._num_docs, 3) if self._num_docs else 0,
             },
             'persisted': getattr(self, '_persisted', False),
+            'truncation': self.truncation_info(),
             'dependency_graph': {
                 'files_with_deps': len(self._file_deps),
                 'total_deps': sum(len(d) for d in self._file_deps.values()),
@@ -1206,6 +1324,13 @@ class CodeIndex:
                 'file_importance': self._file_importance,
                 # 增量重建时新 doc 的 id 起点（旧索引缺此字段时用 max+1 兜底）
                 'next_doc_id': self._next_doc_id,
+                # ── 容量台账 ──
+                # version 保持 3：旧索引只是缺这几个字段，load 时按"未截断"兜底
+                # 即可，不必让所有人的索引失效重建。
+                'files_total': self._files_total,
+                'files_dropped': self._files_dropped,
+                'walk_truncated': self._walk_truncated,
+                'chunks_truncated': self._chunks_truncated,
                 # ── v3：语义向量 ──
                 'vectors': self._vectors,
                 'emb_dim': self._emb_dim,
@@ -1260,6 +1385,15 @@ class CodeIndex:
                 self._vectors = {}
                 self._emb_dim = 0
                 self._emb_backend = ''
+            # 容量台账：旧索引没有这几个字段，按"未截断"兜底（安全侧：宁可少报）
+            self._files_total = int(data.get('files_total') or 0)
+            self._files_dropped = int(data.get('files_dropped') or 0)
+            self._walk_truncated = bool(data.get('walk_truncated') or self._files_dropped)
+            self._chunks_truncated = bool(data.get('chunks_truncated'))
+            # 磁盘上的索引本身也可能已超预算（比如上限后来被调小了）——
+            # 这种"索引超预算"同样要记账，否则检索结果悄悄不全。
+            if self._next_doc_id >= self.max_chunks:
+                self._chunks_truncated = True
             self._built = True
             self._persisted = True
             return True
@@ -1277,14 +1411,21 @@ _INDEX_CACHE = {}
 def get_index(project_dir, max_files=None, config=None):
     key = os.path.abspath(project_dir)
     # 缓存 key 带上 max_files，避免换了上限却复用旧实例
-    ck = (key, int(max_files or DEFAULT_MAX_FILES))
+    ck = (key, _resolve_int(max_files, DEFAULT_MAX_FILES))
     idx = _INDEX_CACHE.get(ck)
     if idx is None:
-        idx = CodeIndex(key, max_files=ck[1], config=config)
+        idx = CodeIndex(key, max_files=max_files, config=config)
         _INDEX_CACHE[ck] = idx
     elif config:
         # 复用实例时也要更新配置快照，否则换了 embedding 设置不生效
         idx._config = config
+        # 容量预算同样要跟着 config 走，否则改了 code_index_max_chunks 不生效
+        _a = (config.get("agent") or {})
+        idx.max_files = _resolve_int(
+            max_files if max_files is not None else _a.get("code_index_max_files"),
+            DEFAULT_MAX_FILES)
+        idx.max_chunks = _resolve_int(_a.get("code_index_max_chunks"), DEFAULT_MAX_CHUNKS)
+        idx.scan_limit = _resolve_int(_a.get("code_index_scan_limit"), DEFAULT_SCAN_LIMIT)
     return idx
 
 
