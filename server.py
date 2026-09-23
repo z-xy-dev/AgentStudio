@@ -519,8 +519,18 @@ _SEARCH_USAGE_TTL = 60
 
 @app.route("/api/balance", methods=["GET"])
 def api_balance():
-    """Query account balance for every enabled model (where supported)."""
-    return jsonify({"balances": billing.query_all_balances(config)})
+    """Query account balance for every enabled model (where supported).
+
+    同时下发 ``peak_windows``（峰值计价时段，北京时间）：前端展示"预估花费"时
+    需要按 peak_multiplier 加倍，但**时段判定必须由后端给出**——前端时钟可能是
+    错的（时区/时间不准），且两份硬编码的"9-12 算高峰"迟早会漂移。
+    """
+    try:
+        pw = harness.peak_windows_bj()
+    except Exception:
+        pw = []
+    return jsonify({"balances": billing.query_all_balances(config),
+                    "peak_windows": pw})
 
 @app.route("/api/search/usage", methods=["GET"])
 def api_search_usage():
@@ -1138,16 +1148,17 @@ def chat_agent():
         if ev.get("type") == "image":
             turn_images.append({k: ev.get(k) for k in ("url", "data", "prompt")})
         if ev.get("type") == "usage":
-            try:
-                u = ev.get("usage") or {}
-                usage_store.record(
-                    ev.get("model_id") or "main",
-                    u.get("prompt_tokens", 0),
-                    u.get("completion_tokens", 0),
-                    u.get("total_tokens", 0),
-                )
-            except Exception:
-                pass
+                try:
+                    u = ev.get("usage") or {}
+                    usage_store.record(
+                        ev.get("model_id") or "main",
+                        u.get("prompt_tokens", 0),
+                        u.get("completion_tokens", 0),
+                        u.get("total_tokens", 0),
+                        u.get("prompt_cache_hit_tokens", 0),
+                    )
+                except Exception:
+                    pass
         # ── 长任务运行态：从事件流里捡进度 ──
         # 刻意放在 server 侧而不是 loop.py 里：loop 一行都不用改，回归面最小。
         try:
@@ -1371,7 +1382,8 @@ def chat_agent():
                     u = ev.get("usage") or {}
                     usage_store.record(ev.get("model_id") or "main",
                                        u.get("prompt_tokens", 0), u.get("completion_tokens", 0),
-                                       u.get("total_tokens", 0))
+                                       u.get("total_tokens", 0),
+                                       u.get("prompt_cache_hit_tokens", 0))
                 except Exception:
                     pass
             # ★ 后台任务的活动必须实时可见（2026-09-19"又停了"：后台跑 8 分钟 UI 纹丝
@@ -3833,7 +3845,8 @@ def _spawn_automation(autom):
                 try:
                     u = ev.get("usage") or {}
                     usage_store.record(ev.get("model_id") or "main", u.get("prompt_tokens", 0),
-                                       u.get("completion_tokens", 0), u.get("total_tokens", 0))
+                                       u.get("completion_tokens", 0), u.get("total_tokens", 0),
+                                       u.get("prompt_cache_hit_tokens", 0))
                 except Exception:
                     pass
 

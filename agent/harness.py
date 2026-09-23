@@ -199,6 +199,19 @@ def resolve_pricing(config, model_id):
     return None
 
 
+_PEAK_WINDOWS_BJ = ((9, 12), (14, 18))   # 北京时间，end 不含；与 _peak_now 保持一致
+
+
+def peak_windows_bj():
+    """峰值计价时段（北京时间整点区间），供前端复用，避免两处各写一份判断。
+
+    返回 ``[{"start": 9, "end": 12}, {"start": 14, "end": 18}]``（end 不含）。
+    **唯一真源是 _PEAK_WINDOWS_BJ**：前端只负责"当前小时在不在窗口里"，
+    时段本身的定义由这里下发，将来改时段只需改这一个常量。
+    """
+    return [{"start": a, "end": b} for a, b in _PEAK_WINDOWS_BJ]
+
+
 def _peak_now(_now=None):
     """现在是否处于服务商高峰时段（北京时间 9:00-12:00、14:00-18:00）。
 
@@ -209,7 +222,7 @@ def _peak_now(_now=None):
     ts = _now if _now is not None else time.time()
     bj = _dt.datetime.fromtimestamp(ts, _dt.timezone(_dt.timedelta(hours=8)))
     h = bj.hour
-    return (9 <= h < 12) or (14 <= h < 18)
+    return any(a <= h < b for a, b in _PEAK_WINDOWS_BJ)
 
 
 def _cost(price, prompt_tokens, completion_tokens, cache_hit_tokens=0, _now=None):

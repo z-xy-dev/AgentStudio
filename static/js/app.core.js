@@ -20,6 +20,10 @@ const state = {
   modelBlocked: {},      // model_id -> true（thinking 档，多轮必然失败；仅提示不自动切换）
   backgroundMode: false, // 🚀 后台运行：本次发送转入后台线程，完成后通知
   tabComplete: true,     // ⌨ Tab 行内补全（可在设置里关闭）
+  // 🌗 服务商峰值计价窗口（北京时间），来自后端 /api/balance 的 peak_windows。
+  //    后端 harness._peak_now() 是唯一真源，前端不重复实现时段判断
+  //    （两处各写一份"9-12 算高峰"迟早会漂移）。
+  peakWindows: [],
 };
 
 let _streamGen = 0;      // 流代数计数器，防止跨流竞态条件
@@ -202,13 +206,48 @@ function fmtTokens(n) {
   return String(n);
 }
 function curSymbol(c) { return c === 'CNY' ? '¥' : (c === 'USD' ? '$' : (c || '')); }
+
+// 现在是否处于服务商高峰计价时段。
+// ★ 判定依据来自后端下发的窗口（state.peakWindows），不在前端硬编码时段：
+//   ① 后端 harness._peak_now() 是唯一真源，改时段只改一处；
+//   ② 前端时钟可能是错的（用户机器时区/时间不准），跟着它算会错判。
+//   拿不到窗口（老后端/请求失败）时返回 false → 退回"不加倍"，宁可低报也不虚报。
+// 窗口形如 [{start:9,end:12},{start:14,end:18}]，小时为北京时间、end 不含。
+function _isPeakByServerWindows() {
+  const ws = state.peakWindows;
+  if (!ws || !ws.length) return false;
+  const bjHour = new Date(Date.now() + (new Date().getTimezoneOffset() + 480) * 60000).getHours();
+  return ws.some(w => bjHour >= Number(w.start) && bjHour < Number(w.end));
+}
 // 按 token 用量 × 单价 估算花费（单价来自 config.pricing，单位见 pricing.unit）
+// ★ 缓存分档计价（2026-09-23）：prompt_tokens 里有一部分是**命中 prompt 缓存**的
+//   （t.cache_hit_tokens），命中价远低于全价（deepseek 实测 input=1.5、
+//   cache_input=0.02，相差 75 倍）。旧版把全部输入按全价算，累积花费被严重高估。
+//   这里与后端 harness._cost 保持同一套口径：输入拆 命中/未命中 两段计价；
+//   pricing 没配 cache_input 时回退全价（= 老行为，不会算错成负数或乱价）。
+// ★ 峰值倍率（2026-09-23 补）：后端 _cost 在高峰时段会整体乘 pricing.peak_multiplier
+//   （DeepSeek 峰谷 2x）。前端旧版完全没这个逻辑 → 白天 9-12/14-18 显示的花费
+//   只有真实值的一半（低报）。峰值判定不在这里做（前端时钟不可信），而是取后端
+//   /api/balance 下发的 state.peakWindows，由上面新增的 _isPeakByServerWindows() 判断。
 function estCost(t, pricing) {
   if (!pricing || !t) return null;
   const inT = Number(t.prompt_tokens) || 0;
   const outT = Number(t.completion_tokens) || 0;
   const unit = Number(pricing.unit) || 1000000;
-  return (inT * (pricing.input || 0) + outT * (pricing.output || 0)) / unit;
+  const rawHit = Number(t.cache_hit_tokens) || 0;
+  // 命中量夹到总输入内（上游偶发错报不能算出负数输入）
+  const hit = Math.min(Math.max(rawHit, 0), Math.max(inT, 0));
+  const miss = inT - hit;
+  // 未配 cache_input → 命中部分也按 input 全价（向后兼容）
+  const cachePrice = (pricing.cache_input === null || pricing.cache_input === undefined)
+    ? (pricing.input || 0)
+    : pricing.cache_input;
+  let cost = (miss * (pricing.input || 0) + hit * cachePrice + outT * (pricing.output || 0)) / unit;
+  // 峰值倍率：与后端 `if price.get("peak_multiplier", 1) and _peak_now(...)` 同语义
+  // （倍率为 1 或未配 = 无峰谷，乘不乘都一样）
+  const pm = Number(pricing.peak_multiplier) || 1;
+  if (pm !== 1 && _isPeakByServerWindows()) cost *= pm;
+  return cost;
 }
 
 // 统一以人民币展示花费：USD 单价按汇率折算，CNY 单价直接用。
@@ -502,6 +541,8 @@ async function fetchBalances() {
     const d = await r.json();
     usageState.balances = {};
     (d.balances || []).forEach((x) => { usageState.balances[x.id] = x; usageState.thresholds[x.id] = x.threshold || 0; });
+    // 峰值时段由后端下发（唯一真源）；拿不到时保留上一次的值，别把已知窗口清成空
+    if (Array.isArray(d.peak_windows)) state.peakWindows = d.peak_windows;
   } catch (e) { /* ignore */ }
   renderUsageBadge();
   if (!$('#usageModal').hidden) { await fetchSearchQuota(); renderUsageModal(); }
