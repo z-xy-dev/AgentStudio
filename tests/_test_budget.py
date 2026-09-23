@@ -100,10 +100,22 @@ f4, a4 = enforce_context_budget([dict(m) for m in big], cfg_ov, emit=None, overh
 f5, a5 = enforce_context_budget([dict(m) for m in big], cfg_ov, emit=None, overhead=25000)
 chk("overhead: 计入后才会触发压缩（旧口径漏判）",
     a4 == "" and a5 != "", f"no_ov={a4!r}({f4}) with_ov={a5!r}({f5})")
-# 三级压缩跑完仍超预算（纯对话历史本身就压不下去）时必须自报 overflow，
-# 而不是假装成功——上层据此知道"这个会话真的到顶了"。
-chk("overhead: 压不下去时如实报 overflow（不假装成功）",
-    a5 == "overflow", f"a5={a5!r}")
+# ★ 2026-09-23 调整：本用例原先断言 a5 == "overflow"（压不下去、如实自报）。
+#   但那条断言锁的其实是**旧的"放弃"行为** —— 旧代码 keep_recent 固定 8，
+#   10 条工具输出里只有 2 条能被老化，压完仍超预算就报 overflow 收工。
+#   现在保留条数会随压缩成效**逐档下调**（8→4→2→1），同一输入真的能压进预算，
+#   于是 a5 变成 "evict"。这是修好了，不是回归 —— 所以这里改成断言新语义：
+#   "要么真的压进预算，要么如实报 overflow"，二者必居其一且必须自洽。
+chk("overhead: 压得下去就真压下去，否则如实报 overflow（不许假装成功）",
+    (f5 <= 30000 and a5 not in ("overflow", "")) or (f5 > 30000 and a5 == "overflow"),
+    f"f5={f5}, a5={a5!r}")
+# 「真的压不动」必须仍能如实报 overflow：构造一条**无法被压缩**的超大消息
+# （没有 tool 角色，老化/移除都碰不到它），overhead 又不超预算（不触发死锁短路）。
+_uncompressible = [{"role": "user", "content": "X" * 400000}]
+f5b, a5b = enforce_context_budget([dict(m) for m in _uncompressible], cfg_ov,
+                                  emit=None, overhead=1000)
+chk("overhead: 真压不动时如实报 overflow（不假装成功）",
+    a5b == "overflow", f"f5b={f5b}, a5b={a5b!r}")
 # 把固定开销调小到可压下来的档位，验证能真正回到预算内
 f6, a6 = enforce_context_budget([dict(m) for m in big], cfg_ov, emit=None, overhead=2000)
 chk("overhead: 可压时回到预算内", f6 <= 30000, f"f6={f6}, action={a6!r}")

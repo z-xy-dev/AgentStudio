@@ -1098,25 +1098,36 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
     if active_files and agent_cfg.get("protect_active_files", True):
         protected = _protected_tool_ids(messages, active_files)
 
-    # 第 1 级：老化
-    saved = evict_old_tool_outputs(messages, keep_recent, stub_chars, protected)
-    now = _context_tokens(messages, overhead)
-    if saved:
-        _log(f"[预算] 第1级老化工具输出，省下约 {saved // 4} token → 当前 {now}")
-    if now <= budget:
-        if emit:
-            emit({"type": "notice",
-                  "text": f"🧹 上下文已达上限，较早的 {keep_recent} 轮之前的工具输出已压缩为摘要（省约 {saved // 4} token）"})
-        return now, "evict"
+    # ★ 自适应保留条数（2026-09-23 修）：
+    #   keep_recent 是"保留最近 N 条完整工具输出"的**偏好**，不是绝对约束。
+    #   当工具消息**条数本来就少**（≤ keep_recent）但每条极大时，下面两级压缩
+    #   会双双因为 `len(idxs) <= keep_recent` 而直接 return 0 —— 一个 token 都省不掉，
+    #   最终落到 overflow。实测复现：3 条各 16 万字符的 Read 输出 → 130016 token
+    #   压缩后**纹丝不动**，用户还收不到任何通知。
+    #   修法：压不动就把保留条数逐步下调（8→4→2→1）再试，直到真正压下去。
+    #   注意"保留条数"只影响**完整输出**保留几条，被老化的那部分仍保留开头摘要
+    #   （stub_chars 字符），模型想细看可以重读 —— 不是把信息彻底删掉。
+    for _keep in _keep_recent_ladder(keep_recent, messages):
+        saved = evict_old_tool_outputs(messages, _keep, stub_chars, protected)
+        now = _context_tokens(messages, overhead)
+        if saved:
+            _log(f"[预算] 第1级老化工具输出（保留最近 {_keep} 条），省下约 {saved // 4} token → 当前 {now}")
+        if now <= budget:
+            if emit:
+                emit({"type": "notice",
+                      "text": f"🧹 上下文已达上限，较早的工具输出已压缩为摘要（保留最近 {_keep} 条完整输出，省约 {saved // 4} token）"})
+            return now, "evict"
 
-    # 第 2 级：移除
-    saved2 = drop_old_tool_outputs(messages, keep_recent, protected)
-    now = _context_tokens(messages, overhead)
-    _log(f"[预算] 第2级移除旧工具输出，再省约 {saved2 // 4} token → 当前 {now}")
-    if now <= budget:
-        if emit:
-            emit({"type": "notice", "text": "🧹 上下文仍然超限，更早的工具输出已移除"})
-        return now, "drop"
+    # 第 2 级：移除（同样按阶梯下调保留条数）
+    for _keep in _keep_recent_ladder(keep_recent, messages):
+        saved2 = drop_old_tool_outputs(messages, _keep, protected)
+        now = _context_tokens(messages, overhead)
+        if saved2:
+            _log(f"[预算] 第2级移除旧工具输出（保留最近 {_keep} 条），再省约 {saved2 // 4} token → 当前 {now}")
+        if now <= budget:
+            if emit:
+                emit({"type": "notice", "text": "🧹 上下文仍然超限，更早的工具输出已移除"})
+            return now, "drop"
 
     # 第 3 级：LLM 摘要（最后手段）
     if compress_fn and prov_cfg:
@@ -1151,7 +1162,97 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                     return now, "summarize"
         except Exception as e:
             _log(f"[预算] 第3级压缩失败: {e}")
-    return _context_tokens(messages, overhead), "overflow"
+
+    # 第 4 级（最后手段）：单条输出本身就是巨无霸时，前三级的"保留最近 N 条完整输出"
+    # 策略全部失效 —— 因为元凶正是那条**要保留**的输出。实测：Read 一个 200KB 的
+    # server.py → 单条 ≈5.4 万 token，keep 降到 1 时仍然一条不动、纹丝不动报 overflow。
+    # 这里对**最长的几条近期工具输出**做有界截断（保头 65% + 保尾 35%，与
+    # truncate_tool_output 同策略：头部多为路径/签名，尾部多为结果/报错）。
+    # ★ 为什么敢截断"模型正要用的"最新输出：它已经在上一轮完整进入过模型视野并
+    #   产出了这一轮决策；此刻留着它只会把整个请求顶爆，反而让任务直接失败。
+    #   截断后保留头尾 + 明确提示"如需完整内容请缩小范围重读"，比整轮失败好得多。
+    # ★ 只截到**刚好够用**为止（逐条加严），不无差别砍所有输出。
+    _final = _context_tokens(messages, overhead)
+    if _final > budget:
+        _trunc_note = 0
+        for _cap in (40000, 20000, 10000, 5000, 2000):
+            idxs4 = [i for i, m in enumerate(messages)
+                     if m.get("role") == "tool" and isinstance(m.get("content"), str)]
+            # 只动超过当前上限的那些，别碰本来就小的
+            touched = False
+            for i in sorted(idxs4, key=lambda j: -len(messages[j]["content"])):
+                m = messages[i]
+                c = m["content"]
+                if len(c) <= _cap:
+                    continue
+                if c.startswith("[输出已老化") or c.startswith("[输出为控制上下文已截断"):
+                    continue
+                m["content"] = (
+                    "[输出为控制上下文已截断；如需完整内容请用 Grep/带 offset 的 Read 缩小范围]\n"
+                    + truncate_tool_output(c, _cap)
+                )
+                touched = True
+                _trunc_note += 1
+            _final = _context_tokens(messages, overhead)
+            if _final <= budget or not touched:
+                break
+            if _cap == 2000:
+                break
+        if _trunc_note:
+            _log(f"[预算] 第4级截断超额工具输出（{_trunc_note} 条）→ 当前 {_final}")
+        if _final <= budget:
+            if emit:
+                emit({"type": "notice", "text":
+                      f"🧹 上下文超限，已截断 {_trunc_note} 条超大工具输出（保留头尾）"
+                      f"以控制长度。如需其中完整内容，请缩小范围重新读取。"})
+            return _final, "truncate"
+
+    # ★ 四级压缩全部失败 → 上下文**仍然超限**。这一步必须吭声（2026-09-23 修）：
+    #   旧实现只返回 ("overflow") 让调用方记进 trace 就完了，**不发任何面向用户的通知**。
+    #   后果：模型会把超限的输入照发出去 → API 报错 → 整个任务在中途断掉，
+    #   而用户全程看不到"上下文已无法压缩"这个真正的原因（只会看到一句 API 报错）。
+    #   实测复现：3 条各 16 万字符的 Read 输出 = 130016 token，压缩后纹丝不动、
+    #   通知数 0。这正是项目铁律里禁止的"静默失败"。
+    _final = _context_tokens(messages, overhead)
+    if emit:
+        emit({"type": "notice", "text":
+              f"⚠️ 上下文已达 {_final} token，超过预算 {budget}，"
+              f"且四级压缩（老化 / 移除 / AI 摘要 / 截断）都未能降到预算以内。"
+              f"本轮仍会继续，但很可能被服务端拒绝。"
+              f"建议：把任务拆小、少读整份大文件（用 Grep/Read 带范围），"
+              f"或调大该模型的 context_window_ratio。"})
+    return _final, "overflow"
+
+
+def _keep_recent_ladder(keep_recent, messages):
+    """压缩时"保留最近几条完整工具输出"的**候选阶梯**：keep → … → 1。
+
+    为什么需要调整它：keep_recent 是用户的**偏好**，但 `evict_old_tool_outputs`
+    和 `drop_old_tool_outputs` 都写了 `if len(idxs) <= keep_recent: return 0`
+    ——工具消息条数本来就少（但每条极大）时，两级压缩会**双双空转**，一个 token
+    都省不掉。实测：3 条各 16 万字符的 Read 输出 → 130016 token 压缩后纹丝不动。
+
+    这里按"条数上限"生成递减阶梯，让调用方逐个试到压下去为止：
+    条数少时阶梯自然短（不必试没意义的档位），条数多时从用户偏好值开始降。
+    返回去重后的降序列表，且**保底包含 1**（最后一档总允许只留最近 1 条完整输出）。
+    """
+    idxs = [m for m in messages if m.get("role") == "tool"]
+    n = len(idxs)
+    if n <= 0:
+        return []
+    top = max(int(keep_recent or 8), 1)
+    # 只生成"有实际压缩空间"的档位：档位必须 < n，否则该档一条都动不了
+    ladder = [k for k in (top, max(top // 2, 4), 4, 2, 1) if 1 <= k < n]
+    if not ladder:
+        # n 条全在保留区内（例如 n=1）→ 仍给出 1，让"移除"级能把它换成摘要
+        ladder = [1]
+    # 去重保序（降序，先试最温和的档位）
+    seen, out = set(), []
+    for k in sorted(ladder, reverse=True):
+        if k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
 
 
 def _summarize_tools(produced):
