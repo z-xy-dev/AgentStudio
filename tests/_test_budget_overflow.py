@@ -55,14 +55,24 @@ def mk_notice_sink():
     return emit, box
 
 
-def build_big(n_tools=3, chunk_repeat=8000):
+def build_big(n_tools=3, chunk_repeat=8000, same=False):
     """构造"消息少但每条极大"的场景：n_tools 次读大文件。
 
     chunk_repeat=8000 → 每条约 16 万字符。
+
+    ★ same=False（默认，2026-09-23 改）：每条内容**各不相同**。
+      必须这样，才是在测"老化/移除级能不能压下去"。以前每条 body 完全相同，
+      在引入第 0 级微压缩后会被"折叠连续重复输出"提前截胡，于是 action 变成
+      'micro'、这两块就测不到原本要测的能力了（本意是造 N 条**各自不同**的大输出）。
+      要测"连续相同"的场景请显式传 same=True，见 [9]。
     """
-    body = "def foo():\n    pass\n" * chunk_repeat
     msgs = [{"role": "user", "content": "分析这个项目"}]
     for i in range(n_tools):
+        if same:
+            body = "def foo():\n    pass\n" * chunk_repeat
+        else:
+            # 头部加序号 → 指纹不同 → 不会被第 0 级判为"连续相同"
+            body = f"# 文件 {i}\n" + ("def foo():\n    pass\n" * chunk_repeat)
         msgs.append({"role": "assistant", "content": "",
                      "tool_calls": [{"id": "c%d" % i, "type": "function",
                                      "function": {"name": "Read", "arguments": "{}"}}]})
@@ -138,12 +148,15 @@ def _blk__3___缺陷2_三级压缩全败时必须吭声_overflow_不再静默_()
           _tool_txt[:160])
 
     # 多条巨无霸：应显著下降（不止压一点点）
+    # ★ 每条内容必须不同（加序号）——否则会被第 0 级判为"连续相同"而提前折叠，
+    #   这块就测不到第 4 级转存的能力了。
     msgs2 = [{"role": "user", "content": "分析"}]
     for i in range(4):
         msgs2.append({"role": "assistant", "content": "",
                       "tool_calls": [{"id": "c%d" % i, "type": "function",
                                       "function": {"name": "Read", "arguments": "{}"}}]})
-        msgs2.append({"role": "tool", "tool_call_id": "c%d" % i, "content": chunk})
+        msgs2.append({"role": "tool", "tool_call_id": "c%d" % i,
+                      "content": f"# 文件 {i}\n" + chunk})
     emit2, _ = mk_notice_sink()
     b2 = _context_tokens(msgs2, 10000)
     a2, act2 = enforce_context_budget(msgs2, CFG, emit2, overhead=10000, budget=60000)
@@ -224,6 +237,43 @@ def _blk__8__源码守卫_overflow_分支必须_emit_防止有人把通知删回
     check("两级压缩都用了阶梯", src.count("_keep_recent_ladder(keep_recent, messages)") >= 2,
           src.count("_keep_recent_ladder(keep_recent, messages)"))
 
+def _blk__9__第0级微压缩_连续相同的大输出应被提前折叠_():
+    print("[9] ★ 第 0 级微压缩：连续相同的大输出应在后续几级之前被折叠")
+    # 场景：同一条大 Read 连续 4 次（真实场景：模型拿同一条命令反复重试）
+    msgs = build_big(4, chunk_repeat=4000, same=True)
+    emit, notices = mk_notice_sink()
+    before = _context_tokens(msgs, 10000)
+    after, action = enforce_context_budget(msgs, CFG, emit, overhead=10000, budget=60000)
+    check("★ 走的是第 0 级（micro）而不是等到老化/移除",
+          action in ("micro", "evict"), action)
+    check("★ token 明显下降（省掉重复那几条）", after < before * 0.6, (before, after))
+    check("★ 发了通知（不许静默瘦身）", len(notices) >= 1, notices)
+    check("★ 通知说明是「连续重复」", any("重复" in t for t in notices), notices)
+    # 折掉的必须是"后来的那几条"，首次那条原样保留
+    tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+    check("首次那一条原样保留（最早出现、上下文最完整）",
+          not str(tool_msgs[0].get("content", "")).startswith("[重复输出已折叠"), None)
+    check("后续各条已折叠为指路摘要",
+          sum(1 for m in tool_msgs[1:]
+              if str(m.get("content", "")).startswith("[重复输出已折叠")) == len(tool_msgs) - 1,
+          [str(m.get("content", ""))[:24] for m in tool_msgs])
+    # 幂等：再压一次不应有任何动作
+    emit2, notices2 = mk_notice_sink()
+    a2, act2 = enforce_context_budget(msgs, CFG, emit2, overhead=10000, budget=60000)
+    check("幂等：第二次不再折叠、不制造新通知",
+          act2 == "" and len(notices2) == 0, (act2, notices2))
+
+
+def _blk__10__第0级不得吃掉别的级_内容各不相同时也应正常压缩_():
+    print("[10] ★ 第 0 级不得越界：内容各不相同时不该插一脚")
+    msgs = build_big(3, chunk_repeat=4000, same=False)
+    emit, notices = mk_notice_sink()
+    before = _context_tokens(msgs, 10000)
+    after, action = enforce_context_budget(msgs, CFG, emit, overhead=10000, budget=60000)
+    check("★ 内容各不相同 → 不触发 micro", action != "micro", action)
+    check("该压下去时仍压得下去", after <= 60000, (before, after))
+
+
 _blk__1___keep_recent_ladder_条数少时生成有意义的递减阶梯()
 
 _blk__2___缺陷1复现对照_条数少___每条极大___必须真的压下去()
@@ -241,6 +291,10 @@ _blk__6__已有分支不能被破坏_overhead_本身就超预算时仍是原动�
 _blk__7__幂等_连压两次不应越压越坏()
 
 _blk__8__源码守卫_overflow_分支必须_emit_防止有人把通知删回去_()
+
+_blk__9__第0级微压缩_连续相同的大输出应被提前折叠_()
+
+_blk__10__第0级不得吃掉别的级_内容各不相同时也应正常压缩_()
 
 print()
 print("结果: %d 通过 / %d 失败" % (PASS, FAIL))

@@ -15,6 +15,7 @@ from . import memory as mem
 from . import harness
 from . import compaction
 from . import tool_archive
+from . import microcompact
 from .checkpoint import CheckpointManager
 from .diff_engine import StagingManager
 
@@ -1092,12 +1093,44 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
         return _context_tokens(messages, _ov), "overhead_exceeds_budget"
 
     before = _context_tokens(messages, overhead)
-    if before <= budget:
-        return before, ""
+    _over_budget = before > budget
 
     protected = None
     if active_files and agent_cfg.get("protect_active_files", True):
         protected = _protected_tool_ids(messages, active_files)
+
+    # ══════════════════════════════════════════════════════════════
+    # 第 0 级：微压缩（Microcompact）—— 本地、零 API 成本，所有压缩的第一道防线
+    # ══════════════════════════════════════════════════════════════
+    # ★ 为什么放在最前面（对标 Claude Code 的流水线设计）：它**不调用模型**，
+    #   因此零成本零延迟。旧实现没有这一级，于是"模型把同一条失败命令重试 8 次、
+    #   每轮塞 8KB 相同错误"这种最容易省、也最该省的重复，只能等预算爆掉后
+    #   由"老化/移除"整条砍掉 —— 而那一级会连带丢掉**别的**有用输出来凑数。
+    #   先把纯重复的噪音折掉，后面几级往往就不必启动了。
+    #   microcompact 幂等（带哨兵前缀的不再处理），失败也不影响主流程。
+    # ★ 注意：这一级**必须在"未超预算就早退"之前执行**。它是前置防线，
+    #   意义就是趁便宜的时候顺手清掉纯重复噪音，而不是等预算爆了才动手。
+    #   旧写法把 `if before <= budget: return` 放在它前面 → 大预算下永远轮不到，
+    #   实测 5 条相同错误一条都不折（saved=0）。
+    try:
+        _mc_saved = microcompact.microcompact(messages, protected)
+    except Exception as _mce:
+        _mc_saved = 0
+        _log(f"[预算] 第0级微压缩失败（忽略，继续走后续级别）: {_mce}")
+    if _mc_saved:
+        _now_mc = _context_tokens(messages, overhead)
+        _log(f"[预算] 第0级微压缩折叠连续重复输出，省下约 {_mc_saved // 4} token → 当前 {_now_mc}")
+        before = _now_mc
+        _over_budget = before > budget
+        if emit:
+            # 无论是否因此回到预算内都要告知：这是"省了钱/省了上下文"的既成事实，
+            # 静默瘦身违反"AI 做了什么必须可见"的项目铁律。
+            emit({"type": "notice",
+                  "text": f"🧹 检测到连续重复的工具输出，已折叠为指路摘要"
+                          f"（省约 {_mc_saved // 4} token，完整原文可直接重跑该工具取回）"})
+
+    if not _over_budget:
+        return before, ("micro" if _mc_saved else "")
 
     # ★ 自适应保留条数（2026-09-23 修）：
     #   keep_recent 是"保留最近 N 条完整工具输出"的**偏好**，不是绝对约束。
@@ -1367,13 +1400,34 @@ def _compress_history(old_messages, prov_cfg, max_tokens, emit, abort_check,
         )
         if ap:
             rel = compaction.relative_archive_path(project_dir, ap)
+            # ★ 2026-09-23：从"可读取该文件"升级为**可执行的检索步骤**。
+            #   旧文案只说了"有这个文件"，没说"怎么用它" —— 实测模型拿到路径后
+            #   要么整份 Read（大归档等于没省），要么干脆忽略这段提示继续重猜。
+            #   对标 Cursor 的"总结时引用聊天历史文件"（两层记忆）：
+            #   摘要负责"高效压缩"，全历史文件负责"可查询备份"，
+            #   但**必须把查询动作写清楚**，否则备份等于不存在。
+            #   ⚠️ 这个目录在 .gitignore 的 `data/` 之下 → Grep 默认会跳过它，
+            #   所以 tools/fs.py 的 _is_retrievable_rel() 里专门放行了
+            #   data/compaction_archive/（否则这里给的路径搜不到，只有提示没入口）。
             archive_note = (
-                "\n\n---\n（本次压缩前的完整对话原文已归档：%s\n"
-                "如需回查被压缩掉的细节，可读取该文件。）" % rel)
+                "\n\n---\n"
+                "【完整对话原文已归档，可随时回查】\n"
+                "路径：%s\n"
+                "怎么用（不要整份读，太大）：\n"
+                "  1) 用 Grep 在该文件里搜关键词拿到行号"
+                "（例如 Grep(pattern=\"函数名或报错片段\", path=\"%s\")）；\n"
+                "  2) 再用 Read 带 offset/limit 只读那一段。\n"
+                "什么时候该用：当上面摘要里的信息不够具体（缺原始报错文本、"
+                "缺某个文件的改动细节、拿不准之前是否已改过某个位置）时，"
+                "**先回查再动手**，不要凭印象直接改。" % (rel, rel))
         else:
-            archive_note = "\n\n---\n（⚠️ 压缩前归档失败，被压缩的历史已无法回查。）"
+            archive_note = ("\n\n---\n"
+                            "（⚠️ 压缩前归档失败，被压缩的历史已无法回查 —— "
+                            "若发现摘要信息不足，请重新读取相关文件确认现状。）")
     except Exception:
-        archive_note = "\n\n---\n（⚠️ 压缩前归档失败，被压缩的历史已无法回查。）"
+        archive_note = ("\n\n---\n"
+                        "（⚠️ 压缩前归档失败，被压缩的历史已无法回查 —— "
+                        "若发现摘要信息不足，请重新读取相关文件确认现状。）")
 
     prompt_msgs = [
         # 项目可在 .agentstudio/compaction.md 里补充"本项目压缩时必留什么"

@@ -455,26 +455,31 @@ def _rel_of(path, project_dir):
     return path
 
 
-def _is_tool_archive_rel(rel):
-    """判断某个相对路径是否属于"工具输出归档"（转存文件的取回通道）。
+def _is_retrievable_rel(rel):
+    """判断某个相对路径是否属于"**必须能被检索**的运行产物"。
 
-    ★ 为什么必须单独放行（2026-09-23 实测事故）：
-      `.agentstudio/.gitignore` 里是 `*` + `!.gitignore`，于是 ignore 规则把
-      `.agentstudio/` 下**所有**内容都判为忽略。归档最初就放在
-      `.agentstudio/tool_outputs/`，结果模型拿到归档路径后用 Grep 去定位
-      **永远"无匹配"** —— 我们给了一个取回不了的"死链接"，
-      第 4 级转存辛辛苦苦保下来的信息，模型实际拿不到。
-      （实测：`Grep(pattern='enforce_context_budget', path=归档)` → 「无匹配」；
-        同样的 pattern 不指定 path 时能在 agent/loop.py 正常命中。）
+    ★ 为什么需要这个判据（2026-09-23 实测，两次踩同一个坑）：
+      项目 `.gitignore` 会把运行产物目录整体忽略，而 `_grep` 里
+      `if is_ignored(rel): continue` 会跳过被忽略的文件。问题是**有些产物
+      是模型的工作文件** —— 我们主动把路径给了模型、让它去检索：
+        · `tool_outputs_archive/` —— 超大工具输出的转存（上下文压缩时写出）
+        · `data/compaction_archive/` —— 压缩前的完整对话原文归档
+      实测两次都是"给了路径但 Grep 永远无匹配"：
+        · 第一次：`.agentstudio/.gitignore` 是 `*`+`!.gitignore` → 整个目录被吞
+        · 第二次：项目根 `.gitignore` 里有 `data/` → 压缩归档被吞
+      注意 `Read` 不套 ignore 规则，所以症状很隐蔽：**能读、不能搜**。
+      模型拿不到行号就只能整份读（大文件等于没省），取回通道形同虚设。
 
-      现在的归档目录已挪到项目根的 `tool_outputs_archive/`（天然不被那条规则命中），
-      这个函数作为**第二道保险**：即便有人把归档挪回忽略目录下，取回通道也不会再断。
-      归档是运行产物，但它同时是"模型必须能读回的工作文件"，后者优先级更高。
+      边界：这里只放行**明确属于这两类归档**的路径，不是无差别放行整个
+      `data/`（那里还有会话、trace、索引等真正的产物，搜索时仍应跳过）。
     """
     if not rel:
         return False
     r = str(rel).replace("\\", "/").lstrip("./")
-    return r.startswith("tool_outputs_archive/") or "/tool_outputs_archive/" in r
+    return (r.startswith("tool_outputs_archive/")
+            or "/tool_outputs_archive/" in r
+            or r.startswith("data/compaction_archive/")
+            or "/data/compaction_archive/" in r)
 
 
 def _grep(pattern, glob_filter, subpath, project_dir):
@@ -537,7 +542,7 @@ def _grep(pattern, glob_filter, subpath, project_dir):
                 rel = os.path.relpath(fp, project_dir)
             except ValueError:
                 rel = fp
-            if is_ignored(rel) and not _is_tool_archive_rel(rel):
+            if is_ignored(rel) and not _is_retrievable_rel(rel):
                 continue
             if glob_filter and not fn.lower().endswith(glob_filter.lower().lstrip("*")):
                 continue
