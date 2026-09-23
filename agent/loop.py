@@ -662,6 +662,15 @@ def _needs_confirm(name, args, cat, perm_mode, always_confirm=True):
     2) permission_mode == "ask"：写类工具也要确认；exec 类里非风险命令放行
        （沿用既有策略，避免每条 ls/cat 都弹窗）。此时 force=False，
        用户勾选"总是允许"后白名单可以生效。
+       ★ MCP 工具（cat == "mcp"）同样必须确认（2026-09-23 修，实测真缺陷）：
+         `get_tool_category()` 给 `mcp__*` 返回的是 "mcp"，而旧判据只认
+         ("write","exec") —— 于是**第三方 MCP 工具在询问模式下完全绕过弹窗**。
+         实测 `mcp__filesystem__delete_file` / `mcp__shell__run` 返回
+         (False,'',False) 静默执行，而同等危害的 Write/DeleteFile 会弹窗。
+         MCP 服务器是可以执行 shell / 联网 / 删盘的**任意第三方代码**，
+         用户选「询问」模式的全部预期就是"动手前问我"，这条不能有例外。
+         用 `str(name).startswith("mcp__")` 兜底而不是只信 cat：类别判定若将来
+         被改动（或某个 MCP 工具没带 category），前缀仍然能兜住。
     3) permission_mode == "unattended"（无人值守）：一切自动放行，
        连上面的破坏性操作也不弹窗 —— 场景是"用户睡觉了跑长任务，没人点确认"，
        否则任务会卡在等待授权上直到天亮。安全兜底改为 _is_catastrophic：
@@ -672,6 +681,10 @@ def _needs_confirm(name, args, cat, perm_mode, always_confirm=True):
     cmd = ""
     if name == "Bash":
         cmd = args.get("command") or ""
+
+    # MCP 工具单独识别一次：第三方任意代码，权限判定必须走最保守的一侧。
+    # 同时用于 unattended 分支的兜底（下面注释说明）。
+    _is_mcp_tool = (cat == "mcp") or str(name).startswith("mcp__")
 
     if perm_mode == "unattended":
         catastrophic, why = _is_catastrophic(name, args)
@@ -687,10 +700,14 @@ def _needs_confirm(name, args, cat, perm_mode, always_confirm=True):
         if cmd and toolmod.risky_command(cmd):
             return True, "风险命令", True
 
-    if perm_mode == "ask" and cat in ("write", "exec"):
-        if cat == "exec" and not toolmod.risky_command(cmd):
+    if perm_mode == "ask" and (cat in ("write", "exec") or _is_mcp_tool):
+        # exec 类里非风险命令放行；MCP 不适用这条豁免 —— 我们**判断不了**第三方
+        # 工具的内部行为（名字里没有 shell 也可能在删盘），所以一律弹窗。
+        if cat == "exec" and not _is_mcp_tool and not toolmod.risky_command(cmd):
             return False, "", False
-        return True, "当前权限模式为「询问」", False
+        _why = ("MCP 工具来自第三方服务器，可能会执行命令/联网/改动文件"
+                if _is_mcp_tool else "当前权限模式为「询问」")
+        return True, _why, False
 
     return False, "", False
 

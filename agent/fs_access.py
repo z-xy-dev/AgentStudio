@@ -276,6 +276,173 @@ def check_sensitive_path(path):
         return False, ""
 
 
+# ══════════════════════════════════════════════════════════════════
+# 内容级密钥脱敏（2026-09-23 新增）
+# ──────────────────────────────────────────────────────────────────
+# ★ 为什么需要"路径闸"之外的这一层：
+#   `check_sensitive_path` 只能拦**名字长得像密钥的文件**（.env / id_rsa / *.pem）。
+#   但本项目的模型定义与 Key 全在项目根的 `config.json` —— 名字里没有
+#   "secret/credentials/key" 任何一个词，路径闸放行是**正确**的（模型要靠它
+#   读自己的模型定义）。可 Grep/Read 一读，25 个真实 API Key 就整条进上下文
+#   （实测：DeepSeek / Anthropic / xAI / Tavily / Groq 全在里面）。
+#
+#   把 config.json 整个闸掉是错的：模型会连"自己有哪些模型可选"都看不到。
+#   所以按字面取舍走**值级脱敏** —— 文件照读、结构照给，只有**密钥的值**
+#   变成掩码。既不挡正常工作，也不把真 key 带进上下文。
+#
+# ★ 判据是"字段名 + 值形态"，不是"字段名"一条：
+#   只看字段名会把 `"api_key": "{{YOUR_KEY}}"` 这类占位符也打码（无害但吵），
+#   更糟的是把 `"api_key_env": "DEEPSEEK_API_KEY"`（环境变量**名**，本就该给模型看）
+#   打码 —— 模型看不到该设哪个环境变量，反而去猜。
+#   所以：**字段名命中 + 值看起来像真密钥/足够长**，两条都满足才打码。
+_PLACEHOLDER_RE = re.compile(
+    r"^\s*("
+    r"|your[_\- ]?(api[_\- ]?)?key"
+    r"|my[_\- ]?(api[_\- ]?)?key"
+    r"|xxx+|todo|changeme|change_me|placeholder|redacted|removed"
+    r"|\*+|\.+|-+"
+    r"|<[^>]*>|\{\{?[^}]*\}?\}|\[[^\]]*\]"
+    r"|\.\.\."
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+# 密钥字段名：`api_key` / `apikey` / `apiKey` / `secret` / `token` / `password` ...
+# 只在 **JSON 风格的 `"key": "value"`** 上生效（下面 _SECRET_JSON_RE）。
+_SECRET_FIELD_RE = re.compile(
+    r"(api[_\-]?key|apikey|access[_\-]?key|secret[_\-]?key|client[_\-]?secret"
+    r"|secret|passwd|password|token|bearer|private[_\-]?key|credential)",
+    re.IGNORECASE,
+)
+
+# 值形态：真密钥通常 ≥16 字符、无空格、且常见 sk-/tvly-/gsk_ 等前缀。
+# 刻意**不**只靠前缀判（自建网关的 key 可能没有前缀），所以用"长度 + 无空格"兜。
+_SECRET_JSON_RE = re.compile(
+    r'(?P<kq>"(?P<k>[^"]{1,60})"\s*:\s*)(?P<vq>"(?P<v>[^"\n]{0,400})")',
+)
+_SECRET_JSON_SQ_RE = re.compile(
+    r"(?P<kq>'(?P<k>[^']{1,60})'\s*:\s*)(?P<vq>'(?P<v>[^'\n]{0,400})')",
+)
+
+
+def _looks_like_placeholder(v):
+    """占位符 / 环境变量名 / 空值 → 不该打码。
+
+    `DEEPSEEK_API_KEY`、`{{TOKEN}}`、`your-key-here`、`""` 都是"该给模型看的
+    结构信息"，打码会让模型失去配置线索。
+    """
+    s = (v or "").strip()
+    if not s:
+        return True
+    if _PLACEHOLDER_RE.match(s):
+        return True
+    # 环境变量名形态：全大写 / 下划线 / 数字。
+    # ★ 必须含下划线才算：AWS 的 AKIA 访问密钥是 `AKIA5FAKEKEYEXAMPLE12`
+    #   这种全大写+数字的形态，**没有下划线**，如果只按"全大写"判成环境
+    #   变量名，真实 AWS key 就会被当成占位符放过（实测踩到）。
+    #   反过来 `DEEPSEEK_API_KEY` 这类真变量名几乎必带下划线。
+    if "_" in s and re.match(r"^[A-Z][A-Z0-9_]{2,}$", s):
+        return True
+    # 路径形态（如 secrets/key.json）—— 是引用不是密钥本体
+    if re.match(r"^[\w./\\\-]+\.(json|yaml|yml|txt|pem|key|ini|toml|env)$", s, re.I):
+        return True
+    return False
+
+
+def _looks_like_secret_value(v):
+    """值本身像"真密钥"吗。
+
+    ★ 这条判据重写过一次（2026-09-23），第一版用"**分隔符个数少 + 全小写**
+      = 模型名"来排除 `deepseek-chat` 之类，结果把本项目主用的那个 DeepSeek Key
+      （`sk-` 前缀 + 只有一个连字符 + 全小写 + 长度 34）也判成了模型名 ——
+      **主 key 直接漏网**。端到端探针实测出来才发现的。
+
+      ★ 另一个自伤教训：我第一版把这个真实 key 原样写进了本注释当例子，
+      于是 `Grep(pattern=该key, 全项目)` 又在**这份源码**里把它搜了出来 ——
+      等于自己制造了一次泄漏。**注释里一律只写形态，不写真值。**
+
+      教训：不能靠"它长得像不像人类可读的词"来判断，密钥和模型名在这个维度
+      上重叠很大。真正区分二者的是**随机度**：
+        · 模型名 `deepseek-chat` / `grok-4.20-0309-non-reasoning`
+          → 每个 alnum 片段都短，是可读词+小版本号
+        · 密钥（如本项目主用的那个 `sk-` + 长十六进制串）
+          → 至少含一个**很长的无分隔 alnum 段**（随机串）
+      所以判据改成：**存在 ≥12 的纯 alnum 长段 且 含数字**。
+    """
+    s = (v or "").strip()
+    if not (12 <= len(s) <= 400):
+        return False
+    if any(ch.isspace() for ch in s):
+        return False
+    # URL / 路径形态：是引用位置，不是密钥本体
+    if re.match(r"^(https?|file|git)://", s, re.I):
+        return False
+    # 已知厂商密钥前缀 —— 直接认（短到 12 位以下是上面已经排除了的）
+    if re.match(r"^(sk-|sk_|tvly-|gsk_|xai-|sess-|AKIA|ghp_|gho_|glpat-|xoxb-)", s):
+        return True
+    # 核心判据：是否存在"很长的纯字母数字随机段"
+    longest = max((len(seg) for seg in re.findall(r"[A-Za-z0-9]+", s)), default=0)
+    if longest < 12:
+        return False
+    # 随机段里得有数字（纯字母长串多半是词组拼写的英文说明）
+    if not any(ch.isdigit() for ch in s):
+        return False
+    return True
+
+
+def _mask_value(v):
+    """打码：保留前 6 位 + 末 4 位（够人肉认出是哪个 key，不够拿去用）。"""
+    s = str(v or "")
+    if len(s) <= 12:
+        return "*" * len(s)
+    return s[:6] + "***" + s[-4:]
+
+
+def mask_secrets_in_text(text, path=""):
+    """把文本里 **JSON 风格**的密钥值替换成掩码。返回 (新文本, 打码条数)。
+
+    ★ 为什么只做 JSON 风格：`.env` 家族已被路径闸整个挡在门外，走不到这里；
+      真正走得到的是 `config.json` 这类"结构合法、名字不敏感"的配置文件，
+      它们必然是 `"key": "value"` 形态。只认这一种，误伤面最小。
+      （不做 `KEY=value` 是刻意的：那会把代码里 `token = "..."` 这类
+       普通赋值也卷进来，而它们多半是变量名复用，不是真凭据。）
+
+    path 只用于日志/调试，不参与判断。
+    """
+    if not isinstance(text, str) or not text:
+        return text, 0
+
+    count = [0]
+
+    def _sub(m):
+        k = m.group("k")
+        v = m.group("v")
+        if not _SECRET_FIELD_RE.search(k):
+            return m.group(0)
+        if _looks_like_placeholder(v):
+            return m.group(0)
+        if not _looks_like_secret_value(v):
+            return m.group(0)
+        count[0] += 1
+        return m.group("kq") + '"' + _mask_value(v) + '"'
+
+    def _sub_sq(m):
+        k = m.group("k")
+        v = m.group("v")
+        if not _SECRET_FIELD_RE.search(k):
+            return m.group(0)
+        if _looks_like_placeholder(v):
+            return m.group(0)
+        if not _looks_like_secret_value(v):
+            return m.group(0)
+        count[0] += 1
+        return m.group("kq") + "'" + _mask_value(v) + "'"
+
+    out = _SECRET_JSON_RE.sub(_sub, text)
+    out = _SECRET_JSON_SQ_RE.sub(_sub_sq, out)
+    return out, count[0]
+
+
 def _config_path(project_dir):
     return os.path.join(project_dir, WHITELIST_FILE)
 

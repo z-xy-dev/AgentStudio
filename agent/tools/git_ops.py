@@ -208,6 +208,11 @@ def _code_review(project_dir, scope="diff", file="", depth="standard", config=No
         code_to_review = all_diff
         # Count files changed
         files_count = all_diff.count("diff --git ")
+        # ★ 值级脱敏：diff 里可能带着配置文件的密钥改动（-"+ "api_key": "sk-真值"）
+        from .. import fs_access as _fsa
+        code_to_review, _masked_n = _fsa.mask_secrets_in_text(code_to_review, "diff")
+        if _masked_n:
+            code_to_review = ("（已对 %d 处密钥字段做脱敏）\n" % _masked_n) + code_to_review
         if len(code_to_review) > 12000:
             code_to_review = code_to_review[:12000] + "\n\n... (diff 过长，已截断，优先审查前面的文件)"
 
@@ -215,6 +220,20 @@ def _code_review(project_dir, scope="diff", file="", depth="standard", config=No
         if not file:
             return "[CodeReview] 错误：scope=file 时必须提供 file 参数"
         fp = os.path.join(project_dir, file)
+        # ★ 敏感文件闸 + 内容级脱敏（2026-09-23，实测真缺陷）：
+        #   旧实现这里直接 `open(fp).read()`，**完全没有 fs_access 调用** ——
+        #   是本项目唯一一条"独立读文件内容、绕过所有闸门"的路径。
+        #   实测（猴补 providers.chat 截获实际 prompt）：
+        #     CodeReview(scope='file', file='.env')           → 密钥进 prompt
+        #     CodeReview(scope='file', file='credentials.py') → 密钥进 prompt
+        #   审查内容是要发给模型的，所以它和 Read/Grep 是同一类"内容进上下文"的
+        #   出口，必须用同一套判据收口。
+        from .. import fs_access as _fsa
+        _blk, _why = _fsa.check_sensitive_path(fp)
+        if _blk:
+            return (f"[CodeReview] 访问被拒绝：{_why}。\n"
+                    f"该文件内容不允许进入 AI 上下文，因此无法送去审查；"
+                    f"请不要反复重试或换 scope 绕过。")
         if not os.path.isfile(fp):
             return f"[CodeReview] 错误：文件不存在: {file}"
         try:
@@ -222,7 +241,11 @@ def _code_review(project_dir, scope="diff", file="", depth="standard", config=No
                 code_to_review = f.read()
         except Exception as e:
             return f"[CodeReview] 读取失败: {e}"
+        # 名字不敏感的配置文件（config.json 等）靠值级脱敏兜住
+        code_to_review, _masked_n = _fsa.mask_secrets_in_text(code_to_review, fp)
         files_count = 1
+        if _masked_n:
+            code_to_review = ("（已对 %d 处密钥字段做脱敏）\n" % _masked_n) + code_to_review
         if len(code_to_review) > 10000:
             code_to_review = code_to_review[:10000] + "\n... (文件过长，已截断)"
 
@@ -247,12 +270,18 @@ def _code_review(project_dir, scope="diff", file="", depth="standard", config=No
                 rel = os.path.relpath(fp, project_dir).replace("\\", "/")
                 if is_ignored(rel):
                     continue
+                # 敏感文件闸：scope=all 遍历全项目，逐个判一遍
+                from .. import fs_access as _fsa
+                _blk, _ = _fsa.check_sensitive_path(fp)
+                if _blk:
+                    continue
                 ext = os.path.splitext(fn)[1].lower()
                 if ext not in {'.py', '.js', '.ts', '.tsx', '.jsx', '.java', '.go', '.rs', '.cpp', '.c', '.h', '.rb', '.php', '.vue', '.svelte'}:
                     continue
                 try:
                     with open(fp, "r", encoding="utf-8", errors="replace") as f:
                         content = f.read()
+                    content, _mk = _fsa.mask_secrets_in_text(content, fp)
                     if len(content) > 1500:
                         content = content[:1500] + "\n... (truncated)"
                     parts.append(f"\n{'='*50}\n📄 {rel}\n{'='*50}\n{content}")

@@ -101,6 +101,19 @@ def _read(path, project_dir, offset, limit, abort_check=None, read_max_chars=300
     shown_to = min(offset - 1 + limit, total)
     head = f"（文件 {path}，共 {total} 行，显示第 {offset}–{shown_to} 行）\n"
 
+    # ★ 内容级密钥脱敏（2026-09-23）：路径闸只能拦"名字像密钥的文件"，而
+    #   `config.json` 名字不敏感、内容里却有 20+ 个真 Key。这里按字段名+值形态
+    #   打码 —— 文件照读、结构照给，只有密钥值变掩码。
+    #   必须在**转存之前**做：否则脱敏后的正文进了归档文件，模型再读归档又把
+    #   原文取回来，等于白脱敏。所以先脱敏 body，再走后面的超限分支。
+    try:
+        from .. import fs_access as _fsa
+        body, _masked_n = _fsa.mask_secrets_in_text(body, str(path))
+    except Exception:
+        _masked_n = 0
+    if _masked_n:
+        head += f"（已对 {_masked_n} 处密钥字段做脱敏：值显示为前6+后4位，不信真值）\n"
+
     cap = int(read_max_chars or 30000)
     if len(body) <= cap:
         return head + body
@@ -524,6 +537,11 @@ def _grep(pattern, glob_filter, subpath, project_dir):
             with open(base, "r", encoding="utf-8", errors="ignore") as f:
                 for i, line in enumerate(f, 1):
                     if rx.search(line):
+                        # ★ 内容级密钥脱敏（2026-09-23）：命中行里如果有
+                        #   `"api_key": "sk-真值"` 这种，返回前打码。
+                        #   点名单文件的路径闸只管"名字像密钥的文件"，
+                        #   `config.json` 这类名字不敏感的配置文件要靠这一层。
+                        line, _ = fs_access.mask_secrets_in_text(line, base)
                         results.append("%s:%d: %s" % (_rel_f, i, line.rstrip()))
                         if len(results) >= 100:
                             break
@@ -547,6 +565,15 @@ def _grep(pattern, glob_filter, subpath, project_dir):
             allowed, _ = fs_access.is_path_allowed(fp, project_dir)
             if not allowed:
                 continue
+            # ★ 敏感文件闸（2026-09-23 修，实测真缺陷）：
+            #   旧实现只查了 is_path_allowed，**从没调 check_sensitive_path** ——
+            #   于是点名读单个文件那条路有闸、目录遍历这条没有。
+            #   实测：`.env` 点名叫会被拦，但 `Grep(pattern, path='含 .env 的目录')`
+            #   直接把 `.env` 里的密钥带回上下文；全项目 Grep 同理。
+            #   两条路必须收口在同一个判据上，否则等于只堵了半扇门。
+            _blk, _ = fs_access.check_sensitive_path(fp)
+            if _blk:
+                continue
             try:
                 rel = os.path.relpath(fp, project_dir)
             except ValueError:
@@ -559,6 +586,9 @@ def _grep(pattern, glob_filter, subpath, project_dir):
                 with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                     for i, line in enumerate(f, 1):
                         if rx.search(line):
+                            # ★ 内容级脱敏（2026-09-23）：与点名分支同一判据，
+                            #   否则"换个 path 走遍历"就能把密钥读回来。
+                            line, _ = fs_access.mask_secrets_in_text(line, fp)
                             results.append(f"{rel}:{i}: {line.rstrip()}")
                             if len(results) >= 100:
                                 break
