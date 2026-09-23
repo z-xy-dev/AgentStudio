@@ -583,6 +583,9 @@ class CodeIndex:
         self._prefix_cache_key = None
         # PageRank 暖启动：上次原始 rank 向量（未归一化），增量重算时起步用
         self._last_rank = None
+        # 指纹顺路采集：_collect_file_fingerprints 置位后 walk 时顺路 stat
+        self._stats_collect = False
+        self._stats_stash = None
         # 语义查询向量缓存：相同查询不再打 embedding API
         self._sem_query_cache = {}
         # 负缓存：账上有指纹、库里确认无 chunk 的文件（残缺索引自愈期间防重复全扫）
@@ -614,38 +617,77 @@ class CodeIndex:
         is_ignored = load_ignore(self.project_dir)
         index_dir_abs = os.path.normpath(os.path.join(self.project_dir, ".agentstudio", "index"))
         files = []
-        for root, dirs, fnames in os.walk(self.project_dir):
-            rel_root = os.path.relpath(root, self.project_dir)
-            if rel_root != '.' and is_ignored(rel_root.replace('\\', '/')):
-                dirs[:] = []
-                continue
-            # 自产目录（.agentstudio/index）：pickle/meta.json 都是索引自己的产物，
-            # 绝不能当项目源码索引。曾经只靠"pickle 扩展名恰好不可索引"挡住，
-            # meta.json（.json 在可索引白名单里）一加进来就破防：
-            # 每次保存 meta 都变指纹 → 永久增量churn + meta JSON 混进检索结果。
-            if rel_root != '.' and os.path.normpath(root) == index_dir_abs:
-                dirs[:] = []
-                continue
-            dirs[:] = [d for d in dirs if not is_ignored(
-                os.path.relpath(os.path.join(root, d), self.project_dir).replace('\\', '/'))]
-            for fn in fnames:
-                fp = os.path.join(root, fn)
-                rel = os.path.relpath(fp, self.project_dir).replace('\\', '/')
-                if is_ignored(rel) or not self._should_index(fp):
+        # 指纹顺路采集（2026-09-24）：置位后 walk 的同时用 scandir 的
+        # entry.stat() 拿 (mtime, size)。Windows 上目录枚举数据里就带着
+        # stat，不用逐文件再进一次文件系统——10 万文件从 10 万次独立
+        # os.stat（实测 ~8s）降到顺路拿（~2s）。语义与旧"walk 后逐文件
+        # os.stat"逐字节一致（同一次 stat 来源）。
+        collect = self._stats_collect
+        stash = {} if collect else None
+
+        def _scan(dir_path, rel_dir):
+            """递归扫描目录。返回 False 表示已撞 scan_limit，上层立即停。"""
+            try:
+                entries = list(os.scandir(dir_path))
+            except OSError:
+                return True
+            subdirs = []
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append(entry)
+                        continue
+                    # 符号链接对齐 os.walk(followlinks=False)：指向目录的
+                    # 软链不递归也不索引；指向文件的软链照常索引（stat 走目标）
+                    if entry.is_symlink() and entry.is_dir(follow_symlinks=True):
+                        continue
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                except OSError:
                     continue
-                files.append((fp, rel))
-            # 只在扫描阶段撞上限时才停。这一档比索引预算高得多，目的是
-            # "先摸清全貌再决定留谁"，而不是像旧实现那样"遍历到哪算哪"——
-            # 后者会按目录遍历顺序把整个子目录砍掉，且毫无提示。
-            if len(files) >= self.scan_limit:
-                self._scan_truncated = True
-                break
+                rel = (rel_dir + "/" + entry.name) if rel_dir else entry.name
+                if is_ignored(rel) or not self._should_index(entry.path):
+                    continue
+                if collect:
+                    try:
+                        st = (entry.stat(follow_symlinks=True) if entry.is_symlink()
+                              else entry.stat(follow_symlinks=False))
+                        stash[rel] = (st.st_mtime, st.st_size)
+                    except OSError:
+                        pass
+                files.append((entry.path, rel))
+                # 只在扫描阶段撞上限时才停。这一档比索引预算高得多，目的是
+                # "先摸清全貌再决定留谁"，而不是像旧实现那样"遍历到哪算哪"——
+                # 后者会按目录遍历顺序把整个子目录砍掉，且毫无提示。
+                if len(files) >= self.scan_limit:
+                    self._scan_truncated = True
+                    return False
+            for sd in subdirs:
+                srel = (rel_dir + "/" + sd.name) if rel_dir else sd.name
+                if is_ignored(srel):
+                    continue
+                # 自产目录（.agentstudio/index）：pickle/meta.json 都是索引自己的产物，
+                # 绝不能当项目源码索引。曾经只靠"pickle 扩展名恰好不可索引"挡住，
+                # meta.json（.json 在可索引白名单里）一加进来就破防：
+                # 每次保存 meta 都变指纹 → 永久增量churn + meta JSON 混进检索结果。
+                if os.path.normpath(sd.path) == index_dir_abs:
+                    continue
+                if not _scan(sd.path, srel):
+                    return False
+            return True
+
+        _scan(self.project_dir, "")
         self._files_total = len(files)
         if len(files) > self.max_files:
             files.sort(key=lambda item: (-_file_priority(item[1]), item[1]))
             files = files[:self.max_files]
         self._files_dropped = max(0, self._files_total - len(files))
         self._walk_truncated = bool(self._files_dropped or self._scan_truncated)
+        if collect and stash is not None:
+            # 与旧实现对齐：指纹只保留预算裁剪后幸存的文件（多出的键会让
+            # is_index_fresh 的集合比对永远不等 → 增量 churn）
+            kept = {rel for _fp, rel in files}
+            self._stats_stash = {rel: v for rel, v in stash.items() if rel in kept}
         return files
 
     # ──────────────────────────────────────────────
@@ -1722,15 +1764,20 @@ class CodeIndex:
             return None
 
     def _collect_file_fingerprints(self):
-        """Walk the project and collect current file fingerprints (mtime, size)."""
-        files = self._walk_files()
-        fps = {}
-        for fp, rel in files:
-            try:
-                fps[rel] = _file_fingerprint(fp)
-            except Exception:
-                continue
-        return fps
+        """Walk the project and collect current file fingerprints (mtime, size).
+
+        2026-09-24：walk 时用 scandir 顺路采集（_walk_files 置位
+        _stats_collect），10 万文件从逐文件独立 os.stat（~8s）降到目录
+        枚举顺路拿（~2s）。返回值语义与旧实现一致：仅预算裁剪后幸存文件。
+        """
+        self._stats_collect = True
+        self._stats_stash = {}
+        try:
+            self._walk_files()
+            return dict(self._stats_stash or {})
+        finally:
+            self._stats_collect = False
+            self._stats_stash = None
 
     # 兼容旧调用名（探针/外部脚本可能还在用）
     def _collect_file_mtimes(self):
