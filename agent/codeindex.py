@@ -19,7 +19,15 @@ import json
 import pickle
 import threading
 from collections import defaultdict
+import heapq
 from .ignore import load_ignore
+
+# ── 搜索热点局部化（2026-09-24，100k 规模探针实测驱动）──
+# importance boost 只在 bm25 头部做：池外文档 final ≤ 0.15（importance 上限），
+# 挤不进真实命中头部。候选数 ≤ 池时全量 boost，行为与旧实现完全一致。
+_BOOST_POOL = 1000
+# 查询扩展缓存条数上限（词表一变即清空，见 _vocab_version）
+_EXPANSION_CACHE_MAX = 128
 
 # ──────────────────────────────────────────────
 # Configuration
@@ -558,6 +566,19 @@ class CodeIndex:
         # 省一次全量 walk）；_build_impl 入口清空，跨 build 不复用
         self._fp_cache = None
 
+        # ── 搜索热点局部化（2026-09-24）──
+        # 词表版本号：任何增删 +1，驱动前缀桶/扩展缓存失效
+        self._vocab_version = 0
+        # 查询扩展缓存：key=tuple(sorted(query_tokens))；词表一变（_vocab_version）即清空
+        self._expansion_cache = {}
+        # 前缀桶缓存：模糊匹配不再全词表扫描；同上按 _vocab_version 失效
+        self._prefix_cache = None
+        self._prefix_cache_key = None
+        # PageRank 暖启动：上次原始 rank 向量（未归一化），增量重算时起步用
+        self._last_rank = None
+        # 负缓存：账上有指纹、库里确认无 chunk 的文件（残缺索引自愈期间防重复全扫）
+        self._chunkless_files = set()
+
         # ★ 构建锁（2026-09-23）：同一项目的 index 是进程内单例（get_index 缓存），
         #   用户开多个会话窗口时，repo map / auto-context 会在各自线程同时触发
         #   build() —— 没锁就是并发构建竞态（重复全量重建、半成品索引互相覆盖）。
@@ -775,14 +796,24 @@ class CodeIndex:
 
         Files that are imported by many other files get higher importance.
         Used to boost search results for "core" files.
+
+        暖启动（2026-09-24，增量 16.6s→秒级的关键）：从上次原始 rank 向量起步
+        （新增文件用 1/n 兜底）。PageRank 不动点唯一、与初值无关，暖启动只影响
+        收敛速度不影响结果；稀疏图上 200/10 万文件增量 2-3 轮即收敛。
+        收敛阈 1e-5：rank 最终会 min-max 归一化到 0-1，1e-5 的原始差在归一化
+        后完全不可见，却能把轮数砍半以上。
         """
         all_files = set(self._file_deps.keys()) | set(self._file_reverse_deps.keys())
         if not all_files:
             return
 
         n = len(all_files)
-        # Initialize: every file gets equal rank
-        rank = {f: 1.0 / n for f in all_files}
+        warm = self._last_rank
+        if warm:
+            # Initialize: warm start from last rank, new files get uniform rank
+            rank = {f: warm.get(f, 1.0 / n) for f in all_files}
+        else:
+            rank = {f: 1.0 / n for f in all_files}
 
         for _ in range(iterations):
             new_rank = {}
@@ -798,11 +829,12 @@ class CodeIndex:
             # Check convergence
             max_diff = max(abs(new_rank[f] - rank[f]) for f in all_files)
             rank = new_rank
-            if max_diff < 1e-6:
+            if max_diff < 1e-5:
                 break
 
         # Normalize to 0-1 range
         if rank:
+            self._last_rank = dict(rank)  # 原始向量留给下次暖启动（先于归一化保存）
             max_r = max(rank.values())
             min_r = min(rank.values())
             spread = max_r - min_r
@@ -828,12 +860,34 @@ class CodeIndex:
         self._fp_cache = None  # 指纹快照只在单次 build 内有效
         if not force and self.is_index_fresh():
             if self.load_from_disk():
-                return
+                if self._check_ledger_consistency():
+                    return
+                # 账实不符：旧格式 meta 没有 chunked_files 字段，meta 层发现
+                # 不了的残缺在这里兜住 → 落到增量/全量路径自愈
 
         if not force and self._try_incremental():
             return
 
         self._full_build()
+
+    def _check_ledger_consistency(self):
+        """load 后账实核对：指纹账上的文件都真的有 chunk 吗？
+
+        纯指纹比对发现不了"记指纹、不建 chunk"型残缺（撞过 chunks 上限的
+        索引实测 73% 文件盲区）。健康时 O(docs) 一遍 set；发现残缺时顺手
+        填好 _chunkless_files 负缓存。
+        返回 True=健康或"预算内已知截断"（台账已吭声，视为最大努力）；
+        False=意外残缺（无截断记录却缺 chunk），调用方应转全量自愈。
+        """
+        paths = set()
+        for d in self._docs.values():
+            p = d.get("path")
+            if p is not None:
+                paths.add(p)
+        self._chunkless_files = {r for r in self._file_mtimes if r not in paths}
+        if not self._chunkless_files:
+            return True
+        return bool(self._chunks_truncated)
 
     # ──────────────────────────────────────────────
     # 增量重建
@@ -846,9 +900,26 @@ class CodeIndex:
         兜底：map 里没有但 _docs 里其实有（理论上只会是历史 bug 造成的不一致），
         退回全扫 —— 宁可慢一次，也不能留下指向已删文件的孤儿 chunk。
         """
+        # 负缓存：账上（mtimes）有、库里确认无 chunk 的文件——残缺索引自愈前
+        # 会反复碰到，不缓存的话每个都付一次 O(全库) 全扫
+        if rel in getattr(self, "_chunkless_files", ()):
+            return 0
         dead = self._path_doc_ids.pop(rel, [])
         if not dead:
-            dead = [did for did, d in self._docs.items() if d.get("path") == rel]
+            # 兜底全扫。★ 顺便把整个 path 倒排重建灌回 map：能走到这里说明
+            # map 与 _docs 不同步，不重建的话每个缺项文件都要付一次 O(全库)
+            # （实测残缺索引上 200 文件 × 30 万 docs = 10.5s 纯扫描）。
+            # 自愈一次 O(N)，后续文件回到 O(该文件)。
+            rebuilt = defaultdict(list)
+            seen = set()
+            for did, d in self._docs.items():
+                p = d.get("path")
+                if p is not None:
+                    rebuilt[p].append(did)
+                    seen.add(p)
+            self._path_doc_ids = rebuilt
+            self._chunkless_files = {r for r in self._file_mtimes if r not in seen}
+            dead = rebuilt.pop(rel, [])
         for did in dead:
             doc = self._docs.pop(did, None)
             # 向量必须跟着 doc 一起删，否则会留下指向不存在 chunk 的孤儿向量
@@ -865,6 +936,9 @@ class CodeIndex:
                         self._df.pop(term, None)
                         self._inverted.pop(term, None)
                         self._vocab.discard(term)
+        # 词表可能缩了：前缀桶 / 扩展缓存失效
+        self._vocab_version += 1
+        self._expansion_cache.clear()
         return len(dead)
 
     def _make_doc(self, rel, start_line, chunk, tokens_with_fields, pending=None):
@@ -903,6 +977,14 @@ class CodeIndex:
             self._df[term] += 1
             self._vocab.add(term)
         self._path_doc_ids[rel].append(doc_id)
+        # 词表可能变了：前缀桶 / 扩展缓存失效（版本号轻量，桶懒重建）
+        self._vocab_version += 1
+        if self._expansion_cache:
+            self._expansion_cache.clear()
+        # 文件有了 chunk，移出"确认无 chunk"负缓存
+        cf = getattr(self, "_chunkless_files", None)
+        if cf:
+            cf.discard(rel)
 
         if pending is not None:
             pending.append((doc_id, chunk))
@@ -1092,6 +1174,8 @@ class CodeIndex:
 
         saved_mtimes = None
         meta = self._read_meta()
+        meta_chunked_files = None
+        meta_truncated = None
         if meta is not None:
             raw = meta.get("fingerprints") or {}
             saved_mtimes = {}
@@ -1099,6 +1183,8 @@ class CodeIndex:
                 fp = _norm_fingerprint(v)
                 if fp is not None:
                     saved_mtimes[rel] = fp
+            meta_chunked_files = meta.get("chunked_files")
+            meta_truncated = meta.get("chunks_truncated")
         else:
             try:
                 with open(idx_path, "rb") as f:
@@ -1109,6 +1195,18 @@ class CodeIndex:
             if (data.get("version") or 0) < 2 or not data.get("file_mtimes"):
                 return False
             saved_mtimes = data.get("file_mtimes", {})
+
+        # ★ 账实核对（2026-09-24 探针实测出的残缺场景）：撞过 chunks 上限的
+        # 索引会"记指纹、不建 chunk"——指纹全部新鲜，但 73% 的文件在检索里
+        # 是睁眼瞎，且纯指纹比对永远发现不了。两种情况区分：
+        #   - meta 标记了预算截断 → 已知最大努力，不自愈（否则预算不够的
+        #     项目每次 build 都白付一次全量重建）
+        #   - 未标记截断却账实不符 → 意外残缺，转全量自愈
+        # 旧格式 meta 无字段：不在此判（load 后账实核对兜住，见下）。
+        if (meta_chunked_files is not None
+                and meta_chunked_files < len(saved_mtimes)
+                and not meta_truncated):
+            return False
 
         current_mtimes = self._fp_cache or self._collect_file_fingerprints()
         changed = set()
@@ -1125,6 +1223,9 @@ class CodeIndex:
         # 先把旧索引读进内存，再在上面做增删
         if not self.load_from_disk():
             return False
+        # 旧格式 meta 在 meta 层发现不了的残缺，load 后账实核对兜住
+        if meta_chunked_files is None and not self._check_ledger_consistency():
+            return False  # 转全量自愈
 
         t0 = time.time()
         all_rels = set(current_mtimes.keys())
@@ -1171,6 +1272,11 @@ class CodeIndex:
         self._path_doc_ids = defaultdict(list)
         self._next_doc_id = 0
         self._persisted = False
+        # 词表整体重建：搜索侧缓存全部失效（前缀桶/扩展缓存懒重建）
+        self._vocab_version += 1
+        self._expansion_cache = {}
+        self._prefix_cache = None
+        self._chunkless_files = set()
 
         files = self._walk_files()
 
@@ -1222,6 +1328,21 @@ class CodeIndex:
         # Auto-save to disk for next time
         self.save_to_disk()
 
+    def _prefix_bucket(self, prefix):
+        """取词表前缀桶（懒构建）：模糊匹配 O(1) 定位候选，不再全词表扫描。
+
+        真实大库词表几十万，旧实现每个未命中查询词都要 O(V) 扫一遍。
+        词表任何增删（_vocab_version）都使缓存失效，下次懒重建（一次 O(V)）。
+        """
+        key = self._vocab_version
+        if self._prefix_cache is None or self._prefix_cache_key != key:
+            buckets = defaultdict(list)
+            for t in self._vocab:
+                buckets[t[:4]].append(t)
+            self._prefix_cache = buckets
+            self._prefix_cache_key = key
+        return self._prefix_cache.get(prefix, [])
+
     def _bm25_score(self, term, doc_id):
         """Compute BM25 score contribution for a single term in a doc."""
         doc = self._docs[doc_id]
@@ -1253,44 +1374,70 @@ class CodeIndex:
             return []
 
         # Query expansion: fuzzy match each query term against vocab
-        expanded_terms = {}  # term -> weight (original=1.0, fuzzy < 1.0)
-        for qt in query_tokens:
-            if qt in self._vocab:
-                expanded_terms[qt] = 1.0
-            else:
-                # Try stem match
-                found = False
-                for vt in self._vocab:
-                    if vt.startswith(qt[:4]) and _levenshtein(qt, vt, 2) <= 2:
-                        expanded_terms[vt] = 0.7
-                        found = True
-                if not found:
-                    # Broader fuzzy search
-                    fuzzy = _fuzzy_match(qt, self._vocab, max_dist=2)
-                    for term, dist in fuzzy:
-                        weight = 0.5 * (1 - dist / max(len(qt), 3))
-                        if term not in expanded_terms or expanded_terms[term] < weight:
-                            expanded_terms[term] = max(expanded_terms.get(term, 0), weight)
+        # 扩展结果按查询词元组缓存（agent 常重复相似查询）；词表一变即清空
+        ck = tuple(sorted(query_tokens))
+        expanded_terms = self._expansion_cache.get(ck)
+        if expanded_terms is None:
+            expanded_terms = {}  # term -> weight (original=1.0, fuzzy < 1.0)
+            for qt in query_tokens:
+                if qt in self._vocab:
+                    expanded_terms[qt] = 1.0
+                else:
+                    # Try stem match —— 走前缀桶，不再全词表扫描（大库词表几十万）
+                    found = False
+                    for vt in self._prefix_bucket(qt[:4]):
+                        if vt.startswith(qt[:4]) and _levenshtein(qt, vt, 2) <= 2:
+                            expanded_terms[vt] = 0.7
+                            found = True
+                    if not found:
+                        # Broader fuzzy search
+                        fuzzy = _fuzzy_match(qt, self._vocab, max_dist=2)
+                        for term, dist in fuzzy:
+                            weight = 0.5 * (1 - dist / max(len(qt), 3))
+                            if term not in expanded_terms or expanded_terms[term] < weight:
+                                expanded_terms[term] = max(expanded_terms.get(term, 0), weight)
+            if len(self._expansion_cache) >= _EXPANSION_CACHE_MAX:
+                self._expansion_cache.clear()
+            self._expansion_cache[ck] = expanded_terms
 
         if not expanded_terms:
             return []
 
-        # Find candidate docs
-        candidate_ids = set()
-        for term in expanded_terms:
-            candidate_ids.update(self._inverted.get(term, {}).keys())
-        if not candidate_ids:
+        # BM25 打分 —— 按词遍历倒排表，只碰真实命中对。
+        # 旧实现「候选 × 词」双重循环逐个调 _bm25_score：每个 miss 都付一次
+        # 函数调用 + 两层 dict 访问（30 万 chunk、18 万候选 × 4 词实测 0.47s）。
+        # 倒排表存的加权 tf 与 doc['term_tf'] 同源（_make_doc 写入），语义等价；
+        # idf 每词只算一次而非每 (词,doc) 对算一次。
+        N = self._num_docs
+        avg_dl = max(self._avg_doc_len, 1)
+        b_k1 = BM25_K1 * (1 - BM25_B)
+        k1b = BM25_K1 * BM25_B
+        acc = defaultdict(float)
+        for term, weight in expanded_terms.items():
+            postings = self._inverted.get(term)
+            if not postings:
+                continue
+            df = self._df.get(term, 0)
+            if df <= 0:
+                continue
+            idf = math.log(1 + (N - df + 0.5) / (df + 0.5))
+            coef = weight * idf * (BM25_K1 + 1)
+            docs = self._docs
+            for did, tf in postings.items():
+                if tf <= 0:
+                    continue
+                doc_len = docs[did]['doc_len']
+                acc[did] += coef * tf / (tf + b_k1 + k1b * (doc_len / avg_dl))
+
+        # 只在 bm25 头部做 boost：final = bm25_norm*0.85 + importance*0.15，
+        # 池外文档的 final 上限 0.15（bm25_norm≈0 时），挤不进真实命中的头部。
+        # 旧实现 18 万候选全量排序 + 全量 boost 遍历；候选少于池时行为完全一致。
+        if not acc:
             return []
-
-        # BM25 scoring
-        scores = []
-        for did in candidate_ids:
-            score = 0
-            for term, weight in expanded_terms.items():
-                score += weight * self._bm25_score(term, did)
-            scores.append((did, score))
-
-        scores.sort(key=lambda x: x[1], reverse=True)
+        if len(acc) <= _BOOST_POOL:
+            scores = sorted(acc.items(), key=lambda x: x[1], reverse=True)
+        else:
+            scores = heapq.nlargest(_BOOST_POOL, acc.items(), key=lambda x: x[1])
 
         # Apply file importance boost (PageRank-style)
         # Blends BM25 score with dependency-graph importance
@@ -1306,9 +1453,9 @@ class CodeIndex:
                 importance = self._file_importance.get(file_path, 0.3)  # default: slightly above min
                 bm25_norm = bm25_score / max_bm25
                 final_score = bm25_norm * (1 - alpha) + importance * alpha
-                boosted.append((did, final_score, bm25_score, importance))
+                boosted.append((did, final_score))
             boosted.sort(key=lambda x: x[1], reverse=True)
-            scores = [(did, fs) for did, fs, _, _ in boosted]
+            scores = boosted
             # Use the final boosted score for normalization in results
 
         # ── 语义向量融合 ──
@@ -1499,6 +1646,14 @@ class CodeIndex:
             for rel, fp in current_mtimes.items():
                 if _norm_fingerprint(saved.get(rel)) != fp:
                     return False
+            # ★ 账实核对：指纹新鲜 ≠ 库里有货。"记指纹、不建 chunk"型残缺
+            # 纯指纹比对永远发现不了（2026-09-24 实测 73% 文件盲区）。
+            # 区分：预算内已知截断（chunks_truncated=True，台账已吭声）视为
+            # 最大努力放行；未标记截断却账实不符 = 意外残缺，按过期处理自愈。
+            chunked = meta.get("chunked_files")
+            if (chunked is not None and chunked < len(saved)
+                    and not meta.get("chunks_truncated")):
+                return False
             return True
 
         try:
@@ -1541,6 +1696,8 @@ class CodeIndex:
                 'file_deps': {k: list(v) for k, v in self._file_deps.items()},
                 'file_reverse_deps': {k: list(v) for k, v in self._file_reverse_deps.items()},
                 'file_importance': self._file_importance,
+                # PageRank 原始向量：增量暖启动用（旧 pickle 缺此字段时按均匀起步兜底）
+                'file_rank': self._last_rank,
                 # 增量重建时新 doc 的 id 起点（旧索引缺此字段时用 max+1 兜底）
                 'next_doc_id': self._next_doc_id,
                 # ── 容量台账 ──
@@ -1568,6 +1725,15 @@ class CodeIndex:
                 "pkl_mtime": os.path.getmtime(idx_path),
                 "fingerprints": {rel: list(fp) for rel, fp in self._file_mtimes.items()},
                 "num_files": len(self._file_mtimes),
+                # 账实核对项：指纹说这些文件被索引了，但 chunks 上限截断时
+                # _make_doc 会"记指纹、不建 chunk"→ 账上有、库里没有。
+                # 增量路径靠这个数发现残缺索引并转全量自愈（2026-09-24 探针实测：
+                # 100k 仓库撞 30 万 chunks 上限后 73% 文件永远不被检索）。
+                "chunked_files": len(set(d['path'] for d in self._docs.values())),
+                # 与账实核对配套：True = chunked_files 少是"预算内已知截断"
+                # （台账已吭声，视为最大努力，不自愈——否则预算不够的项目每次
+                # build 都白付一次全量重建）；False 却账实不符 = 意外残缺，自愈。
+                "chunks_truncated": bool(self._chunks_truncated),
             }
             with open(meta_tmp, "w", encoding="utf-8") as f:
                 json.dump(meta, f, ensure_ascii=False)
@@ -1602,6 +1768,11 @@ class CodeIndex:
             self._avg_doc_len = data.get('avg_doc_len', 0)
             self._vocab = set(data.get('vocab', []))
             self._file_mtimes = data.get('file_mtimes', {})
+            # 词表被整体替换：搜索侧缓存失效（实例可能被 get_index 复用）
+            self._vocab_version += 1
+            self._expansion_cache = {}
+            self._prefix_cache = None
+            self._chunkless_files = set()
             self._build_time = data.get('build_time', 0)
             # path 倒排不在盘上（可从 docs 一遍导出），load 时重建 O(N)，
             # 换来增量重建删文件 O(该文件) —— 这笔账在 60k chunks 时差 3 个量级
@@ -1618,6 +1789,8 @@ class CodeIndex:
                 k: set(v) for k, v in rev_deps_raw.items()
             })
             self._file_importance = data.get('file_importance', {})
+            # PageRank 原始向量（暖启动；旧索引缺此字段时按均匀起步兜底）
+            self._last_rank = data.get('file_rank')
             self._next_doc_id = data.get('next_doc_id',
                                          (max(self._docs.keys()) + 1) if self._docs else 0)
             # 语义向量（v3）。维度对不上（换过后端/模型）时丢弃，避免点积维度报错

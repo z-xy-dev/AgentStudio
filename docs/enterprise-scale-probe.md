@@ -62,24 +62,48 @@
 `ignore.DEFAULT_DIR_RULES` 缺 `vendor`、`env` → 探针的 1500 个 vendor junk 混进 walk 候选
 （files_total 21501，修复后 20001）。真实项目里 go/php 的 vendor、python 的 env 都该忽略。
 
-## 四、结论与建议
+### 3. 追加一轮优化后探出的正确性缺陷：预算截断造成"记指纹、不建 chunk"盲区（严重）
+
+优化增量路径时插桩实测发现：撞 chunks 上限后 `_make_doc` 静默拒绝建 chunk，**但指纹照记**
+——100k 仓库（30 万 chunks 上限）实测 73543/100001 文件（73%）有指纹、无 chunk，
+检索对它们是睁眼瞎，且纯指纹比对**永远发现不了**（增量时"指纹新鲜"直接跳过）。
+
+修复（`agent/codeindex.py`，回归 `tests/_test_ledger_heal.py` 10 项）：
+- meta 边车记 `chunked_files`（实际有 chunk 的文件数）+ `chunks_truncated`；
+- **意外残缺**（无截断记录却账实不符）→ build 转全量自愈；
+- **预算内已知截断** → 台账吭声、视为最大努力放行（否则预算不够的项目每次 build
+  都白付一次全量重建，死循环浪费）；
+- `_remove_file_docs` 兜底全扫自愈：map 与 docs 不同步时一次 O(N) 重建整个
+  path 倒排（实测残缺索引上 200 文件 × 30 万 docs 全扫 = 10.5s → 自愈后毫秒级），
+  并加 `_chunkless_files` 负缓存防重复全扫。
+
+## 四、性能优化（2026-09-24，插桩驱动）
+
+| 项目 | 优化前 | 优化后 | 手段 |
+|---|---|---|---|
+| 搜索（300k chunks） | avg 655ms | **avg 116ms（-82%）** | ① 打分改按词遍历倒排（idf 每词一次、消灭 miss 空查，旧实现 18 万候选 × 4 词 = 72 万次函数调用）；② boost+排序局部化（全量排序 → heapq top-1000）；③ 查询扩展缓存 + 词表前缀桶 |
+| 增量重建（200 文件） | 33.2s | **~23s（-30%）** | PageRank 暖启动（上次 rank 向量起步，16.6s → 0.23s，1 轮收敛；rank 随 pickle 持久化跨进程有效）。剩余大头是指纹采集 ~8s（每次 build 的物理成本）与 load/save ~10s（389MB pickle I/O 地板） |
+| repo_map 前置 | 每请求全量 walk | 零 walk（复用索引清单） | 见缺陷 1 |
+
+新旧 search 结果等价性：git HEAD 旧实现 vs 新实现，5 组查询 top-10 **完全一致**。
+
+## 五、结论与建议
 
 1. **2 万文件级（绝大多数企业单体项目）**：当前默认预算刚好覆盖，全链路数据健康，
    即战力充足。
 2. **10 万文件级 monorepo**：
    - 默认预算只覆盖 20% 的文件——**检索是"在 1/5 的世界里找答案"**，台账虽不骗人，
      但模型拿到的证据天然残缺；
-   - 放大预算可全覆盖，代价：冷建 ~10 分钟（一次性）、单次搜索 0.65s（多轮 agent 会累积）、
-     增量重建 33s/200 文件、pickle 389MB；
+   - 放大预算可全覆盖，代价：冷建 ~10 分钟（一次性）、单次搜索 0.12s（优化后）、
+     增量重建 ~23s/200 文件、pickle 389MB；
    - 建议：`AGENTSTUDIO_INDEX_MAX_FILES=120000` 环境变量作为"大项目开关"写进 README/文档，
      不建议默认放大。
-3. **下一步最值钱的优化**（本次数据指向）：
-   - 搜索延迟的 655ms 主要花在 BM25 全语料打分，值得做 **query 项倒排剪枝/块状 WAND**；
-   - 增量重建 33s 里疑似含 PageRank 全图重算，可做**局部重排**；
-   - chunks 预算 30 万仍不够 100k 文件全量切块，说明切块粒度可按文件优先级自适应。
+3. **chunks 预算不足时的语义已明确**：台账吭声 + 最大努力放行，不会死循环全量重建；
+   意外残缺（bug 造成）才会触发自愈。
 
-## 五、回归
+## 六、回归
 
-- `_test_repomap.py` 19/19 通过
-- `_test_codeindex_scale.py` 21/21、`_test_codeindex_incr.py` 18/18、`_test_codeindex_capacity.py` 39/39
-- 修复涉及 `agent/repomap.py`、`agent/ignore.py`；探针脚本 `scripts/probe_enterprise_scale.py`
+- `tests/_test_ledger_heal.py`（新增）10/10：健康账实、意外残缺自愈、预算截断不死循环、remove 兜底自愈
+- `_test_repomap.py` 19/19、codeindex scale/incr/capacity 21+18+39 全绿
+- 本轮涉及：`agent/codeindex.py`、`agent/repomap.py`、`agent/ignore.py`、
+  `scripts/probe_enterprise_scale.py`
