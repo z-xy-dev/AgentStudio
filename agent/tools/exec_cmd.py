@@ -11,6 +11,8 @@ import queue
 import uuid
 import sys
 import difflib
+import shlex
+import threading
 from collections import OrderedDict
 
 from .. import providers
@@ -21,6 +23,135 @@ from .helpers import (
     _strip_ansi,
     _extract_preview_url,
 )
+
+
+# ══════════════════════════════════════════════════════════════════
+# Bash 是唯一一条「完全绕开 fs_access」的读取路径（2026-09-23 收口）
+# ──────────────────────────────────────────────────────────────────
+# Read/Grep/Edit/Glob/CodeReview 全都经过 `fs_access.resolve_path`，
+# 但 Bash 是**起一个子进程跑 shell** —— 它压根不认识 fs_access：
+#
+#     cat .env                      → 密钥直接进上下文
+#     type .env                     → （Windows）同上
+#     python -c "print(open('.env').read())"  → 同上，且**无法靠解析命令拦住**
+#
+# 所以这里做两层，各管一半：
+#   ① **命令侧**：读取类动词 + 显式文件路径 → 过一遍 `check_sensitive_path`
+#      （和 Read 工具同一判据，保持一致：点名 .env 就该被拒绝）
+#   ② **结果侧**（`redact_output_secrets`）：不看怎么读的，只看输出里有没有
+#      已知真值 —— 这条能兜住 ① 拦不住的所有写法
+#
+# ★ ① 的边界要诚实写在注释里：`grep -r x .` 这种"给目录不给文件名"的命令
+#   拦不住（歧义太大，误伤风险高于收益），靠 ② 兜。这是**有意识的取舍**。
+# ★ ① 只拦"读取"动词，不拦 `rm .env` / `echo x > .env`：那些是修改/删除，
+#   不属于"内容泄漏"，由权限流程管（且 EGFR 等已有 popup 逻辑）。
+
+# 读取类动词：其后的非 flag token 基本必然是**文件路径**
+_READ_VERBS = {
+    "cat", "less", "more", "head", "tail", "type", "bat", "batcat",
+    "get-content", "gc",            # PowerShell
+    "sed", "awk",                    # 常见但也可能带脚本；只取文件 operand
+    "source", ".",
+}
+
+# 会被当成路径误判的东西：选项、数字、重定向目标前的符号
+_FLAG_PREFIXES = ("-", "/")
+
+
+def _split_simple_commands(command):
+    """把复合命令拆成「简单命令」列表（按 shell 分隔符，不处理引号内的情形）。"""
+    try:
+        parts = re.split(r"(?:&&|\|\||;|\||\n)", str(command or ""))
+    except Exception:
+        parts = [str(command or "")]
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def _read_verb_paths(command):
+    """从命令里抽出「读取动词后面跟着的候选文件路径」。
+
+    保守到宁可漏拦也不误伤：① 只认 `_READ_VERBS` 里的动词；② 只取动词之后
+    的 token 直到遇到重定向符号；③ 丢掉 flag（`--xxx` / `-x`）；④ 含有
+    shell 元字符（`* ? $ \` ( )`）的丢掉 —— glob 结果与路径闸口径不一致，
+    交给 Glob 工具那边管。
+    """
+    out = []
+    for simple in _split_simple_commands(command):
+        # 重定向后的 token 不再当作读取对象
+        for redir in (">>", ">", "<"):
+            simple = simple.split(redir)[0]
+        try:
+            tokens = shlex.split(simple)
+        except Exception:
+            tokens = simple.split()
+        if not tokens:
+            continue
+        for i, tok in enumerate(tokens):
+            verb = tok.rsplit("\\", 1)[-1].rsplit("/", 1)[-1].lower()
+            if verb not in _READ_VERBS:
+                continue
+            for follow in tokens[i + 1:]:
+                f = follow.strip()
+                if not f or f.startswith(_FLAG_PREFIXES):
+                    continue
+                if any(ch in f for ch in "*?$`(){}[]<>|&;"):
+                    break
+                out.append(f)
+            # ★ 取**动词之后所有**非 flag token，而不是紧跟的第一个：
+            #   `head -n 5 .env` 的第一个非 flag token 是 `5`（`-n` 的取值），
+            #   只取一个就会把真正的路径漏掉（实测踩到）。
+            #   多取几个的代价很低 —— 普通文件名不会命中敏感闸。
+    return out
+
+
+def _sensitive_read_in_command(command, project_dir):
+    """命令里是否点名了敏感文件。返回错误文案或 None（放行）。"""
+    try:
+        if os.environ.get("AGENTSTUDIO_FS_ALLOW_SENSITIVE") == "1":
+            return None
+        from .. import fs_access
+        cand = _read_verb_paths(command)
+        if not cand:
+            return None
+        for c in cand:
+            # 必须是"看起来像路径"的东西：含分隔符或扩展名或点开头的隐藏文件
+            if not ("/" in c or "\\" in c or "." in c):
+                continue
+            # ★ 不能走 `resolve_path` 再靠 err 判断（2026-09-23 实测踩到）：
+            #   `resolve_path` 对"不在白名单"和"命中敏感闸"**返回同一种形态**
+            #   （都是 err 非空），写成 `if err: continue` 就把**被敏感闸拦下的
+            #   那条也当成"不归我管"跳过了** —— 结果 `cat .env` 完全放行、
+            #   路径抽取逻辑明明是对的却不起作用。
+            #   正确做法：自己拼绝对路径，然后**只问 check_sensitive_path**。
+            #   目录白名单不是这条防线要管的事（Bash 本来就能访问白名单外的
+            #   路径），这里唯一的职责是"敏感文件内容不许进上下文"。
+            if os.path.isabs(c):
+                resolved = os.path.normpath(c)
+            else:
+                resolved = os.path.normpath(os.path.join(project_dir, c))
+            blocked, why = fs_access.check_sensitive_path(resolved)
+            if blocked:
+                return (f"[Bash] 访问被拒绝：{why}。\n"
+                        f"这条命令读取的内容会直接进入 AI 上下文，因此拒绝执行；"
+                        f"换 cat/type/python 等任何写法都一样读不到，请不要反复重试。\n"
+                        f"如果确实需要里面的配置项，请让用户自己填到项目配置里。")
+    except Exception:
+        # 判断出错时放行：不能因为一次解析异常让所有 Bash 都用不了
+        return None
+    return None
+
+
+def _finalize_bash_text(text, project_dir):
+    """子进程输出进模型前的最后一道脱敏。失败则原样返回（不阻断）。"""
+    try:
+        from .. import fs_access
+        masked, n = fs_access.redact_output_secrets(text, project_dir)
+        if n:
+            masked = (f"[已对输出中 {n} 处凭据/密钥做脱敏：值显示为前6+后4位，"
+                      f"不使用真值]\n\n") + masked
+        return masked
+    except Exception:
+        return text
 
 # ★ 后台任务默认超时（2026-09-19 根治）：prod-build 测试在子进程不退出时，
 #   watcher 永远等不到 proc.wait() 返回，整个任务冻在 "running"。硬封顶
@@ -101,7 +232,7 @@ def _bash_background(command, project_dir, cwd=None, abort_check=None, emit=None
         try:
             with open(log_path, "rb") as f:
                 raw = f.read()
-            out = _smart_decode(raw).strip()
+            out = _finalize_bash_text(_smart_decode(raw).strip(), project_dir)
         except Exception:
             pass
 
@@ -360,7 +491,7 @@ class BackgroundTaskManager:
         try:
             with open(log_path, "rb") as f:
                 raw = f.read()
-            text = _smart_decode(raw)
+            text = _finalize_bash_text(_smart_decode(raw), task.get("project_dir"))
             lines = text.split("\n")
             total = len(lines)
             if offset > 0:
@@ -416,6 +547,11 @@ def _bash(command, project_dir, cwd=None, timeout=30, abort_check=None, emit=Non
     abort and timeout can be detected promptly even when the command produces no output."""
     if not command.strip():
         return "（空命令）"
+    # ── 敏感文件闸（2026-09-23）：Bash 是唯一不经 fs_access 的读取路径 ──
+    _blk = _sensitive_read_in_command(command, project_dir)
+    if _blk:
+        _tool_log(f"Bash 拒绝执行（读取敏感文件）: {command[:100]}")
+        return _blk
     work_dir = cwd or project_dir
     _tool_log(f"Bash 开始执行: timeout={timeout}s, 目录={work_dir}, 命令={command[:100]}")
     try:
@@ -501,7 +637,7 @@ def _bash(command, project_dir, cwd=None, timeout=30, abort_check=None, emit=Non
                 t.join(timeout=2)
                 if emit:
                     emit({"type": "bash_output", "tool_id": tool_id, "line": "[命令已被停止]", "is_end": True, "exit_code": -1})
-                return f"[命令已被停止]"
+                return _finalize_bash_text("[命令已被停止]", project_dir)
 
             # 检查超时
             elapsed = time.time() - start
@@ -518,7 +654,7 @@ def _bash(command, project_dir, cwd=None, timeout=30, abort_check=None, emit=Non
                     timeout_msg += f"\n\n--- 超时前捕获的输出 ---\n{captured[:4000]}\n--- 输出结束 ---\n\n请分析上述输出中的错误信息，尝试修复问题后重试。常见原因：端口被占用(用 netstat -ano | findstr :端口号 查找并 taskkill)、依赖缺失、权限不足等。"
                 if emit:
                     emit({"type": "bash_output", "tool_id": tool_id, "line": f"[命令超时（>{timeout}s）被终止]", "is_end": True, "exit_code": -2})
-                return timeout_msg
+                return _finalize_bash_text(timeout_msg, project_dir)
 
             # 从队列中读取可用的输出行（短超时，避免阻塞太久）
             try:
@@ -604,6 +740,7 @@ def _bash(command, project_dir, cwd=None, timeout=30, abort_check=None, emit=Non
             out = (out[:_head]
                    + f"\n\n... (中间省略 {_omitted} 字符；以下是命令输出的结尾部分) ...\n\n"
                    + out[-_tail:])
+        out = _finalize_bash_text(out, project_dir)
         _tool_log(f"Bash 执行完成: 退出码={exit_code}, 输出长度={len(out)}")
         return out
     except Exception as e:

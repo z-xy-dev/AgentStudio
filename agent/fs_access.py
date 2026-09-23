@@ -24,6 +24,7 @@
 import os
 import re
 import json
+import threading
 
 
 WHITELIST_FILE = os.path.join(".agentstudio", "fs_whitelist.json")
@@ -445,6 +446,124 @@ def mask_secrets_in_text(text, path=""):
 
 def _config_path(project_dir):
     return os.path.join(project_dir, WHITELIST_FILE)
+
+
+# ══════════════════════════════════════════════════════════════════
+# Bash 输出用的「已知真值」收集 + 兜底脱敏（2026-09-23）
+# ──────────────────────────────────────────────────────────────────
+# ★ 为什么 Bash 需要**另外一套**判据：
+#   Read/Grep/CodeReview 那套是"先看字段名再看值"，建立在**结构已知**的前提上。
+#   但 Bash 是子进程 —— 它的输出形态完全不可预测（`cat config.json` 出来的就是
+#   一坨 JSON 文本，`echo $KEY` 出来的是裸值，`env` 出来的是 KEY=value）。
+#   而且命令可以写成任何样子（`python -c "print(open('.env').read())"`），
+#   **解析命令本身是拦不住的**。
+#
+#   所以 Bash 走的是"结果侧"防线：**不看它怎么读的，只看输出里有没有我们
+#   已知的真密钥值**。这样无论用 cat / python / node / base64 解码后打印，
+#   只要那个字串出现在返回值里，就打码。
+#
+#   代价说清楚：只能兜住"**已知来源**的密钥"（本项目配置文件里的那些）。
+#   别人项目里从未见过的密钥，靠 `mask_secrets_in_text` 的结构判据兜。
+#   两层都要，谁都不能替代谁。
+_SECRET_VALUE_CACHE = {}
+_SECRET_VALUE_LOCK = threading.Lock()
+
+# 收集范围：项目配置里所有"看起来像真密钥"的字符串值。
+# 刻意**不看字段名** —— `cat config.json` 时 field name 就在旁边，
+# 而 `echo $KEY` 时压根没有字段名。只看值形态，覆盖面更大。
+_PROJECT_SECRET_FILES = ("config.json",)
+
+
+def collect_project_secret_values(project_dir, max_files=_PROJECT_SECRET_FILES):
+    """从项目配置文件里收集真实密钥值。返回 set()。
+
+    ★ 缓存键是 (路径, mtime, size)，用户改了配置会自然失效。
+    ★ 全程 try/except：这个文件读不到/坏了，最坏结果是"兜不住"，
+      但**绝不能让 Bash 工具本身挂掉**（镶套层的稳定性优先于防护）。
+    """
+    if not project_dir:
+        return set()
+    cache_key = os.path.normpath(str(project_dir))
+    try:
+        sig = []
+        for rel in max_files:
+            p = os.path.join(project_dir, rel)
+            st = os.stat(p)
+            sig.append((rel, st.st_mtime, st.st_size))
+    except Exception:
+        sig = None
+
+    with _SECRET_VALUE_LOCK:
+        cached = _SECRET_VALUE_CACHE.get(cache_key)
+        if cached and sig is not None and cached[0] == tuple(sig):
+            return cached[1]
+
+    values = set()
+    try:
+        for rel in max_files:
+            p = os.path.join(project_dir, rel)
+            if not os.path.isfile(p):
+                continue
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                data = json.load(f)
+            for v in _iter_strings(data):
+                if len(v) >= 16 and _looks_like_secret_value(v):
+                    values.add(v)
+    except Exception:
+        # 解析失败时返回已收集到的部分（可能为空）
+        pass
+
+    with _SECRET_VALUE_LOCK:
+        if sig is not None:
+            _SECRET_VALUE_CACHE[cache_key] = (tuple(sig), values)
+    return values
+
+
+def _iter_strings(obj, depth=0):
+    """递归产出 JSON 里的所有字符串值（带深度与规模上限，防病态输入）。"""
+    if depth > 12:
+        return
+    try:
+        if isinstance(obj, str):
+            yield obj
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                for s in _iter_strings(v, depth + 1):
+                    yield s
+        elif isinstance(obj, list):
+            for v in obj[:500]:
+                for s in _iter_strings(v, depth + 1):
+                    yield s
+    except Exception:
+        return
+
+
+def redact_output_secrets(text, project_dir):
+    """Bash/子进程输出进模型前的最后一道：把**已知真值**打码。
+
+    返回 (文本, 打码条数)。两层：
+      ① 结构判据 `mask_secrets_in_text` —— 兜住未知来源的 `"api_key": "..."`
+      ② 已知真值替换 —— 兜住 cat/echo/env/python 等任何形式打出来的本项目密钥
+
+    ★ 为什么必须做 ① 之后再 ②：① 的输出里可能还有没被字段判据覆盖到的真值，
+      顺序反了（先替换真值）会让 ① 的正则匹配到已被打码的半截字符串。
+    """
+    if not isinstance(text, str) or not text:
+        return text, 0
+    n = 0
+    try:
+        text, n = mask_secrets_in_text(text, "")
+    except Exception:
+        pass
+    try:
+        known = collect_project_secret_values(project_dir)
+        for v in sorted(known, key=len, reverse=True):
+            if v and v in text:
+                text = text.replace(v, _mask_value(v))
+                n += 1
+    except Exception:
+        pass
+    return text, n
 
 
 def load_whitelist_config(project_dir):
