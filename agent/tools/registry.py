@@ -82,14 +82,14 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Bash",
-            "description": "在项目的终端里运行 shell 命令（Windows 用 cmd）。用于编译、测试、查看文件、运行脚本等。对于长时间运行的命令（如 npm run dev / python server.py），设置 background=true 让它在后台运行。可以通过 cwd 参数指定工作目录（需在白名单内）。",
+            "description": "运行 shell 命令（Git Bash / POSIX shell）：编译、测试、跑脚本、查文件等。长时间运行的命令（npm run dev / python server.py）设 background=true 后台跑。cwd 可指定工作目录（需在白名单内）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "要执行的 shell 命令"},
-                    "timeout": {"type": "integer", "description": "超时秒数，默认30。npm install等慢命令可设为120。", "default": 30},
-                    "background": {"type": "boolean", "description": "设为true时命令在后台运行（用于启动服务器等持续运行的命令），立即返回不等待。", "default": False},
-                    "cwd": {"type": "string", "description": "工作目录（相对路径或绝对路径，需在白名单内）。不填则使用项目目录。"}
+                    "timeout": {"type": "integer", "description": "超时秒数，默认 30。慢命令（如 npm install）建议 120。", "default": 30},
+                    "background": {"type": "boolean", "description": "true=后台运行并立即返回，用于启动服务器等常驻命令。", "default": False},
+                    "cwd": {"type": "string", "description": "工作目录（相对或绝对路径，需在白名单内）。不填用项目目录。"}
                 },
                 "required": ["command"],
             },
@@ -230,28 +230,28 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Memory",
-            "description": ("记忆或检索项目知识，以及记录结构化决策。\n"
-                            "· action=save：保存经验（类别 tech_stack/conventions/error_lessons/project_facts/user_preferences）\n"
-                            "· action=read：读取完整记忆\n"
-                            "· action=update_active：更新当前活跃上下文\n"
-                            "· action=decide：记录一条**决策**（定了什么 / 为什么 / 考虑过哪些替代方案 / 代价）。"
-                            "凡是在多个方案里做了选择、或用户明确拍板了某个方向（技术选型、数据模型、依赖策略、接口约定、"
-                            "以及明确的否决），都应记录。它是后续会话「不重复讨论已定方案」的唯一依据。\n"
-                            "· action=list_decisions：查已有决策（改方案前先查，避免推翻已定结论而不自知）"),
+            "description": ("记忆项目知识，以及记录结构化决策（ADR 式）。\n"
+                            "action=save 存经验；read 读全部记忆；update_active 更新活跃上下文；\n"
+                            "decide 记一条**决策**（定了什么/为什么/考虑过哪些替代/代价）；"
+                            "list_decisions 查已有决策。\n"
+                            "★ 凡在多个方案里做了选择、或用户明确拍板/否决了某个方向"
+                            "（技术选型、数据模型、依赖策略、接口约定），都应 decide 记下来 —— "
+                            "它是后续会话「不重复讨论已定方案」的唯一依据。改已有方案前先 list_decisions 查一遍。\n"
+                            "★ decide 的 rationale / alternatives 是最关键的两项，只记结论等于没记。"),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["save", "read", "update_active", "decide", "list_decisions"], "description": "save=保存记忆, read=读取全部记忆, update_active=更新活跃上下文, decide=记录决策, list_decisions=查询决策"},
-                    "category": {"type": "string", "enum": ["tech_stack", "conventions", "error_lessons", "project_facts", "user_preferences"], "description": "记忆类别（action=save 时用）"},
-                    "text": {"type": "string", "description": "要记住的内容（action=save 时必填）"},
-                    "active_context": {"type": "string", "description": "当前活跃上下文（action=update_active 时必填）"},
-                    "title": {"type": "string", "description": "决策标题：一句话说明定了什么（action=decide 时必填，同标题视为同一条决策，会就地更新）"},
-                    "decision": {"type": "string", "description": "决策结论：具体定了什么（action=decide 时必填）"},
-                    "rationale": {"type": "string", "description": "为什么这么定（最关键的一项，别省）"},
-                    "alternatives": {"type": "string", "description": "考虑过但没选的替代方案，以及为什么没选"},
-                    "consequences": {"type": "string", "description": "这个决定的代价 / 影响 / 后续约束"},
-                    "decision_category": {"type": "string", "enum": ["architecture", "data", "deps", "api", "process", "security", "perf", "other"], "description": "决策类别（action=decide / list_decisions 时用）"},
-                    "status": {"type": "string", "enum": ["accepted", "superseded", "rejected"], "description": "决策状态（默认 accepted；list_decisions 时可按此过滤）"},
+                    "action": {"type": "string", "enum": ["save", "read", "update_active", "decide", "list_decisions"]},
+                    "category": {"type": "string", "enum": ["tech_stack", "conventions", "error_lessons", "project_facts", "user_preferences"], "description": "save 时的记忆类别"},
+                    "text": {"type": "string", "description": "要记住的内容（save 必填）"},
+                    "active_context": {"type": "string", "description": "当前活跃上下文（update_active 必填）"},
+                    "title": {"type": "string", "description": "决策标题，一句话说明定了什么（decide 必填；同标题=同一条，就地更新）"},
+                    "decision": {"type": "string", "description": "决策结论（decide 必填）"},
+                    "rationale": {"type": "string", "description": "为什么这么定（decide 最关键的一项，别省）"},
+                    "alternatives": {"type": "string", "description": "考虑过但没选的方案及原因（decide）"},
+                    "consequences": {"type": "string", "description": "代价/影响/后续约束（decide）"},
+                    "decision_category": {"type": "string", "enum": ["architecture", "data", "deps", "api", "process", "security", "perf", "other"], "description": "决策类别（decide / list_decisions）"},
+                    "status": {"type": "string", "enum": ["accepted", "superseded", "rejected"], "description": "决策状态，默认 accepted；list_decisions 可过滤"},
                     "related_files": {"type": "array", "items": {"type": "string"}, "description": "相关文件路径"},
                     "supersedes": {"type": "string", "description": "被本决策取代的旧决策编号（如 '0003'）"},
                     "limit": {"type": "integer", "description": "list_decisions 最多返回几条（默认全部，最近在前）"},
@@ -265,10 +265,9 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "TodoWrite",
-            "description": ("创建或更新任务列表，用于跟踪多步骤工作的进度。首次调用时传入完整的任务列表，"
-                            "后续调用更新各任务状态。前端会实时渲染任务面板。\n"
-                            "可用 depends_on 声明任务间的依赖关系；工具会回告哪些任务已解除阻塞、"
-                            "可以在同一轮里并行下发（互不依赖的任务不要串行做）。"),
+            "description": ("创建或更新任务列表，跟踪多步骤工作进度。首次调用传完整列表，后续更新各任务状态；前端实时渲染面板。\n"
+                            "depends_on 声明任务依赖；工具会回告哪些任务已解除阻塞、可在同一轮并行下发"
+                            "（互不依赖的任务不要串行做）。"),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -278,11 +277,11 @@ TOOLS = [
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": {"type": "string", "description": "任务ID（如 '1', '2', '3'）"},
+                                "id": {"type": "string", "description": "任务ID（如 '1', '2'）"},
                                 "content": {"type": "string", "description": "任务描述"},
-                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "pending=待执行, in_progress=执行中, completed=已完成"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "待执行 / 执行中 / 已完成"},
                                 "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"},
-                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "本任务依赖的任务ID列表；只有这些任务全部 completed 后本任务才可开工。不依赖任何任务就留空或不传。"}
+                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "依赖的任务ID列表；这些全部 completed 后本任务才可开工。无依赖则留空"}
                             },
                             "required": ["id", "content", "status", "priority"],
                         },
@@ -316,11 +315,11 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Plan",
-            "description": "提交实施计划供用户审批。当用户提出复杂需求（需要修改多个文件、架构调整、新功能开发）时，先用此工具提交一个结构化计划。用户审批后才开始执行。计划应包含每个步骤的具体操作描述、涉及文件、依赖关系等。",
+            "description": "提交实施计划供用户审批。复杂需求（改多个文件、架构调整、新功能）先提交结构化计划，用户审批后才执行。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "summary": {"type": "string", "description": "计划摘要：一句话描述总体目标"},
+                    "summary": {"type": "string", "description": "计划摘要：一句话说总体目标"},
                     "steps": {
                         "type": "array",
                         "description": "实施步骤列表",
@@ -329,11 +328,11 @@ TOOLS = [
                             "properties": {
                                 "id": {"type": "string", "description": "步骤ID（如 'step-1'）"},
                                 "title": {"type": "string", "description": "步骤标题"},
-                                "detail": {"type": "string", "description": "详细说明：要做什么、修改哪些文件、预期效果"},
+                                "detail": {"type": "string", "description": "要做什么、改哪些文件、预期效果"},
                                 "files": {"type": "array", "items": {"type": "string"}, "description": "预计涉及的文件路径"},
-                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "依赖的其他步骤ID列表（哪些步骤完成后才能开始此步骤）。无依赖则为空数组"},
+                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "依赖的步骤ID列表（这些完成后才能开始本步）。无依赖则空数组"},
                                 "estimated_minutes": {"type": "integer", "description": "预估执行时间（分钟）"},
-                                "risk": {"type": "string", "enum": ["low", "medium", "high"], "description": "风险等级：low=低风险简单修改，medium=中等风险需要注意，high=高风险涉及核心逻辑"},
+                                "risk": {"type": "string", "enum": ["low", "medium", "high"], "description": "low=简单修改，medium=需注意，high=涉及核心逻辑"},
                             },
                             "required": ["id", "title", "detail"],
                         },
@@ -348,7 +347,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "MultiEdit",
-            "description": "对同一个文件执行多组替换。当你需要在同一文件中替换多处文本时，用这个工具比多次调用 Edit 更高效。默认 atomic=true：任何一处没匹配上就整批不写入，避免文件被改成半成品；若你明确接受部分成功（例如多处互不相关的独立改动），可传 atomic=false。",
+            "description": "对同一文件执行多组替换，比多次调 Edit 更高效。默认 atomic=true：任一处没匹配上就整批不写入，避免文件被改成半成品；明确接受部分成功时可传 atomic=false。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -365,7 +364,7 @@ TOOLS = [
                             "required": ["old_string", "new_string"],
                         },
                     },
-                    "atomic": {"type": "boolean", "description": "是否要求全部成功才写入，默认 true。false 表示允许部分成功。", "default": True},
+                    "atomic": {"type": "boolean", "description": "true=全部成功才写入（默认）；false=允许部分成功", "default": True},
                 },
                 "required": ["path", "edits"],
             },
@@ -376,7 +375,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "SearchCodebase",
-            "description": "语义搜索整个代码库。基于 TF-IDF 倒排索引，按相关性排序返回匹配的代码片段。适合查找函数定义、理解模块间关系、定位实现逻辑。比 Grep 更智能——理解代码语义而非仅匹配字符串。",
+            "description": "语义搜索整个代码库，按相关性返回代码片段（BM25 倒排索引）。适合定位函数定义、理解模块关系、找实现逻辑 —— 比 Grep 更懂语义而非只匹配字符串。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -447,13 +446,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "RunTests",
-            "description": "运行项目的测试套件。可运行全部测试或指定文件。测试失败时会返回详细错误信息，方便你修复后重跑。项目测试命令可在项目设置中配置，或通过 test_cmd 参数临时指定。",
+            "description": "运行项目测试套件（全部或指定文件）。失败时返回详细错误信息，方便修复后重跑。测试命令取项目配置，也可用 test_cmd 临时指定。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "test_cmd": {"type": "string", "description": "可选：自定义测试命令。如不指定则使用项目配置中的默认测试命令。"},
+                    "test_cmd": {"type": "string", "description": "自定义测试命令。不指定则用项目配置里的默认命令"},
                     "timeout": {"type": "integer", "description": "超时秒数，默认 120", "default": 120},
-                    "pattern": {"type": "string", "description": "可选：只运行匹配的测试（如特定文件名或测试名），具体用法取决于测试框架"},
+                    "pattern": {"type": "string", "description": "只运行匹配的测试（文件名或测试名），用法取决于测试框架"},
                 },
                 "required": [],
             },
@@ -464,22 +463,21 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "SubAgent",
-            "description": ("委派一个子 Agent 独立完成一个子任务。子 Agent 有自己独立的上下文窗口，"
-                            "它跑几十轮探索都不会污染你的上下文 —— 只会把最终结论返回给你。\n"
-                            "**特别适合丢给它做的活**：\n"
-                            "  · 高噪声操作：跑测试、读大日志、批量 grep（输出很长但对结论没用的）\n"
-                            "  · 独立可并行的子任务：多个模块同时改、多处同时查\n"
-                            "  · 需要换个视角的活：让 reviewer 审查、让 explore 摸陌生代码\n"
-                            "指定 agent 角色可以让它按该角色的做法工作（见下方角色清单）；"
-                            "不指定则为通用角色。互不依赖的多个子任务请在同一轮里一起委派。"),
+            "description": ("委派子 Agent 独立完成一个子任务。子 Agent 有独立上下文窗口，"
+                            "跑几十轮探索也不污染你的上下文 —— 只把最终结论返回给你。\n"
+                            "适合丢给它的活：跑测试 / 读大日志 / 批量搜索这类**高噪声操作**；"
+                            "多个模块同时改、多处同时查这类**可并行的子任务**；"
+                            "让 reviewer 审查、让 explore 摸陌生代码这类**换个视角的活**。\n"
+                            "agent 参数指定角色（见下方角色清单），留空=通用角色。"
+                            "互不依赖的多个子任务请在同一轮里一起委派。"),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "子任务的详细描述：要做什么、目标是什么、输入输出要求。子 Agent **看不到**你的对话历史，缺的背景必须写在这里"},
-                    "agent": {"type": "string", "description": "角色名（可选）。指定后子 Agent 会按该角色的做法与输出格式工作，工具范围也随之收窄。留空=通用角色"},
-                    "focus_files": {"type": "array", "items": {"type": "string"}, "description": "建议子 Agent 重点关注的文件路径列表（可选），会预先注入上下文"},
-                    "mode": {"type": "string", "enum": ["standard", "fast", "deep"], "description": "子 Agent 模式：fast=快速简洁（减少轮次，适合简单任务），standard=标准平衡，deep=深度彻底（适合复杂任务）", "default": "standard"},
-                    "extra_context": {"type": "string", "description": "额外的上下文信息，如相关代码、设计约束、接口约定等（可选）"},
+                    "task": {"type": "string", "description": "子任务的详细描述：要做什么、目标、输入输出要求。子 Agent **看不到**你的对话历史，缺的背景必须写在这里"},
+                    "agent": {"type": "string", "description": "角色名（可选）。指定后按其做法与输出格式工作，工具范围随之收窄。留空=通用角色"},
+                    "focus_files": {"type": "array", "items": {"type": "string"}, "description": "重点关注的建议文件路径（可选），会预先注入上下文"},
+                    "mode": {"type": "string", "enum": ["standard", "fast", "deep"], "description": "fast=快速简洁（减少轮次），standard=平衡，deep=深度彻底（复杂任务）", "default": "standard"},
+                    "extra_context": {"type": "string", "description": "额外上下文：相关代码、设计约束、接口约定等（可选）"},
                 },
                 "required": ["task"],
             },
@@ -490,13 +488,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "CodeReview",
-            "description": "对指定文件或当前变更进行代码审查，检查潜在 bug、安全问题、性能问题、代码风格和可维护性。返回结构化的审查报告。当用户要求审查代码、code review、检查问题时使用。",
+            "description": "对指定文件或当前变更做代码审查，检查 bug、安全、性能、风格与可维护性，返回结构化报告。用户要求 code review / 审查代码 / 检查问题时使用。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "scope": {"type": "string", "enum": ["diff", "file", "all"], "description": "审查范围：diff=未提交的变更，file=指定文件，all=整个项目（不推荐，大项目太慢）", "default": "diff"},
-                    "file": {"type": "string", "description": "当 scope=file 时，指定要审查的文件路径（相对项目目录）"},
-                    "depth": {"type": "string", "enum": ["quick", "standard", "deep"], "description": "审查深度：quick=快速检查明显问题，standard=标准审查，deep=深度详细审查", "default": "standard"},
+                    "scope": {"type": "string", "enum": ["diff", "file", "all"], "description": "diff=未提交的变更，file=指定文件，all=整个项目（大项目太慢，不推荐）", "default": "diff"},
+                    "file": {"type": "string", "description": "scope=file 时要审查的文件路径（相对项目目录）"},
+                    "depth": {"type": "string", "enum": ["quick", "standard", "deep"], "description": "quick=只查明显问题，standard=标准，deep=详细", "default": "standard"},
                 },
                 "required": [],
             },
@@ -507,16 +505,16 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "DeleteFile",
-            "description": "删除文件或文件夹。支持批量删除多个路径。删除操作不可恢复，请谨慎使用。路径可以是相对项目目录的路径，也可以是绝对路径（需在白名单内）。",
+            "description": "删除文件或文件夹，支持批量。不可恢复，谨慎使用。路径可为相对项目目录或绝对路径（需在白名单内）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "paths": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "要删除的文件或目录路径列表（相对项目目录或绝对路径）"
+                        "description": "要删除的文件/目录路径列表"
                     },
-                    "recursive": {"type": "boolean", "description": "是否递归删除目录（默认 true）", "default": True},
+                    "recursive": {"type": "boolean", "description": "递归删除目录，默认 true", "default": True},
                 },
                 "required": ["paths"],
             },
@@ -529,9 +527,8 @@ TOOLS = [
             "name": "Skill",
             "description": (
                 "加载某个技能的完整操作说明（SKILL.md 正文）并按其步骤执行。"
-                "当任务与「可用技能」清单里某个技能的描述相符时，先调用本工具加载它，再动手——"
-                "清单里只有技能的 id/描述，正文必须加载后才可见。"
-                "不带 name 调用会列出所有可用技能。"
+                "任务与「可用技能」清单里某个技能描述相符时，先调用本工具加载它再动手 —— "
+                "清单里只有 id/描述，正文加载后才可见。不带 name 调用会列出所有可用技能。"
             ),
             "parameters": {
                 "type": "object",

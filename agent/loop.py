@@ -956,6 +956,18 @@ def _protected_tool_ids(messages, active_files):
     return {tid for tid, f in _tool_call_files(messages).items() if f in active}
 
 
+# 自动检索注入的分隔标记。★ 唯一真源：注入端与老化端都必须用这个常量。
+#   2026-09-23 踩坑记录：最初两处各自硬编码中文字面量，且老化端的"已处理"判据
+#   用了 _AUTO_CTX_STUB 的前 14 字符 —— 而那 14 字符正是注入自身的抬头标题，
+#   于是"注入过"被误判成"已经老化过"，老化逻辑一次都没生效（测试当场抓到）。
+_AUTO_CTX_MARK = "═══ 自动检索的相关代码 ═══"
+_AUTO_CTX_STUB = ("\n\n" + _AUTO_CTX_MARK + "\n"
+                  "（本轮的自动检索结果已精简以节省上下文；"
+                  "如仍需这些代码，请用 SearchCodebase / Read 重新获取）\n")
+# 判"已经老化过"的专用哨兵：只出现在占位符里，绝不出现在新鲜注入里
+_AUTO_CTX_AGED_SENTINEL = "本轮的自动检索结果已精简以节省上下文"
+
+
 def evict_old_tool_outputs(messages, keep_recent=8, stub_chars=300, protected_ids=None):
     """第 1 级：把较早的工具输出替换为开头摘要，只保留最近若干条完整输出。
 
@@ -963,11 +975,42 @@ def evict_old_tool_outputs(messages, keep_recent=8, stub_chars=300, protected_id
     protected_ids 里的输出直接跳过——它们属于正在编辑/阅读的活跃文件，
     砍掉会让模型"看不到自己刚写的代码"，反复读回反而更费 token。
     返回被省下的字符数（用于日志/提示）。
+
+    ★ 顺带处理**粘在 user 消息上的自动检索注入**（2026-09-23）：
+      这类注入不是 role=="tool"，所以旧实现永远碰不到它 —— 实测 1300 token/轮
+      会一路重发到会话结束。这里在"已经不是最后一条 user 消息"时把它换成占位符
+      （最后一轮的要留着，那时它才有用）。放在同一级里是因为性质相同：
+      都是"模型已经看过、后续轮次不必再看"的早期材料。
     """
+    saved = 0
+    # ── 先处理自动检索注入（不受 tool 条数门槛限制）──
+    _last_user = -1
+    for i, m in enumerate(messages):
+        if m.get("role") == "user":
+            _last_user = i
+    for i, m in enumerate(messages):
+        if not m.get("auto_ctx") or i >= _last_user:
+            continue
+        c = m.get("content")
+        if not isinstance(c, str):
+            m.pop("auto_ctx", None)
+            continue
+        # 已经老化过（占位符里有专用哨兵）→ 清标记收工，避免重复处理
+        if _AUTO_CTX_AGED_SENTINEL in c:
+            m.pop("auto_ctx", None)
+            continue
+        if _AUTO_CTX_MARK not in c:
+            m.pop("auto_ctx", None)
+            continue
+        _head = c.split(_AUTO_CTX_MARK)[0]
+        _new = _head + _AUTO_CTX_STUB
+        saved += max(0, len(c) - len(_new))
+        m["content"] = _new
+        m.pop("auto_ctx", None)   # 处理过就不再重复处理
+
     idxs = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     if len(idxs) <= keep_recent:
-        return 0
-    saved = 0
+        return saved
     for i in idxs[:-keep_recent]:
         m = messages[i]
         if protected_ids and m.get("tool_call_id") in protected_ids:
@@ -1724,7 +1767,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                                           config=config)
                 if results:
                     # Format auto-context snippets
-                    ctx_parts = ["\n\n═══ 自动检索的相关代码 ═══"]
+                    ctx_parts = ["\n\n" + _AUTO_CTX_MARK]
                     for i, r in enumerate(results):
                         preview = r.get('preview', '')
                         if len(preview) > 600:
@@ -1735,6 +1778,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                         )
                     ctx_parts.append("\n═══ 以上为自动检索结果 ═══\n")
                     auto_ctx = "\n".join(ctx_parts)
+                    # ★ 打上可老化标记（2026-09-23）。
+                    #   这段注入是**粘在 user 消息上**的，而 evict_old_tool_outputs
+                    #   只处理 role=="tool" —— 于是这 1300 token 会跟着整个会话
+                    #   一路重发到结束，永远无法回收。实测 top_k=8 × 600 字符
+                    #   ≈ 1300 token/轮；一轮 20 次模型调用就是 2.6 万 token 白烧。
+                    #   标记的作用：让 enforce_context_budget 在后续轮次能把它
+                    #   换成一行占位符（首轮必须完整保留 —— 那正是它有用的时候）。
                     # Inject into user message content
                     if isinstance(user_msg.get("content"), list):
                         # Multi-modal: find the text part and append
@@ -1743,8 +1793,12 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                                 part["text"] = part["text"] + auto_ctx
                                 break
                     else:
-                        user_msg = {"role": "user", "content": user_msg["content"] + auto_ctx}
-                    emit({"type": "notice", "text": f"🔍 自动检索到 {len(results)} 段相关代码，已注入上下文"})
+                        user_msg = {
+                            "role": "user",
+                            "content": user_msg["content"] + auto_ctx,
+                            "auto_ctx": True,   # ← 可老化标记
+                        }
+                    emit({"type": "notice", "text": f"🔍 自动检索到 {len(results)} 段相关代码，已注入上下文（后续轮次会自动精简）"})
             except Exception:
                 pass  # Auto-context failure should never block the main flow
 

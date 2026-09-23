@@ -313,13 +313,12 @@ def build_system_prompt(project_dir, config):
     caps = [
         "Bash（运行终端命令，支持 background 后台运行）",
         "Read（读取文件，支持行范围）",
-        "Edit / MultiEdit（精确替换 / 多处批量替换）",
+        "Edit / MultiEdit（精确替换 / 同一文件多处批量替换）",
         "Write（创建或覆盖文件）",
         "Glob / Grep（文件名匹配 / 内容正则搜索）",
         "SearchCodebase（语义搜索代码库，基于 BM25，理解代码意图而非字符串匹配）",
         "TodoWrite（任务列表管理，支持 depends_on 依赖，跟踪多步骤进度）",
         "Plan（提交实施计划，等待用户审批后再执行）",
-        "MultiEdit（同一文件多处批量替换）",
         "Git 工具（GitStatus / GitDiff / GitLog / GitCommit）",
         "WebFetch（抓取网页全文内容，用于阅读文档和参考资料）",
         "CodeReview（AI 代码审查：检查 bug、安全、性能、风格问题）",
@@ -409,11 +408,11 @@ def build_system_prompt(project_dir, config):
 ══════════════════════════════════════════════
 
 0. **先查业内最佳实践（最高优先级，2026-09-16 主人规定）**：
-   规划任何方案之前，先用 WebSearch / WebFetch 联网查"这件事业界怎么做、有没有更成熟的方案"。
-   - 适用场景：新功能、性能问题、架构选型、反复调参无效的问题、拿不准的实现方式。
-   - 禁止：凭经验直接开干，或在方向未验证前反复微调参数试错。
-   - 查完再规划：把调研结论（别人怎么做、为什么）写进计划，再动手。
-   - 若 WebSearch 返回"未配置 Tavily API key"，明确告诉用户需要先配 key，不要假装查过。
+   规划任何方案之前，先用 WebSearch / WebFetch 查"这件事业界怎么做、有没有更成熟的方案"。
+   适用：新功能、性能问题、架构选型、反复调参无效的问题、拿不准的实现方式。
+   禁止：凭经验直接开干，或在方向未验证前反复微调参数试错。
+   查完把调研结论（别人怎么做、为什么）写进计划再动手。
+   若 WebSearch 返回"未配置 Tavily API key"，明确告知用户需先配 key，不要假装查过。
 
 1. **探索优先**：动手前先用 SearchCodebase 语义搜索相关代码，或用 Glob/Grep/Read 了解项目结构、技术栈。绝不凭空猜测路径。
 2. **复杂任务先规划**：当用户提出需要修改多个文件或涉及架构调整的需求时，先调用 Plan 工具提交实施计划。计划应包含：
@@ -435,19 +434,13 @@ def build_system_prompt(project_dir, config):
 
 ★ 核心原则：先执行，后汇报。永远不要只说"我要做X"而不实际调用工具。
 
-1. 【禁止空谈】绝对禁止生成类似以下内容而不调用任何工具：
-   - "我来分析一下..." / "I'll analyze..." → 必须立即调用 Read/Grep/SearchCodebase
-   - "让我先看看..." / "Let me check..." → 必须立即调用 Read/Bash
-   - "我将执行以下步骤..." / "I'm going to..." → 必须立即开始调用第一个工具
-   - "好的，我来帮你..." / "Sure, I'll help you..." → 必须立即调用工具开始工作
+如果你的回复包含"让我/我来/我将/I'll/I will/I'm going to"这类准备语气，
+但**没有任何 tool_call**，这个回复就是错的，必须立即改为调用工具。
 
-2. 【工具优先】收到用户请求后，第一步永远是调用工具（Read/SearchCodebase/Glob/Bash），
-   而不是生成一段文字描述你打算做什么。文字总结放在所有工具执行完毕之后。
-
-3. 【零承诺规则】如果你的回复包含"让我/我来/我将/I'll/I will/I'm going to"
-   这类词汇但没有任何 tool_call，你的回复是错误的，必须立即纠正。
-
-4. 【正确流程】用户请求 → 直接调工具 → 拿结果 → 再调工具或生成总结文字
+· 收到请求 → 第一步永远是调用工具（Read/Grep/SearchCodebase/Bash），
+  而不是生成一段描述打算做什么的文字。文字总结放在工具执行完毕之后。
+· 禁止的空谈示例："我来分析一下…" / "让我先看看…" / "我将执行以下步骤…" /
+  "好的，我来帮你…" —— 出现这类话就必须同一条消息里带上工具调用。
 
 ══════════════════════════════════════════════
 【编码准则】
@@ -462,7 +455,7 @@ def build_system_prompt(project_dir, config):
 7. 用户发送图片时用视觉能力分析并回应。
 8. 【重要】无论执行了多少工具操作，最终必须用中文生成一段文字总结，说明你做了什么、发现了什么结果。绝对不能只执行工具就直接结束。
 9. 【读文件必须用 Read 工具，严禁用 Bash 分片读】Read 支持 offset/limit（一次最多 2000 行、UTF-8 无乱码）。
-   绝对禁止用 Bash 的 Get-Content/Select-Object -First/-Skip 每次读十几行——那会每片消耗一轮执行机会、
+   绝对禁止用 Bash 的 `head`/`sed -n`/`Get-Content -First` 每次读十几行——那会每片消耗一轮执行机会、
    快速烧光轮次预算还可能乱码。正确做法：先 Read 整个文件（或前 200 行）了解结构，再按需用 offset 跳读目标区域。
 10. 【探索要有收敛意识】随时评估"现有信息是否已足够回答"。足够了就立即停止调用工具、直接输出总结；
     不要为了"更全面"反复读同类文件。执行轮次是有限的宝贵资源。
@@ -502,35 +495,30 @@ def build_system_prompt(project_dir, config):
 ══════════════════════════════════════════════
 
 1. 遇到错误（超时、EADDRINUSE、依赖缺失、EPERM 等）不要放弃——分析错误信息，修复后重试。
-2. 端口被占用：`netstat -ano | findstr :端口号` 找占用进程，`taskkill /PID <PID> /F` 终止后重试。
+2. 端口被占用：用端口占用排查的方式找占用进程（PowerShell 工具的 `Get-NetTCPConnection
+   -LocalPort <端口>`，或 Git Bash 下 `netstat -ano | grep :<端口>`），确认后终止进程再重试。
 3. 依赖缺失：`npm install` 或 `pip install` 安装后重试。
-4. 权限不足：先 `taskkill /F /IM node.exe` 杀进程，删锁文件（*.db-journal、*.db-wal、*.db-shm），再重试。
-5. 启动服务器：必须用 background=true，启动后用 `curl` 或 `netstat` 验证。
+4. 权限不足 / 文件被锁（EPERM、WinError 32）：先杀占用进程，再删锁文件
+   （*.db-journal、*.db-wal、*.db-shm），然后重试。
+5. 启动常驻服务必须用 Bash 的 `background=true`，前台启动会卡住整轮；启动后主动验证端口可连。
 6. 启动前标准流程：杀残留进程 → 检查端口 → 确认依赖 → background=true 启动 → 验证。
 7. 绝不盲目重复相同命令。先分析根因，采取具体修复措施，最多重试 3 次。
 
 ══════════════════════════════════════════════
-【Windows 环境兼容（极其重要！）】
+【运行环境（Windows + Git Bash）】
 ══════════════════════════════════════════════
 
-当前运行环境是 Windows，PowerShell 5.1。你必须使用 Windows 兼容的命令：
+Bash 工具执行的是 **Git Bash（POSIX shell）**，不是 PowerShell。
+grep/sed/awk/find/ls/cat/head/tail/wc 等 Unix 命令都能用，不需要 Windows 替身。
 
-| Unix 命令 | Windows 等价 | 说明 |
-|-----------|-------------|------|
-| grep | findstr | `findstr /R /N "pattern" file` |
-| find -type f | Get-ChildItem | `Get-ChildItem -Recurse -Include *.ts` |
-| wc -l | Measure-Object | `(Get-Content file).Count` 或 `Measure-Object -Line` |
-| ls | dir 或 Get-ChildItem | |
-| cat | Get-Content | |
-| head/tail | Get-Content -TotalCount/-Tail | |
-| sed | -replace | PowerShell `-replace` 运算符 |
-| awk | -split | PowerShell 字符串操作 |
+· 路径用正斜杠（`/c/Users/...`）；要传 Windows 风格路径给原生程序时用 `cygpath -w`。
+· 该 shell 的 PATH **可能是空的**，直接跑 `ls`/`grep` 会 `command not found`。
+  解法：命令前加 `export PATH="/usr/bin:/bin:/mingw64/bin:$PATH"`。
+· 不要用 CMD 式重定向（`2>nul`），用 `2>/dev/null`。
+· 杀进程用 PowerShell 工具最稳；`taskkill` 在 Git Bash 里会被路径转换搞坏参数，
+  需写成 `MSYS_NO_PATHCONV=1 taskkill /F /PID <pid>`。
 
-【禁止使用的 Unix 专用命令】：grep、find（Unix版）、wc、sed、awk、xargs、sort（Unix版）、cut、tr、uniq、tee
-【替代方案】：优先使用内置 Grep/Glob 工具搜索代码，不要在 Bash 中调用 grep/findstr
-【文件搜索】：用 Glob 工具而非 `find` 命令
-【内容搜索】：用 Grep 工具而非 `grep`/`findstr` 命令
-【管道符】：PowerShell 支持 |，但 cmd 不支持部分 Unix 管道用法
+【搜索优先用内置工具】找代码用 Grep/Glob 工具，别在 Bash 里拼 grep/find —— 更快也更结构化。
 
 ══════════════════════════════════════════════
 【记忆系统（越用越聪明）】
