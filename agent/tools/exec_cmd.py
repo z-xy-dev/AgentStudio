@@ -535,24 +535,36 @@ def _bash(command, project_dir, cwd=None, timeout=30, abort_check=None, emit=Non
                 if emit:
                     emit({"type": "bash_output", "tool_id": tool_id, "line": text_line})
 
-            # 输出超限：先终止进程再跳出，避免进程泄漏
+            # ★ 不再因为"输出太多"而 kill 进程（2026-09-23 修）。
+            #   旧实现在这里 terminate()+kill() 并 break —— 在**渐进式输出**的
+            #   长命令上（构建 / 测试 / 迁移脚本，最常见的形态）它必然触发：
+            #   实测一条边跑边打印的 600 行命令，进程在 1 秒内被杀，连要写的
+            #   文件都没建出来，而返回文案是"命令执行完毕"。
+            #   两层后果，第二层更坏：
+            #     ① 任务半途而废，副作用停在中间（迁移做一半、构建产物不完整）；
+            #     ② 模型以为命令正常结束，据此继续往下走 —— 建立在错误前提上。
+            #   改为只做**有界记忆**：头 8KB + 尾 8KB，中间丢弃并如实标注。
+            #   进程本身不再被打断（超时仍由 timeout 管，abort 仍可中断）。
             if len(all_output) > 16000:
                 output_overflow = True
-                try:
-                    proc.terminate()
-                    proc.kill()
-                except Exception:
-                    pass
-                t.join(timeout=2)
-                break
+                _head = all_output[:8000]
+                _tail = all_output[-8000:]
+                all_output = _head + b"\n... (OUTPUT_DROPPED) ...\n" + _tail
 
-        # 进程结束后，排空队列中剩余的输出
+        # 进程结束后，排空队列中剩余的输出（同样受头尾双缓冲约束，
+        # 否则收尾阶段又能把内存顶上去）
         while not output_queue.empty():
             try:
                 raw = output_queue.get_nowait()
-                all_output += raw
             except queue.Empty:
                 break
+            if len(all_output) > 16000:
+                output_overflow = True
+                all_output = (all_output[:8000]
+                              + b"\n... (OUTPUT_DROPPED) ...\n"
+                              + all_output[-8000:] + raw)
+            else:
+                all_output += raw
 
         # 确保进程已结束并读取退出码
         try:
@@ -561,15 +573,37 @@ def _bash(command, project_dir, cwd=None, timeout=30, abort_check=None, emit=Non
             pass
         exit_code = proc.returncode if proc.returncode is not None else -1
 
-        if output_overflow:
-            if emit:
-                emit({"type": "bash_output", "tool_id": tool_id, "line": "[输出过长，已截断]", "is_end": True, "exit_code": exit_code})
+        # ★ 文案必须诚实（2026-09-23）：旧文案"[输出过长，已截断]"与"命令被 kill"
+        #   绑在一起，用户/模型无法区分"命令跑完了只是日志长"和"命令被打断了"。
+        #   现在进程不再被打断，所以这里的语义是明确的：**命令已完整执行**，
+        #   只是日志做了折叠。这点必须写进给模型的正文，否则模型会误判完成度。
+        if output_overflow and emit:
+            emit({"type": "bash_output", "tool_id": tool_id,
+                  "line": "[命令已完整执行；日志过长，中间部分已折叠]",
+                  "is_end": True, "exit_code": exit_code})
 
         out = _smart_decode(all_output)
         if not out.strip():
             out = f"（命令执行完毕，退出码 {exit_code}，无输出）"
+        if output_overflow:
+            out = ("[注意] 本命令输出量很大，中间部分已折叠（命令本身已完整执行完毕，"
+                   "退出码 %d）。以下是开头与结尾。\n\n%s" % (exit_code, out))
+        # ★ 截断必须**保尾**（2026-09-23）。旧写法 `out[:8000]` 只留头部，
+        #   而 Bash 的价值恰恰在尾部：测试汇总行、报错回溯、失败断言、
+        #   `npm install` 的结局 —— 全都在最后。实测过 `pytest` 跑 600 个用例
+        #   的输出，头部是收集阶段的点号，最关键的 "FAILED ... 3 failed" 被砍掉，
+        #   模型于是得出"测试通过"的相反结论。
+        #   这里保留头 30% + 尾 70%（尾部权重更高），中间折叠成一行。
+        #   注意这不是最终上限：主循环还会按模型窗口用 truncate_tool_output
+        #   再收一次（4000~30000 字符自适应）。这一层只管把 8000 这个**固定**
+        #   硬闸换成不吃信息的形态。
         if len(out) > 8000:
-            out = out[:8000] + "\n... (输出过长，已截断)"
+            _head = int(8000 * 0.3)
+            _tail = 8000 - _head
+            _omitted = len(out) - _head - _tail
+            out = (out[:_head]
+                   + f"\n\n... (中间省略 {_omitted} 字符；以下是命令输出的结尾部分) ...\n\n"
+                   + out[-_tail:])
         _tool_log(f"Bash 执行完成: 退出码={exit_code}, 输出长度={len(out)}")
         return out
     except Exception as e:

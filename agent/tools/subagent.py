@@ -21,6 +21,179 @@ from .helpers import (
     _strip_ansi,
     _extract_preview_url,
 )
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 子 Agent 的上下文预算（2026-09-23）
+#
+# 主 Agent（loop.py）有一套完整的上下文治理：预算按模型窗口算、三级压缩、
+# 活跃文件保护、工具输出按预算自适应上限。子 Agent 这条路径上**一个都没有**
+# —— 它跑的是同一个模型、同样的文件，却拿着无界的 messages 去撞窗口。
+#
+# 这组函数把最必要的两级搬过来（老化 + 移除），**刻意不做 LLM 摘要**：
+# 子 Agent 本身是主 Agent 用来省 token 的装置，让它自己再调一次模型做摘要
+# 属于越权（用户看不到这笔开销，也没法配置用哪个模型压）。
+# 子 Agent 的产物是**最后那段结论**，中间过程的老化不影响结论质量。
+# ══════════════════════════════════════════════════════════════════════
+
+# 子 Agent 的单条工具输出上限。比主 Agent 的默认值（6000）小：
+# 子 Agent 的产出是"结论"，不需要在主上下文里保留大量原始输出样本。
+SUB_TOOL_OUT_MAX = 5000
+# 老化/移除时保留最近几条完整输出
+SUB_KEEP_RECENT = 6
+# 拿到预算后至少留这么多（免得配置成 0 时把子 Agent 弄哑）
+SUB_MIN_BUDGET = 24000
+
+
+def _est_tokens_rough(text):
+    """粗估 token 数：CJK 约 1.6 字符/token，其余约 4 字符/token。
+
+    刻意不复用 loop._est_tokens —— 那会引入 tools → loop 的循环导入。
+    这里只需要"够用"的估算（判断要不要压缩），不需要精确计价。
+    """
+    s = str(text or "")
+    if not s:
+        return 0
+    cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    other = len(s) - cjk
+    return int(cjk / 1.6 + other / 4.0) + 1
+
+
+def _est_messages_tokens(messages):
+    total = 0
+    for m in (messages or []):
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            total += _est_tokens_rough(c)
+        for tc in (m.get("tool_calls") or []):
+            fn = (tc or {}).get("function") or {}
+            total += _est_tokens_rough(fn.get("arguments"))
+        total += 8  # 每条消息的固定结构开销
+    return total
+
+
+def _resolve_subagent_budget(config, prov_cfg):
+    """算出子 Agent 的上下文预算（token）。
+
+    口径与主 Agent 一致：模型窗口 × context_window_ratio。
+    拿不到窗口时退回一个保守的绝对值 —— 宁可早点压缩，
+    也不要赌一个未知窗口然后撞墙。
+    """
+    try:
+        ctx_window = 0
+        cw = (prov_cfg or {}).get("context_window")
+        if cw:
+            ctx_window = int(cw)
+        if ctx_window <= 0:
+            # 按模型的 context_window 字段查（prov_cfg 可能只带了 key/endpoint）
+            _mid = str((prov_cfg or {}).get("id") or (prov_cfg or {}).get("model") or "")
+            for m in ((config or {}).get("models") or []):
+                if _mid and (str(m.get("id")) == _mid or str(m.get("name")) == _mid):
+                    ctx_window = int(m.get("context_window") or 0)
+                    break
+        if ctx_window <= 0:
+            ctx_window = 128000  # 保守默认
+        ratio = float((config or {}).get("context_window_ratio", 0.6) or 0.6)
+        ratio = min(max(ratio, 0.3), 0.95)
+        return max(int(ctx_window * ratio), SUB_MIN_BUDGET)
+    except Exception:
+        return 96000
+
+
+def _truncate_sub_output(out, max_chars=SUB_TOOL_OUT_MAX):
+    """子 Agent 侧的工具输出截断：保头 40% + 尾 60%，中间折叠。
+
+    尾部权重更高 —— 报错、测试汇总、命令结局都在尾部。
+    """
+    if not out or len(out) <= max_chars:
+        return out
+    head = int(max_chars * 0.4)
+    tail = max(max_chars - head, 1)
+    omitted = len(out) - head - tail
+    if omitted <= 0:
+        return out
+    return (out[:head]
+            + f"\n\n…[中间省略 {omitted} 字符]…\n\n"
+            + out[-tail:])
+
+
+def _compact_sub_messages(messages, budget, overhead):
+    """按预算收缩子 Agent 的消息列表，返回本轮实际做的压缩动作数。
+
+    只做无害的两级：
+      1. 老化较早的工具输出（保留开头 200 字符）
+      2. 仍超预算则整条移除更早的工具输出
+    第 1 条（system）与最后 1 条永不触碰（system 是任务定义，末尾是最新进展）。
+
+    ═══ 为什么保护窗口必须**逐步缩小**（2026-09-23 实测踩到）═══
+
+    第一版写成固定保护"最近 6 条工具输出"。实测 12 条各 4 万字符的输出、
+    预算 3 万 token：老化只作用于较早的 6 条，剩下 6 条完整输出本身就
+    6 万 token —— 已经超预算一倍，而它们全在保护窗口里动不得。
+    于是函数老老实实做完两级动作、返回"压了 12 次"，估算值却**纹丝不动**
+    （120278 → 60326，仍远超 30000）。这是最坏的一种失败：看起来做了事，
+    实际没解决任何问题，而且调用方会以为已经安全了。
+
+    正确做法：保护窗口是"偏好"不是"绝对" —— 压不动就缩小窗口再试，
+    直到只剩最后 1 条。最后一条始终保留（否则模型看不到自己刚拿到什么）。
+    """
+    try:
+        if not messages or len(messages) < 4:
+            return 0
+        est = _est_messages_tokens(messages) + max(int(overhead or 0), 0)
+        if est <= budget:
+            return 0
+        actions = 0
+        floor = len(messages) - 1  # 最后 1 条永不触碰
+        tool_idx = [i for i, m in enumerate(messages)
+                    if isinstance(m, dict) and m.get("role") == "tool"]
+        if not tool_idx:
+            return 0
+
+        # 第 1 级：老化（保护窗口从 SUB_KEEP_RECENT 逐步缩到 1）
+        for keep_n in range(SUB_KEEP_RECENT, 0, -1):
+            keep_ids = set(tool_idx[-keep_n:])
+            for i in tool_idx:
+                if i >= floor or i in keep_ids:
+                    continue
+                m = messages[i]
+                c = m.get("content")
+                if not isinstance(c, str) or not c:
+                    continue
+                if c.startswith("[子任务工具输出已老化"):
+                    continue
+                head = c[:200]
+                m["content"] = (
+                    "[子任务工具输出已老化，仅保留开头；如确需完整内容请重新调用该工具]\n"
+                    f"{head}\n…（已省略 {max(0, len(c) - 200)} 字符）"
+                )
+                actions += 1
+            if _est_messages_tokens(messages) + max(int(overhead or 0), 0) <= budget:
+                return actions
+
+        # 第 2 级：整条移除（同样逐步缩小保护窗口）
+        for keep_n in range(SUB_KEEP_RECENT, 0, -1):
+            keep_ids = set(tool_idx[-keep_n:])
+            for i in tool_idx:
+                if i >= floor or i in keep_ids:
+                    continue
+                m = messages[i]
+                if not isinstance(m.get("content"), str) or not m["content"]:
+                    continue
+                if m["content"] == "[该工具输出已为控制上下文长度而移除]":
+                    continue
+                m["content"] = "[该工具输出已为控制上下文长度而移除]"
+                actions += 1
+            if _est_messages_tokens(messages) + max(int(overhead or 0), 0) <= budget:
+                return actions
+
+        return actions
+    except Exception:
+        return 0
+
+
 def _subagent(project_dir, task, focus_files=None, mode="standard", extra_context="",
               config=None, emit=None, abort_check=None, agent=""):
     """SubAgent tool: delegate a sub-task to an independent child agent.
@@ -163,6 +336,25 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     user_msg = {"role": "user", "content": "请开始执行任务。完成后给出最终结果总结。"}
     messages.append(user_msg)
 
+    # ══════════════════════════════════════════════════════════════
+    # ★ 子 Agent 的上下文账本（2026-09-23）
+    #
+    # 为什么必须补这一块：子 Agent 的 messages 此前是**无界增长**的。
+    # deep 模式 25 轮，每轮可能读整个文件、跑一次构建 —— 实测一个
+    # "重构并跑测试"的子任务，单轮 Read 一个 3000 行文件就是 12 万字符。
+    # 主 Agent 有三层压缩（老化 → 移除 → 摘要）兜着，子 Agent 一层都没有，
+    # 唯一的下场是撞模型的窗口上限：API 直接 400，整个子任务丢掉，
+    # 主 Agent 只能看到一句 "[子 Agent 错误]" —— 前面 20 轮白干。
+    #
+    # 这里刻意**不调 LLM 做摘要**（子 Agent 本身就是个开给主 Agent 用的
+    # 省 token 装置，再让它调用一次模型摘要就越权了）。只做前两级：
+    # 老化 + 移除。它们是无损可预期的，且对子 Agent 足够 ——
+    # 子 Agent 的产物是**最后的结论**，中间过程的输出被老化不影响结论质量。
+    # ══════════════════════════════════════════════════════════════
+    _sub_budget = _resolve_subagent_budget(config, prov_cfg)
+    _sub_overhead = _est_messages_tokens([system_msg]) + 200  # 200 ≈ 工具 schema
+    _sub_compacted = 0  # 已压缩次数，用于回告（静默压缩=缺陷）
+
     # Mini agent loop
     turn = 0
     max_turns = mc["max_turns"]
@@ -177,6 +369,9 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
             turn += 1
             if emit:
                 emit({"type": "subagent_turn", "turn": turn, "max_turns": max_turns})
+
+            # ── 轮次开始时检查预算（在发请求前，而不是撞墙后）──
+            _sub_compacted += _compact_sub_messages(messages, _sub_budget, _sub_overhead)
 
             # Call LLM with tools
             response_parts = []
@@ -245,6 +440,12 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
 
                     result, _ = execute(tc_name, tc_args, tool_ctx)
 
+                    # ★ 子 Agent 侧的输出截断（2026-09-23）。此前这里**没有**
+                    #   任何截断：一次 `Bash: pytest` 或读一个大文件就能把几万
+                    #   字符原样塞进子 Agent 的上下文，25 轮下来必然爆窗口。
+                    #   与主循环同源问题、同种修法（保头保尾、尾部权重更高）。
+                    result = _truncate_sub_output(result)
+
                     tool_results.append({
                         "role": "tool",
                         "tool_call_id": tc_id,
@@ -279,6 +480,19 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
 
     except Exception as e:
         final_output = f"[子 Agent 错误] {type(e).__name__}: {e}"
+
+    # ★ 上下文压缩必须**回告**（2026-09-23）。压缩是静默改变的上下文状态：
+    #   子 Agent 的做法/结论如果建立在"被老化的输出"上，主 Agent 必须知道，
+    #   否则会把一份基于残缺上下文得出的结论当成完整结论用。
+    #   同时这也解释了"为什么中间几轮的工具结果看不全" —— 静默压缩是本项目
+    #   反复踩到的缺陷类型，这里从一开始就带上记号。
+    compact_note = ""
+    if _sub_compacted:
+        compact_note = ("\nℹ️ 子任务上下文较长，已自动收缩 %d 次（较早的工具输出被折叠/移除）；"
+                        "结论可用，但细节以重新调用工具为准。" % _sub_compacted)
+        if emit:
+            emit({"type": "notice",
+                  "text": "ℹ️ 子 Agent 上下文过长，已收缩 %d 次（较早工具输出被折叠/移除）" % _sub_compacted})
 
     # 子 Agent 自己的任务清单：不进主面板（多个并行子 Agent 混在一起反而看不清），
     # 但必须回传给主 Agent —— 尤其"有子任务没做完"，这直接说明主任务没完成。
@@ -315,5 +529,5 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     return (
         f"[SubAgent] 子任务完成（{mc['label']}模式{role_head} · {turn}/{max_turns} 轮）{agent_note}\n\n"
         f"📋 任务：{task[:80]}{'...' if len(task) > 80 else ''}\n\n"
-        f"📝 结果：\n{final_output}{todo_note}"
+        f"📝 结果：\n{final_output}{todo_note}{compact_note}"
     )

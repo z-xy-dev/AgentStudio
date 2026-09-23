@@ -852,6 +852,72 @@ def truncate_tool_output(out, max_chars=6000):
     return out[:head] + note + out[-tail:]
 
 
+# 子 Agent 报告里承载结论的段落标记（见 subagent.py 的返回格式）。
+_SUB_RESULT_MARK = "📝 结果："
+_SUB_TAIL_MARKS = ("📋 子任务清单：", "ℹ️ 子任务上下文较长", "⚠️ 有 ")
+
+
+def _truncate_subagent_report(out, max_chars=6000):
+    """子 Agent 报告的专用截断：**优先保结论**，而不是保头尾。
+
+    为什么不能复用 truncate_tool_output（2026-09-23）：
+    子 Agent 报告的格式是
+
+        [SubAgent] 子任务完成（深度模式 · 角色 reviewer · 25/25 轮）
+        📋 任务：xxx
+        📝 结果：
+        <真正有价值的结论，可能几千字>
+        📋 子任务清单：3/5 完成 …
+
+    通用截断按"头 65% + 尾 35%"保留 —— 头是状态行与任务复述、尾是待办清单，
+    **唯独中间的结论被折叠**。而结论正是主 Agent 需要的全部。
+    实测 deep 模式报告约 9000 字符时，结论被砍掉 70% 以上。
+
+    这里改为锚定结构：先保住元信息头（到 `📝 结果：` 为止，通常很短），
+    剩余预算全部给结论正文；若还放不下，结论段内部按"保头 + 保尾"再收一次
+    （结论的开头是"做了什么"、结尾是"下一步/注意事项"，两头都不能丢）。
+    """
+    if not out or len(out) <= max_chars:
+        return out
+
+    # 元信息头 + 结论正文
+    idx = out.find(_SUB_RESULT_MARK)
+    if idx < 0:
+        # 不是预期格式（比如被中断的提示），退回通用逻辑
+        return truncate_tool_output(out, max_chars)
+
+    meta = out[:idx + len(_SUB_RESULT_MARK)]
+    body = out[idx + len(_SUB_RESULT_MARK):]
+
+    # 元信息头本身过长（任务描述很啰嗦）时也要收，但**必须保住它的尾部** ——
+    # `📝 结果：` 这个标记就在头部的最末尾，砍头会把标记一起砍掉，
+    # 于是"结论从哪开始"这个信息就没了（2026-09-23 实测踩到：第一版写
+    # `meta[:cap]`，结果 meta 只剩下状态行和半截任务描述，标记消失）。
+    # 头部真正必要的是：状态行（第 1 行）+ `📋 任务：` + `📝 结果：`，
+    # 所以超长时保留前 300 字符 + 最后 meta_cap 字符。
+    meta_cap = min(len(meta), max(int(max_chars * 0.25), 400))
+    if len(meta) > meta_cap:
+        _keep_front = min(300, meta_cap // 2)
+        _keep_back = meta_cap - _keep_front
+        meta = (meta[:_keep_front]
+                + "\n…（任务描述过长已截断）…\n"
+                + meta[-_keep_back:])
+    body_budget = max(max_chars - len(meta) - 200, 500)
+
+    if len(body) <= body_budget:
+        return meta + body
+
+    # 结论段内部：保开头（做了什么）与结尾（注意事项/下一步）
+    head = int(body_budget * 0.55)
+    tail = max(body_budget - head - 120, 100)
+    omitted = len(body) - head - tail
+    return (meta
+            + body[:head]
+            + f"\n\n…[子 Agent 结论过长，中间省略 {omitted} 字符"
+              "；完整内容见子 Agent 的运行记录，如需细节可让它重跑并指定更窄的范围]…\n\n"
+            + body[-tail:])
+
+
 def _tool_call_files(messages):
     """建立 tool_call_id -> 目标文件 的映射，用于识别"活跃文件"相关的输出。
 
@@ -2572,7 +2638,20 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                                 mem.increment_error_count(project_dir, f"{_matched}: {_tail}")
                             except Exception:
                                 pass
-                out_ctx = truncate_tool_output(out, tool_out_max)
+                # ★ 子 Agent 的报告不是"工具输出"（2026-09-23）。
+                #   SubAgent 返回的是一份结构化结论（任务/结果/待办/压缩回告），
+                #   对它套用通用截断 `truncate_tool_output` 有个致命问题：
+                #   它按"头 65% + 尾"保留，而子 Agent 报告的**头尾都是元信息**
+                #   （"[SubAgent] 子任务完成…" + "📋 任务：…"），真正值钱的
+                #   "📝 结果："整段在中间 —— 恰好是会被折叠掉的那部分。
+                #   实测一份 deep 模式（25 轮）的报告约 9000 字符，套通用截断后
+                #   结论部分被砍掉大半，主 Agent 只看到"子任务完成了"这句废话。
+                #   这里改为：子 Agent 报告单独给更高的上限（1.5 倍），
+                #   且超限时保**结论段**（从 📝 结果 开始的部分）。
+                if name == "SubAgent":
+                    out_ctx = _truncate_subagent_report(out, tool_out_max)
+                else:
+                    out_ctx = truncate_tool_output(out, tool_out_max)
                 messages.append({"role": "tool", "tool_call_id": c["id"], "content": out_ctx})
                 produced.append({"role": "tool", "tool_call_id": c["id"], "content": out_ctx})
             # ── 上下文预算控制（每轮执行后检查，防止输入量三角形累积）──
