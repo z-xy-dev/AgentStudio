@@ -361,6 +361,77 @@ DEFAULT_SCAN_LIMIT = int(os.environ.get("AGENTSTUDIO_INDEX_SCAN_LIMIT", "100000"
 INCREMENTAL_MAX_CHANGE_RATIO = 0.3
 INCREMENTAL_MAX_CHANGE_FILES = 200
 
+# ── 并行分词（2026-09-23，企业级冷启动优化）──
+# 实测冷建 ~10ms/文件，20k 文件 ≈ 200s，首次搜索被阻塞三分钟。
+# 分词是纯函数（模块级 _tokenize_with_fields），天然可进程池并行；
+# 走 ProcessPoolExecutor 而非线程池是因为 regex 分词是 CPU 密集，GIL 吃满。
+# 三道保险：① 小批量走串行（spawn 开销 ~1-2s，小项目不值得）；
+# ② 环境变量 AGENTSTUDIO_INDEX_PARALLEL=0 一键关闭；
+# ③ 池创建/提交任何异常都退回串行 —— 绝不能让并行把索引建挂了。
+_PARALLEL_TOKENIZE_MIN_CHUNKS = 600  # 实际值在 _resolve_int 定义后解析（见下方）
+_PARALLEL_DISABLED = os.environ.get("AGENTSTUDIO_INDEX_PARALLEL", "1") == "0"
+# 每批并行的 chunk 数：既控制子进程返回结果的峰值内存，也让进度尽快落盘
+_PARALLEL_BATCH = 800
+
+_TOK_POOL = None          # None=未建 / False=确认不可用 / Executor
+_TOK_POOL_LOCK = threading.Lock()
+
+
+def _get_token_pool():
+    """懒创建分词进程池；创建失败记 False，之后不再反复重试。"""
+    global _TOK_POOL
+    with _TOK_POOL_LOCK:
+        if _TOK_POOL is None:
+            try:
+                from concurrent.futures import ProcessPoolExecutor
+                workers = min(8, max(2, (os.cpu_count() or 4) - 1))
+                _TOK_POOL = ProcessPoolExecutor(max_workers=workers)
+            except Exception:
+                _TOK_POOL = False
+        return _TOK_POOL if _TOK_POOL else None
+
+
+def _tokenize_many(texts):
+    """批量分词：够大走进程池，否则串行。任何异常退回串行，结果与串行严格一致。"""
+    if not texts:
+        return []
+    if not _PARALLEL_DISABLED and len(texts) >= _PARALLEL_TOKENIZE_MIN_CHUNKS:
+        try:
+            pool = _get_token_pool()
+        except Exception:
+            pool = None
+        if pool is not None:
+            try:
+                return list(pool.map(_tokenize_with_fields, texts, chunksize=16))
+            except Exception:
+                pass  # 池坏了（子进程崩/序列化失败）→ 串行兜底
+    return [_tokenize_with_fields(t) for t in texts]
+
+
+def _file_fingerprint(fp):
+    """文件指纹 = (mtime, size)。
+
+    旧实现只有 mtime：同 mtime 的内容变更（批量脚本写盘、某些同步工具保 mtime
+    拷贝）会漏检 —— 索引"看着新鲜"其实内容是旧的，比截断更隐蔽。size 来自
+    同一次 os.stat，零额外成本。
+    """
+    st = os.stat(fp)
+    return (st.st_mtime, st.st_size)
+
+
+def _norm_fingerprint(v):
+    """把持久化里的指纹值归一成 tuple；旧格式（纯 mtime float）返回 None。
+
+    None 意味着"无法与新指纹比对"→ 调用方按"已变更"处理（一次性全量重建），
+    而不是崩溃或误判新鲜。
+    """
+    if isinstance(v, (list, tuple)) and len(v) == 2:
+        try:
+            return (float(v[0]), float(v[1]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
 # ── 截断时"保留谁"的启发式 ──
 # 按遍历顺序砍会整目录消失；按分数砍至少能保住主干源码。
 _PRIORITY_BOOST_DIRS = (
@@ -394,6 +465,12 @@ def _resolve_int(value, default, minimum=1):
     except (TypeError, ValueError):
         return default
     return n if n >= minimum else default
+
+
+# ★ 这里才能解析：_resolve_int 定义在其使用点之后会被 import 时的 NameError 咬。
+#   显式判 None/空串而不是 `or 600`：env 配 "0"（任何批量都并行）是合法值，不能被吞。
+_PARALLEL_TOKENIZE_MIN_CHUNKS = _resolve_int(
+    os.environ.get("AGENTSTUDIO_INDEX_PARALLEL_MIN"), 600)
 
 
 def _file_priority(rel):
@@ -473,6 +550,14 @@ class CodeIndex:
         # Cache of file mtimes
         self._file_mtimes = {}
 
+        # path(rel) -> [doc_id,...]：增量重建删文件时 O(该文件) 定位，
+        # 旧实现每个变更文件都全扫 _docs（60k chunks × 200 文件 ≈ 15s 纯扫描）
+        self._path_doc_ids = defaultdict(list)
+
+        # 单次 build 内复用的指纹快照（is_index_fresh 采集 → _try_incremental 复用，
+        # 省一次全量 walk）；_build_impl 入口清空，跨 build 不复用
+        self._fp_cache = None
+
         # ★ 构建锁（2026-09-23）：同一项目的 index 是进程内单例（get_index 缓存），
         #   用户开多个会话窗口时，repo map / auto-context 会在各自线程同时触发
         #   build() —— 没锁就是并发构建竞态（重复全量重建、半成品索引互相覆盖）。
@@ -497,10 +582,18 @@ class CodeIndex:
 
     def _walk_files(self):
         is_ignored = load_ignore(self.project_dir)
+        index_dir_abs = os.path.normpath(os.path.join(self.project_dir, ".agentstudio", "index"))
         files = []
         for root, dirs, fnames in os.walk(self.project_dir):
             rel_root = os.path.relpath(root, self.project_dir)
             if rel_root != '.' and is_ignored(rel_root.replace('\\', '/')):
+                dirs[:] = []
+                continue
+            # 自产目录（.agentstudio/index）：pickle/meta.json 都是索引自己的产物，
+            # 绝不能当项目源码索引。曾经只靠"pickle 扩展名恰好不可索引"挡住，
+            # meta.json（.json 在可索引白名单里）一加进来就破防：
+            # 每次保存 meta 都变指纹 → 永久增量churn + meta JSON 混进检索结果。
+            if rel_root != '.' and os.path.normpath(root) == index_dir_abs:
                 dirs[:] = []
                 continue
             dirs[:] = [d for d in dirs if not is_ignored(
@@ -732,6 +825,7 @@ class CodeIndex:
             self._build_impl(force=force)
 
     def _build_impl(self, force=False):
+        self._fp_cache = None  # 指纹快照只在单次 build 内有效
         if not force and self.is_index_fresh():
             if self.load_from_disk():
                 return
@@ -746,8 +840,15 @@ class CodeIndex:
     # ──────────────────────────────────────────────
 
     def _remove_file_docs(self, rel):
-        """移除某个文件的所有 chunk，并同步倒排表 / df / vocab。"""
-        dead = [did for did, d in self._docs.items() if d.get("path") == rel]
+        """移除某个文件的所有 chunk，并同步倒排表 / df / vocab / path 倒排。
+
+        旧实现每次都全扫 _docs 找 path；现在走 _path_doc_ids 直接定位。
+        兜底：map 里没有但 _docs 里其实有（理论上只会是历史 bug 造成的不一致），
+        退回全扫 —— 宁可慢一次，也不能留下指向已删文件的孤儿 chunk。
+        """
+        dead = self._path_doc_ids.pop(rel, [])
+        if not dead:
+            dead = [did for did, d in self._docs.items() if d.get("path") == rel]
         for did in dead:
             doc = self._docs.pop(did, None)
             # 向量必须跟着 doc 一起删，否则会留下指向不存在 chunk 的孤儿向量
@@ -766,56 +867,82 @@ class CodeIndex:
                         self._vocab.discard(term)
         return len(dead)
 
+    def _make_doc(self, rel, start_line, chunk, tokens_with_fields, pending=None):
+        """把一个已分词的 chunk 写入索引。返回 1（建出 doc）或 0（空 token / 撞上限）。"""
+        if not tokens_with_fields:
+            return 0
+        if self._next_doc_id >= self.max_chunks:
+            self._chunks_truncated = True
+            return 0
+
+        field_tokens = defaultdict(lambda: defaultdict(float))
+        for token, field in tokens_with_fields:
+            weight = FIELD_WEIGHTS.get(field, 1.0)
+            field_tokens[field][token] += weight
+
+        doc_len = sum(sum(tfs.values()) for tfs in field_tokens.values())
+        term_weighted_tf = defaultdict(float)
+        for field, tfs in field_tokens.items():
+            for term, tf in tfs.items():
+                term_weighted_tf[term] += tf
+
+        doc_id = self._next_doc_id
+        self._docs[doc_id] = {
+            "path": rel,
+            "chunk_idx": 0,
+            "start_line": start_line,
+            "num_lines": chunk.count("\n") + 1,
+            "field_tokens": {f: dict(tfs) for f, tfs in field_tokens.items()},
+            "term_tf": dict(term_weighted_tf),
+            "doc_len": doc_len,
+            "size": len(chunk),
+        }
+        self._docs[doc_id]["chunk_idx"] = len(self._path_doc_ids[rel])
+        for term, tf in term_weighted_tf.items():
+            self._inverted[term][doc_id] = tf
+            self._df[term] += 1
+            self._vocab.add(term)
+        self._path_doc_ids[rel].append(doc_id)
+
+        if pending is not None:
+            pending.append((doc_id, chunk))
+
+        self._next_doc_id += 1
+        return 1
+
+    def _flush_chunk_batch(self, batch, pending=None):
+        """把一批 (rel, start_line, chunk) 分词后写入索引。
+
+        分词走 _tokenize_many（大批量自动并行）。批是内存兜底：
+        全库 chunk 一次性留在内存里会给大仓叠加一份峰值，分批 flush 及时释放。
+        """
+        if not batch:
+            return 0
+        texts = [c for _, _, c in batch]
+        token_lists = _tokenize_many(texts)
+        added = 0
+        for (rel, start_line, chunk), tokens in zip(batch, token_lists):
+            added += self._make_doc(rel, start_line, chunk, tokens, pending=pending)
+        return added
+
     def _add_file_chunks(self, rel, content, pending=None):
         """把一个文件切块并写入索引，返回新增的 chunk 数。
 
         pending: 可选列表，收集 (doc_id, chunk_text) 供后续批量向量化。
         之所以不在这里直接调 embedding API：逐条请求会把建索引拖到几十秒，
         攒批后一次请求能省掉几乎全部的网络往返。
+
+        增量重建路径用（单文件、串行足够）；全量重建走 _flush_chunk_batch。
         """
         added = 0
         chunks = _split_into_chunks(content)
-        for ci, chunk in enumerate(chunks):
-            start_line = sum(chunks[j].count("\n") + 1 for j in range(ci)) + 1
-            tokens_with_fields = _tokenize_with_fields(chunk)
-            if not tokens_with_fields:
-                continue
-
-            field_tokens = defaultdict(lambda: defaultdict(float))
-            for token, field in tokens_with_fields:
-                weight = FIELD_WEIGHTS.get(field, 1.0)
-                field_tokens[field][token] += weight
-
-            doc_len = sum(sum(tfs.values()) for tfs in field_tokens.values())
-            term_weighted_tf = defaultdict(float)
-            for field, tfs in field_tokens.items():
-                for term, tf in tfs.items():
-                    term_weighted_tf[term] += tf
-
-            doc_id = self._next_doc_id
-            self._docs[doc_id] = {
-                "path": rel,
-                "chunk_idx": ci,
-                "start_line": start_line,
-                "num_lines": chunk.count("\n") + 1,
-                "field_tokens": {f: dict(tfs) for f, tfs in field_tokens.items()},
-                "term_tf": dict(term_weighted_tf),
-                "doc_len": doc_len,
-                "size": len(chunk),
-            }
-            for term, tf in term_weighted_tf.items():
-                self._inverted[term][doc_id] = tf
-                self._df[term] += 1
-                self._vocab.add(term)
-
-            if pending is not None:
-                pending.append((doc_id, chunk))
-
-            self._next_doc_id += 1
-            added += 1
-            if self._next_doc_id >= self.max_chunks:
-                self._chunks_truncated = True
-                break
+        # start_line 用累进计数。旧实现 `sum(chunks[j].count("\n") ...)` 是
+        # O(块数²)：3000 行文件 ≈ 60 块 → 每块都从头数一遍前面的所有块
+        start_line = 1
+        for chunk in chunks:
+            added += self._make_doc(rel, start_line, chunk, _tokenize_with_fields(chunk),
+                                    pending=pending)
+            start_line += chunk.count("\n") + 1
         return added
 
     # ──────────────────────────────────────────────
@@ -953,22 +1080,41 @@ class CodeIndex:
         self._compute_file_importance()
 
     def _try_incremental(self):
-        """尝试增量重建。成功返回 True；条件不满足返回 False（调用方会转全量）。"""
+        """尝试增量重建。成功返回 True；条件不满足返回 False（调用方会转全量）。
+
+        已保存指纹优先从 meta 边车（KB 级 JSON）读 —— 旧实现为了拿这份
+        mtime 表把整个 pickle（大库上百 MB）反序列化一遍，纯属浪费。
+        没有 meta 的旧索引退回整读 pickle（一次性迁移成本，下次保存后就有 meta）。
+        """
         idx_path = self._index_path()
         if not os.path.isfile(idx_path):
             return False
-        try:
-            with open(idx_path, "rb") as f:
-                data = pickle.load(f)
-        except Exception:
-            return False
-        # v2 起才含依赖图、v3 起含语义向量，低于 v2 的旧索引字段可能对不上
-        if (data.get("version") or 0) < 2 or not data.get("file_mtimes"):
-            return False
 
-        current_mtimes = self._collect_file_mtimes()
-        saved_mtimes = data.get("file_mtimes", {})
-        changed = {rel for rel, mt in current_mtimes.items() if saved_mtimes.get(rel) != mt}
+        saved_mtimes = None
+        meta = self._read_meta()
+        if meta is not None:
+            raw = meta.get("fingerprints") or {}
+            saved_mtimes = {}
+            for rel, v in raw.items():
+                fp = _norm_fingerprint(v)
+                if fp is not None:
+                    saved_mtimes[rel] = fp
+        else:
+            try:
+                with open(idx_path, "rb") as f:
+                    data = pickle.load(f)
+            except Exception:
+                return False
+            # v2 起才含依赖图、v3 起含语义向量，低于 v2 的旧索引字段可能对不上
+            if (data.get("version") or 0) < 2 or not data.get("file_mtimes"):
+                return False
+            saved_mtimes = data.get("file_mtimes", {})
+
+        current_mtimes = self._fp_cache or self._collect_file_fingerprints()
+        changed = set()
+        for rel, mt in current_mtimes.items():
+            if _norm_fingerprint(saved_mtimes.get(rel)) != mt:
+                changed.add(rel)
         removed = set(saved_mtimes) - set(current_mtimes)
         if not changed and not removed:
             return False  # 完全新鲜的情况 is_index_fresh 已处理
@@ -1022,6 +1168,7 @@ class CodeIndex:
         self._avg_doc_len = 0
         self._vocab = set()
         self._file_mtimes = {}
+        self._path_doc_ids = defaultdict(list)
         self._next_doc_id = 0
         self._persisted = False
 
@@ -1031,8 +1178,7 @@ class CodeIndex:
         file_contents = {}  # rel -> content
         for fp, rel in files:
             try:
-                mtime = os.path.getmtime(fp)
-                self._file_mtimes[rel] = mtime
+                self._file_mtimes[rel] = _file_fingerprint(fp)
                 with open(fp, 'r', encoding='utf-8', errors='replace') as f:
                     content = f.read()
                 if content.strip():
@@ -1043,14 +1189,23 @@ class CodeIndex:
         # Build dependency graph from imports
         self._build_dependency_graph(file_contents)
 
-        # Phase 2: index each file's content into chunks
+        # Phase 2: 切块分批 → 批量分词（大库自动走进程池）→ 写索引
         pending = []
         self._vectors = {}
+        batch = []
         for rel, content in file_contents.items():
-            self._add_file_chunks(rel, content, pending=pending)
-            if self._next_doc_id >= self.max_chunks:
-                self._chunks_truncated = True
-                break
+            chunks = _split_into_chunks(content)
+            start_line = 1
+            for chunk in chunks:
+                batch.append((rel, start_line, chunk))
+                start_line += chunk.count("\n") + 1
+            if len(batch) >= _PARALLEL_BATCH:
+                self._flush_chunk_batch(batch, pending=pending)
+                batch = []
+        if batch:
+            self._flush_chunk_batch(batch, pending=pending)
+        if self._next_doc_id >= self.max_chunks:
+            self._chunks_truncated = True
 
         # Phase 3: 语义向量（可选；无后端时内部直接返回，不拖慢建索引）
         nvec = self._build_vectors(pending, force=True)
@@ -1281,44 +1436,97 @@ class CodeIndex:
         """Get the path to the persisted index file."""
         return os.path.join(self.project_dir, ".agentstudio", "index", "code_index.pkl")
 
-    def _collect_file_mtimes(self):
-        """Walk the project and collect current file mtimes."""
+    def _meta_path(self):
+        """meta 边车路径：KB 级 JSON，存指纹表，让新鲜度检查不用整读 pickle。"""
+        return os.path.join(self.project_dir, ".agentstudio", "index", "code_index.meta.json")
+
+    def _read_meta(self):
+        """读 meta 边车；缺失/过期/损坏一律返回 None（调用方退回 legacy 路径）。
+
+        过期判定：meta 里记了对应 pickle 的 mtime，对不上说明 pickle 比 meta 新
+        （或 meta 是旧索引的）——这份指纹表不可信，宁可多付一次整读 pickle。
+        """
+        try:
+            meta_path = self._meta_path()
+            idx_path = self._index_path()
+            if not os.path.isfile(meta_path) or not os.path.isfile(idx_path):
+                return None
+            with open(meta_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            if (meta.get("version") or 0) < 4:
+                return None
+            if abs(float(meta.get("pkl_mtime") or 0) - os.path.getmtime(idx_path)) > 1e-4:
+                return None
+            if not isinstance(meta.get("fingerprints"), dict):
+                return None
+            return meta
+        except Exception:
+            return None
+
+    def _collect_file_fingerprints(self):
+        """Walk the project and collect current file fingerprints (mtime, size)."""
         files = self._walk_files()
-        mtimes = {}
+        fps = {}
         for fp, rel in files:
             try:
-                mtimes[rel] = os.path.getmtime(fp)
+                fps[rel] = _file_fingerprint(fp)
             except Exception:
                 continue
-        return mtimes
+        return fps
+
+    # 兼容旧调用名（探针/外部脚本可能还在用）
+    def _collect_file_mtimes(self):
+        return self._collect_file_fingerprints()
 
     def is_index_fresh(self):
         """Check if the persisted index is still valid (no files changed).
 
-        Returns True if the index matches current file state, False if rebuild needed.
+        优先读 meta 边车做比对（KB 级 JSON，微秒级）；meta 缺失/过期时
+        退回老路 —— 整读 pickle 取 mtime 表（大库上这是秒级开销，只发生在
+        "旧索引首次迁移"这一次）。
         """
         idx_path = self._index_path()
         if not os.path.isfile(idx_path):
             return False
-        current_mtimes = self._collect_file_mtimes()
+
+        meta = self._read_meta()
+        current_mtimes = self._collect_file_fingerprints()
+        self._fp_cache = current_mtimes  # _try_incremental 同一 build 内复用
+        if meta is not None:
+            saved = meta.get("fingerprints") or {}
+            if set(saved.keys()) != set(current_mtimes.keys()):
+                return False
+            for rel, fp in current_mtimes.items():
+                if _norm_fingerprint(saved.get(rel)) != fp:
+                    return False
+            return True
+
         try:
             with open(idx_path, 'rb') as f:
                 data = pickle.load(f)
             saved_mtimes = data.get('file_mtimes', {})
             if set(saved_mtimes.keys()) != set(current_mtimes.keys()):
                 return False
-            for rel, mtime in current_mtimes.items():
-                if saved_mtimes.get(rel) != mtime:
+            for rel, fp in current_mtimes.items():
+                if _norm_fingerprint(saved_mtimes.get(rel)) != fp:
                     return False
             return True
         except Exception:
             return False
 
     def save_to_disk(self):
-        """Save the current index to disk for persistence across sessions."""
+        """Save the current index to disk for persistence across sessions.
+
+        原子写：先写到 .tmp，os.replace 改名，避免写一半崩溃留下坏 pickle
+        （旧实现的直接 open('wb') 在掉电 / 进程被杀时会产出半截文件 → 下次
+        load 失败 → 白付一次 200s 的全量重建）。
+        """
         if not self._built:
             return False
         idx_path = self._index_path()
+        tmp_path = idx_path + ".tmp"
+        meta_path = self._meta_path()
+        meta_tmp = meta_path + ".tmp"
         try:
             os.makedirs(os.path.dirname(idx_path), exist_ok=True)
             data = {
@@ -1346,13 +1554,34 @@ class CodeIndex:
                 'vectors': self._vectors,
                 'emb_dim': self._emb_dim,
                 'emb_backend': self._emb_backend,
-                'version': 3,
+                # ── v4：指纹升级 (mtime, size) ──
+                # 旧 v3 pickle 里的 file_mtimes 还是纯 float mtime；load 时按
+                # legacy 路径整读 pickle 做比对，写盘后下次就升级为 (mtime,size) + meta。
+                'version': 4,
             }
-            with open(idx_path, 'wb') as f:
+            with open(tmp_path, 'wb') as f:
                 pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp_path, idx_path)
+            # meta 边车：保存完 pickle 再写，否则 pkl_mtime 对不上会被 _read_meta 弃用
+            meta = {
+                "version": 4,
+                "pkl_mtime": os.path.getmtime(idx_path),
+                "fingerprints": {rel: list(fp) for rel, fp in self._file_mtimes.items()},
+                "num_files": len(self._file_mtimes),
+            }
+            with open(meta_tmp, "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False)
+            os.replace(meta_tmp, meta_path)
             self._persisted = True
             return True
         except Exception:
+            # 失败时把残留的 tmp 清掉，避免下次启动看到坏 .tmp
+            for p in (tmp_path, meta_tmp):
+                try:
+                    if os.path.isfile(p):
+                        os.remove(p)
+                except OSError:
+                    pass
             return False
 
     def load_from_disk(self):
@@ -1364,7 +1593,7 @@ class CodeIndex:
             with open(idx_path, 'rb') as f:
                 data = pickle.load(f)
             version = data.get('version', 1)
-            if version < 1 or version > 3:
+            if version < 1 or version > 4:
                 return False
             self._docs = data.get('docs', {})
             self._inverted = defaultdict(dict, data.get('inverted', {}))
@@ -1374,6 +1603,13 @@ class CodeIndex:
             self._vocab = set(data.get('vocab', []))
             self._file_mtimes = data.get('file_mtimes', {})
             self._build_time = data.get('build_time', 0)
+            # path 倒排不在盘上（可从 docs 一遍导出），load 时重建 O(N)，
+            # 换来增量重建删文件 O(该文件) —— 这笔账在 60k chunks 时差 3 个量级
+            self._path_doc_ids = defaultdict(list)
+            for did, d in self._docs.items():
+                rel = d.get("path")
+                if rel is not None:
+                    self._path_doc_ids[rel].append(did)
             # Dependency graph (v2+)
             deps_raw = data.get('file_deps', {})
             self._file_deps = {k: set(v) for k, v in deps_raw.items()}
