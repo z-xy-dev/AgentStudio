@@ -16,6 +16,7 @@ from . import harness
 from . import compaction
 from . import tool_archive
 from . import microcompact
+from . import churn_guard
 from .checkpoint import CheckpointManager
 from .diff_engine import StagingManager
 
@@ -2057,6 +2058,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     warned_deadline = False
     # ★ 重复调用熔断状态：连续相同 (工具名+参数) 签名计数
     rep_sig, rep_count = None, 0
+    # ★ 近似重复软熔断状态（第 1.5 道防线）：抓"参数微变"的 churn。
+    #   精确熔断的签名是全参数 json.dumps，模型只要每次把 offset 挪一点就绕过去了
+    #   （实测：Read offset=1/50/80/120 四次，精确计数最多只到 1 → 一次都不触发）。
+    #   本防线把签名降维成"工具家族 + 主目标"，抹掉分页类噪声，连续 5 次提醒、8 次截断。
+    _churn = churn_guard.ChurnGuard()
     turn = 0
     # ── 长任务进度可见性状态（2026-09-19 用户"怎么不执行"反馈）──
     # 模型连跑 100+ 轮工具却从不调 TaskUpdate 时，任务面板 0/9 纹丝不动，
@@ -2861,6 +2867,35 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                             "3. 若信息已足够，直接输出最终中文总结。")
                         _log(f"重复调用熔断触发: {name} x{rep_count}")
                         emit({"type": "notice", "text": f"⛔ AI 已连续 {rep_count} 次重复同一操作，系统已熔断并要求其更换方法"})
+
+                    # ★ 第 1.5 道防线：近似重复（参数微变）的 churn 检测。
+                    #   精确熔断只认"全参数完全相同"，模型每次挪一点 offset 就能绕过。
+                    #   这里按"工具家族 + 主目标"归一化计数，第 5 次软提醒、第 8 次硬截断。
+                    #   注意：与上面的精确熔断**独立计数、互不干扰**——
+                    #   精确重复时两者都会响，但不冲突（都是在给模型施压）。
+                    try:
+                        _churn_lvl, _churn_info = _churn.observe(name, args)
+                    except Exception as _ce:
+                        _churn_lvl, _churn_info = "", None
+                        _log(f"[churn] 近似重复检测失败（忽略，不影响主流程）: {_ce}")
+                    if _churn_lvl == "hard":
+                        _tgt = (_churn_info or {}).get("target", "")
+                        _cnt = (_churn_info or {}).get("count", 0)
+                        out = (out or "")[:300] + churn_guard.hard_text(_tgt, _cnt)
+                        _log(f"[churn] 近似重复硬熔断: {_tgt} x{_cnt}")
+                        emit({"type": "notice", "text":
+                              f"⛔ AI 已连续 {_cnt} 次在同一目标上打转（{_tgt}），"
+                              f"系统已熔断并要求其更换方法"})
+                    elif _churn_lvl == "warn":
+                        _tgt = (_churn_info or {}).get("target", "")
+                        _cnt = (_churn_info or {}).get("count", 0)
+                        out = (out or "") + churn_guard.warn_text(_tgt, _cnt)
+                        _log(f"[churn] 近似重复软提醒: {_tgt} x{_cnt}")
+                        # 软提醒只在第 1 次和之后每 2 次发一次通知，避免刷屏
+                        if _cnt == churn_guard.WARN_AT or _cnt % 2 == 0:
+                            emit({"type": "notice", "text":
+                                  f"💡 AI 已在同一个目标上重复 {_cnt} 次（{_tgt}），"
+                                  f"已提醒它收敛"})
 
                     out_display = out if out else "[无输出]"
                     _log(f"工具 {name} 执行完成，输出长度={len(out_display) if out else 0}")
