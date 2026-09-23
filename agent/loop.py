@@ -369,20 +369,165 @@ def _is_catastrophic(name, args):
     只拦"删根/格式化/加密覆盖"这类没有回滚余地的操作。普通 rm -rf <项目内目录>、
     git reset --hard、删除单个文件都不算 —— 那些有 checkpoint / git 兜底，
     夜里跑任务正需要它们能自动执行。
+
+    ═══ 2026-09-23 加固：同一套「近似绕过」问题，这次在最高危的闸上 ═══
+
+    旧实现两个洞（**都实测确认是真实等价写法**，不是理论构造）：
+
+      · `DeleteFile` 用 `p == r`（归一化后**精确相等**）→ `C:\\Users\\ZXY\\.`
+        与 `C:\\Users\\ZXY\\..` 绕过。实测 `ntpath.normpath` 会把它们分别
+        解析成 `C:\\users\\zxy`（受保护）与 `C:\\users`（受保护），
+        但守卫拿的是**未归一化的字符串**，所以看不见。
+      · `_CATASTROPHIC_RE` 是**纯字符串正则**，不认 shell 的等价写法：
+        `rm -rf "/"`（引号）、`rm -rf //`（连续斜杠）都能删根目录，正则都不匹配。
+        实测 `rm -rf "./x//y"` 等价于删 `./x/y`，双斜杠确实被 shell 折叠。
+
+    修法沿用敏感文件闸学到的范式：**先归一化/去壳，再按模式判**。
+    这次把「命令预处理」和「路径归一化」两步都显式做出来，而不是让正则去猜。
     """
     if name == "Bash":
         cmd = (args.get("command") or "").strip()
-        if cmd and _CATASTROPHIC_RE.search(cmd):
-            return True, "高危命令（可能清空磁盘/根目录）"
+        if cmd:
+            # ★ 先做 shell 无关的形态归一，再匹配。
+            #   ① 去掉成对的引号：`rm -rf "/"` 里的根其实是 `/`
+            #   ② 折叠连续斜杠：`//` → `/`、`C://` → `C:/`（shell 与内核都这么做）
+            #   不解析变量/通配（$HOME、*），那是下一层的事；这里只消除
+            #   "写法不同但字面等价"的分歧。
+            c = _strip_shell_quotes(cmd)
+            c = re.sub(r"/{2,}", "/", c)
+            if _CATASTROPHIC_RE.search(c) or _CATASTROPHIC_RE.search(cmd):
+                return True, "高危命令（可能清空磁盘/根目录）"
+            # 兜底：命令里出现「rm 且带递归+强制标志」且目标归一到根
+            if _rm_targets_root(c):
+                return True, "高危命令（rm 递归删除根目录）"
     if name == "DeleteFile":
-        p = (args.get("path") or "").strip().replace("/", "\\").lower().rstrip("\\")
-        if p:
-            # 只要目标是受保护根的本身或直接子项之一，就拦；项目内文件不受影响
-            for root in _PROTECTED_ROOTS:
-                r = root.replace("/", "\\").lower().rstrip("\\")
-                if p == r or p + "\\" == r + "\\":
-                    return True, f"受保护目录：{root}"
+        ps = args.get("paths") or ([args["path"]] if args.get("path") else [])
+        for _p in ps:
+            _hit = _protected_root_of(_p)
+            if _hit:
+                return True, f"受保护目录：{_hit}"
     return False, ""
+
+
+def _strip_shell_quotes(s):
+    """去掉命令里成对的引号，让 `rm -rf "/"` 与 `rm -rf /` 等价。
+
+    ★ 只去引号、不动引号内容（不做转义解码）：目的是消掉"写法差异"，
+      不是实现一个 shell 解析器 —— 解析器越复杂越容易自己出洞。
+    """
+    return s.replace("'", "").replace('"', "")
+
+
+def _rm_targets_root(cmd):
+    """命令是否是「rm 带递归+强制标志，且目标归一到根/受保护目录/当前目录」。
+
+    ★ 为什么正则不够、还要这一层：`_CATASTROPHIC_RE` 要同时匹配标志组合与
+      目标形态，写成一整条正则后**任何一处字面差异都会整体失配**
+      （实测 `rm -rf //` 就漏了）。拆成"先判是不是 rm -rf，再单独归一路径"
+      两个独立步骤，任一环节变宽都不会互相掩盖。
+
+    ═══ 2026-09-23 补的三个洞（都是实测漏掉的）═══
+      · `rm -rf .` / `..` / `./` —— **最容易真实发生的误操作**
+        （agent 想"清空当前目录"，而当前目录可能是项目根甚至家目录）
+      · `rm -r -f /` —— 短标志分开写（`-r` 与 `-f` 不相邻）
+      · `rm --recursive --force /` —— 长标志写法
+    判据统一为：**先把标志归一成"有递归 + 有强制"，再把目标归一到规范路径**，
+    两步各自独立，不依赖标志与目标的字面顺序。
+    """
+    if not re.search(r"(^|[;&|(\s])rm\s", cmd):
+        return False
+
+    # ── 步骤 1：归一标志 ──
+    #   合并短标志（`-r -f` / `-rf` / `-fr` 视为同一件事），并识别长标志。
+    #   只扫"出现在 rm 之后、目标之前"的 token，避免把命令别处的 -f 算进来。
+    _seg = cmd[re.search(r"(^|[;&|(\s])rm\s", cmd).end() - 3:]
+    _recursive = bool(
+        re.search(r"(?:^|\s)-[a-zA-Z]*r[a-zA-Z]*(?:\s|$)", _seg, re.I)
+        or re.search(r"(?:^|\s)--recursive(?:\s|$)", _seg, re.I)
+    )
+    _force = bool(
+        re.search(r"(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*(?:\s|$)", _seg, re.I)
+        or re.search(r"(?:^|\s)--force(?:\s|$)", _seg, re.I)
+    )
+    if not (_recursive and _force):
+        return False
+
+    # ── 步骤 2：归一到规范路径后判是不是"根" ──
+    for _tok in re.findall(r"(?:^|\s)([^\s;&|]+)", _seg):
+        if _tok.startswith("-") or _tok == "rm":
+            continue
+        if _is_root_target(_tok):
+            return True
+    return False
+
+
+def _is_root_target(tok):
+    """单个 rm 目标是否是"根 / 受保护目录 / 当前目录自身"。
+
+    ★ `.` 与 `..` 必须拦：实测 `rm -rf .` 会递归删掉**当前目录的全部内容**
+      （GNU rm 会拒绝裸 `.`，但 `rm -rf ./`、`rm -rf ..` 以及本机
+      /bin/rm 的行为都不一致 —— 不能依赖某个实现去替我们兜底）。
+      而 `rm -rf ./*.pyc`（带通配、只删某类文件）是**正当操作**，必须放行，
+      所以判据是「**目标恰好是** `.`/`..`/`./`/`../`」，不是"以点开头"。
+    """
+    t = _strip_shell_quotes(str(tok or "")).strip()
+    if not t:
+        return False
+    # 当前目录自身（含 ./  ../  ././ 这类等价写法）
+    _t_norm = t.rstrip("/")
+    if _t_norm in (".", "..", ".\\", "..\\") or _t_norm == "":
+        return True
+    # 受保护目录（含 /etc、C:\ 等，经归一化判定）
+    if _protected_root_of(t):
+        return True
+    # Unix 根及其通配形态：/  /*  /**  /.  /./  （'.' 已在上一条覆盖）
+    if re.match(r"^/\*{0,2}$", t) or re.match(r"^/\./?$", t):
+        return True
+    # 家目录（目标就是家目录本身，不是它下面的东西）
+    if t in ("~", "$HOME", "${HOME}", "%USERPROFILE%"):
+        return True
+    return False
+
+
+def _norm_win_path(p):
+    """把路径归一到「小写、反斜杠、无尾斜杠、已解析 . 与 ..」的规范形态。
+
+    ★ 用 `os.path.normpath` 而不是自己去点号：Windows 下 `.`/`..`/重复分隔符/
+      正反斜杠混用的解析规则有历史包袱（如 `C:\\Users\\ZXY\\..` → `C:\\Users`），
+      自己写得越"聪明"越容易和操作系统不一致。**解析交给标准库**。
+    """
+    s = str(p or "").strip().strip("'\"")
+    if not s:
+        return ""
+    try:
+        s = os.path.normpath(s)
+    except Exception:
+        pass
+    return s.replace("/", "\\").lower().rstrip("\\")
+
+
+def _protected_root_of(p):
+    """p 归一到受保护根**本身**时返回该根名，否则返回 None。
+
+    ★ 判据刻意保持「**等于**」而不是「以其为前缀」：
+      旧实现就是等值判断，唯一的洞是**没归一化**（`C:\\Users\\ZXY\\.` 原样比较
+      不等于 `c:\\users\\zxy`）。修法是加归一化，**不是把等值放宽成前缀** ——
+      一放宽就会把 `C:\\Users\\ZXY\\Desktop\\AgentStudio` 这类正常项目路径全拦死
+      （实测过：`c:\\` 前缀匹配会命中所有 C 盘路径，夜里任务全停）。
+      "删根"才没有回滚余地；"删项目内某个子目录"有 checkpoint 兜底，必须放行。
+    """
+    n = _norm_win_path(p)
+    if not n:
+        return None
+    for root in _PROTECTED_ROOTS:
+        r = _norm_win_path(root)
+        if not r:
+            continue
+        if n == r:
+            return root
+    # 额外：`C:\Users\ZXY\..` 归一成 `C:\Users`，命中的是 c:\users 而不是
+    # c:\users\zxy —— 等值比较已经覆盖，这里不需要前缀放宽。
+    return None
 
 
 def _tool_digest(name, args):

@@ -706,12 +706,60 @@ def get_tool_category(name):
 TOOL_MAP = {t["function"]["name"]: t for t in TOOLS}
 
 def risky_command(cmd):
-    """Heuristic: does this shell command look destructive / require confirmation?"""
-    low = cmd.lower()
-    danger = ["rm -rf", "rm -r", "del /", "format", "mkfs", "shutdown",
-              "reboot", "curl ", "wget ", "pip install", "npm install",
-              "git push --force", "git reset --hard", "dd if="]
-    return any(d in low for d in danger)
+    """Heuristic: does this shell command look destructive / require confirmation?
+
+    ═══ 2026-09-23 加固：同一套「近似绕过」问题 ═══
+
+    旧实现是一串**子串包含**判断：`any(d in low for d in danger)`，其中
+    danger 里写着 `"rm -rf"`、`"git reset --hard"`、`"pip install"` 等。
+    子串匹配对**空白/标志顺序**毫无容忍 —— 实测 8 种写法全部漏判：
+
+        `rm  -rf /x`（两个空格）   `rm -fr /x`（标志顺序）
+        `rm -f -r /x`（分开写）    `rm --recursive --force /x`（长标志）
+        `rm\\t-rf /x`（Tab 分隔）     `git reset  --hard`
+        `git push  --force`        `pip  install x`
+
+    这些**都是会被用户（或模型）真实写出来的形态**，不是构造出来的怪输入。
+    而 `risky_command` 决定要不要弹窗确认，漏判 = 危险命令不弹窗。
+
+    修法沿用本项目范式：**先归一化（折叠空白、统一大小写），再用
+    正则/token 判模式**，而不是拿固定子串去 `in`。
+    """
+    low = re.sub(r"\s+", " ", str(cmd or "")).strip().lower()
+    if not low:
+        return False
+    # 旧的"完全一致写法"名单保留为快速路径（成本低、语义直白）
+    if any(d in low for d in _RISKY_SUBSTRINGS):
+        return True
+    # ★ 形态归一后的模式判据：容忍空白数、标志顺序、长短标志、Tab
+    #   注意：**只把"递归"当风险**，`rm -f a.log`（非递归强制删单个文件）不算 ——
+    #   它很常见且可逆性由 checkpoint 兜底，误判会让正常清理步骤每次都弹窗。
+    if re.search(r"(^|[;&|(\s])rm\s+(?:-{1,2}[a-z-]+\s+)*"
+                 r"(?:-{1,2}[a-z-]*r[a-z-]*|--recursive)", low):
+        return True
+    if re.search(r"(^|[;&|(\s])(del|rd|rmdir)\s+/[a-z]", low):
+        return True
+    if re.search(r"(^|[;&|(\s])(format|mkfs|shutdown|reboot|diskpart)\b", low):
+        return True
+    if re.search(r"(^|[;&|(\s])(curl|wget)\s", low):
+        return True
+    if re.search(r"(^|[;&|(\s])(pip|npm|yarn|pnpm)\s+(install|i|add)\b", low):
+        return True
+    if re.search(r"git\s+reset\s+(--hard|-{1,2}[a-z-]*hard)", low):
+        return True
+    if re.search(r"git\s+push\s+(--force|-f\b|--force-with-lease)", low):
+        return True
+    if re.search(r"\bdd\s+if=", low):
+        return True
+    return False
+
+
+# 旧的子串名单（保留：低成本快速路径，且已被大量测试覆盖其语义）。
+_RISKY_SUBSTRINGS = [
+    "rm -rf", "rm -r", "del /", "format", "mkfs", "shutdown",
+    "reboot", "curl ", "wget ", "pip install", "npm install",
+    "git push --force", "git reset --hard", "dd if=",
+]
 
 def execute(name, args, ctx):
     """Execute a tool. ctx = {project_dir, config, emit, abort_check, tool_id}. Returns (text_result, images)."""

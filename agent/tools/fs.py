@@ -432,6 +432,15 @@ def _glob(pattern, subpath, project_dir):
         allowed, _ = fs_access.is_path_allowed(m, project_dir)
         if not allowed:
             continue
+        # ★ 敏感文件也不进结果（2026-09-23）：Glob 只泄露**文件名**、不泄露内容，
+        #   危害低于 Read/Grep，但它会告诉模型"这个项目里有哪些密钥文件"
+        #   —— 足以引导它去猜 .env 的真实值，或去读备份形态。
+        #   实测修复前 `credentials.json` / `server.pem` 会出现在 Glob 结果里，
+        #   而 `credentials.json` 的**内容**当时还被索引收进去了（见 ignore.py）。
+        #   收口在同一判据上，避免"只堵了 Read 这一扇门"。
+        _blocked, _ = fs_access.check_sensitive_path(m)
+        if _blocked:
+            continue
         if os.path.isfile(m):
             try:
                 rel = os.path.relpath(m, project_dir)
