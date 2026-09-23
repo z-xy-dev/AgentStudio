@@ -1186,11 +1186,17 @@ def evict_old_tool_outputs(messages, keep_recent=8, stub_chars=300, protected_id
         if c.startswith("[输出已老化"):
             continue  # 已处理过
         head = c[:stub_chars]
-        m["content"] = (
+        _new = (
             "[输出已老化，仅保留开头摘要；如确需完整内容请重新调用该工具]\n"
             f"{head}\n…（已省略 {max(0, len(c) - stub_chars)} 字符）"
         )
-        saved += len(c) - len(m["content"])
+        # ★ 负收益保护：老化文案本身就有几十字符，stub 又只省下"超出 300 字符"的
+        #   部分。对一条本就短于（老化文案 + stub）的输出做老化，替换后**反而变长**
+        #   —— 实测日志出现"省下约 -11 token"，压缩越压越大。这里直接跳过。
+        if len(_new) >= len(c):
+            continue
+        saved += len(c) - len(_new)
+        m["content"] = _new
     return saved
 
 
@@ -1304,27 +1310,37 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
     #   修法：压不动就把保留条数逐步下调（8→4→2→1）再试，直到真正压下去。
     #   注意"保留条数"只影响**完整输出**保留几条，被老化的那部分仍保留开头摘要
     #   （stub_chars 字符），模型想细看可以重读 —— 不是把信息彻底删掉。
-    for _keep in _keep_recent_ladder(keep_recent, messages):
-        saved = evict_old_tool_outputs(messages, _keep, stub_chars, protected)
-        now = _context_tokens(messages, overhead)
-        if saved:
-            _log(f"[预算] 第1级老化工具输出（保留最近 {_keep} 条），省下约 {saved // 4} token → 当前 {now}")
-        if now <= budget:
-            if emit:
-                emit({"type": "notice",
-                      "text": f"🧹 上下文已达上限，较早的工具输出已压缩为摘要（保留最近 {_keep} 条完整输出，省约 {saved // 4} token）"})
-            return now, "evict"
+    # ★ 外层再叠一维"保护降级"（见 _protection_ladder）：某些情况下 keep_recent
+    #   压到 1 也动不了一条，元凶是 protected 覆盖了全部输出，必须放开保护才压得动。
+    for _prot, _prot_label in _protection_ladder(active_files, messages, agent_cfg):
+        for _keep in _keep_recent_ladder(keep_recent, messages):
+            saved = evict_old_tool_outputs(messages, _keep, stub_chars, _prot)
+            now = _context_tokens(messages, overhead)
+            if saved:
+                _log(f"[预算] 第1级老化工具输出（保留最近 {_keep} 条"
+                     f"{'，' + _prot_label if _prot_label else ''}），"
+                     f"省下约 {saved // 4} token → 当前 {now}")
+            if now <= budget:
+                if emit:
+                    _extra = ("（%s也一并老化了，如需细节请重新读取该文件）" % _prot_label
+                              if _prot_label and _prot_label != "放开保护" else "")
+                    emit({"type": "notice",
+                          "text": f"🧹 上下文已达上限，较早的工具输出已压缩为摘要"
+                                  f"（保留最近 {_keep} 条完整输出，省约 {saved // 4} token）{_extra}"})
+                return now, "evict"
 
-    # 第 2 级：移除（同样按阶梯下调保留条数）
-    for _keep in _keep_recent_ladder(keep_recent, messages):
-        saved2 = drop_old_tool_outputs(messages, _keep, protected)
-        now = _context_tokens(messages, overhead)
-        if saved2:
-            _log(f"[预算] 第2级移除旧工具输出（保留最近 {_keep} 条），再省约 {saved2 // 4} token → 当前 {now}")
-        if now <= budget:
-            if emit:
-                emit({"type": "notice", "text": "🧹 上下文仍然超限，更早的工具输出已移除"})
-            return now, "drop"
+        # 第 2 级：移除（同样按阶梯下调保留条数）
+        for _keep in _keep_recent_ladder(keep_recent, messages):
+            saved2 = drop_old_tool_outputs(messages, _keep, _prot)
+            now = _context_tokens(messages, overhead)
+            if saved2:
+                _log(f"[预算] 第2级移除旧工具输出（保留最近 {_keep} 条"
+                     f"{'，' + _prot_label if _prot_label else ''}），"
+                     f"再省约 {saved2 // 4} token → 当前 {now}")
+            if now <= budget:
+                if emit:
+                    emit({"type": "notice", "text": "🧹 上下文仍然超限，更早的工具输出已移除"})
+                return now, "drop"
 
     # 第 3 级：LLM 摘要（最后手段）
     if compress_fn and prov_cfg:
@@ -1417,8 +1433,16 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                     _trunc_note += 1
                 touched = True
             _final = _context_tokens(messages, overhead)
-            if _final <= budget or not touched:
+            if _final <= budget:
                 break
+            # ★ 旧写法把"这一档没碰到任何东西"也当成结束条件 —— 那是致命的：
+            #   _cap 是**从大到小**遍历的，最大档（40000）对"普遍只有几 KB 的常规
+            #   文件读取"来说几乎必然 touched=False，于是循环第一轮就退出，
+            #   20000/10000/5000/2000 这些真正能起作用的档位**一次都不执行**。
+            #   实测：8 条各 4.7KB 的 Read 输出（22960 token，预算 20000），
+            #   第 4 级一个字符都没动就退出，直接落到 overflow。
+            #   正确语义：没碰到东西说明"这一档门槛太宽"，应当继续收紧；
+            #   只有走到最后一档（2000）仍然无事可做，才是真的没得压了。
             if _cap == 2000:
                 break
         if _arch_note or _trunc_note:
@@ -1480,6 +1504,64 @@ def _keep_recent_ladder(keep_recent, messages):
         if k not in seen:
             seen.add(k)
             out.append(k)
+    return out
+
+
+def _protection_ladder(active_files, messages, agent_cfg=None):
+    """产出 protected_ids 的候选序列：从"全保护"逐级放开到"完全不保护"。
+
+    ═══ 为什么必须有这一级（2026-09-23 修，端到端长任务演练实证）═══
+    `protect_active_files` 的本意是好的：别把模型**正在编辑/阅读**的文件的
+    工具输出压掉，否则模型会"看不到自己刚写的东西"、反复读回反而更费 token。
+    但它与压缩需求之间存在**死锁**：
+
+        活跃文件名单（active_files_max，默认 12）可能覆盖**全部**工具输出。
+        此时 1/2 两级对每一条都走 `if tool_call_id in protected_ids: continue`，
+        saved 恒为 0，keep_recent 阶梯从 8 试到 1 也一个 token 压不掉，
+        直接落到 overflow —— 而 LLM 摘要那一级又因为 keep 判定可能被跳过。
+
+    实测对照（8 个模块各 Read 一次，16 条 tool 消息全在活跃文件里）：
+        全保护        → before=22960  after=22960  action=overflow（纹丝不动）
+        只保护最近 2 个 → before=22960  after=14988  action=evict（立刻回到预算内）
+
+    ★ 这不是实验室构造的边界情况，而是**企业长任务的常态**：任务越长，
+      越容易反复在同一批文件上工作，保护名单天然覆盖全部输出。
+      于是出现荒谬的结果——恰恰是那些"最该保护的长任务"，压缩全部空转。
+
+    修法：把保护从"全有或全无"改成**随压缩压力逐级放开**。第 0 档行为与旧版
+    完全一致（不会误伤普通场景），压不下去才逐步牺牲保护；且降级时会在提示里
+    说明"活跃文件相关输出也被老化了"，不让模型无声失忆。
+    """
+    if not active_files:
+        return [(None, "")]
+    if not (agent_cfg or {}).get("protect_active_files", True):
+        return [(None, "")]
+    af = [str(f).replace("\\", "/") for f in active_files if f]
+    if not af:
+        return [(None, "")]
+
+    mapping = _tool_call_files(messages)   # 只算一次，避免每档重复遍历
+    if not mapping:
+        return [(None, "")]
+
+    n = len(af)
+    candidates = [af]
+    for k in (max(n // 3, 2), 1):
+        if 0 < k < n:
+            candidates.append(af[-k:])   # af 末尾是最近活跃的（见 _run_agent_inner）
+    candidates.append(None)
+
+    out, seen = [], set()
+    for item in candidates:
+        key = None if item is None else tuple(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        if item is None:
+            out.append((None, "放开保护"))
+        else:
+            ids = {tid for tid, f in mapping.items() if f in set(item)}
+            out.append((ids, "保护最近 %d 个活跃文件" % len(item)))
     return out
 
 
@@ -2089,6 +2171,19 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     # 否则 UnboundLocalError——这条修复来自 03:02 的线上事故）
     helper_cfg = _pick_helper_cfg(config, prov_cfg)
 
+    # ★ 2026-09-23 省 token 优化 #5（阶梯式多档压缩 · 模型档位）：
+    #   压缩/老化的 LLM 摘要调用可以路由到更便宜的模型，进一步压低压缩本身的成本。
+    #   由 config.agent.compact_model 控制，缺省为空 = 沿用 helper_cfg（零影响）。
+    #   只有配置了且模型真实存在时才切换，否则回退 helper_cfg。
+    compact_cfg = helper_cfg
+    _compact_id = str((agent_cfg or {}).get("compact_model") or "")
+    if _compact_id:
+        for m in (config.get("models") or []):
+            if str(m.get("id")) == _compact_id or str(m.get("name")) == _compact_id:
+                if (m.get("api_key") and m.get("base_url")):
+                    compact_cfg = m
+                break
+
     system = {"role": "system", "content": context.build_system_prompt(project_dir, config)}
     user_msg = _user_message(new_user.get("content", ""), new_user.get("images"))
 
@@ -2178,7 +2273,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         keep_count = min(10, len(hist))
         old_msgs = hist[:-keep_count]
         recent = hist[-keep_count:]
-        summary = _compress_history(old_msgs, helper_cfg, max_tokens, emit, abort_check,
+        summary = _compress_history(old_msgs, compact_cfg, max_tokens, emit, abort_check,
                                     project_dir=project_dir, conv_id=conv_id)
         if summary:
             # ★ 在摘要头部加一句"你刚被压缩过，先核对再动手"。
@@ -3102,9 +3197,12 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 messages.append({"role": "tool", "tool_call_id": c["id"], "content": out_ctx})
                 produced.append({"role": "tool", "tool_call_id": c["id"], "content": out_ctx})
             # ── 上下文预算控制（每轮执行后检查，防止输入量三角形累积）──
-            budget_action = enforce_context_budget(
+            # ★ 2026-09-23 省 token 优化 #3：压缩前先量一次上下文体量，
+            #   压缩后之差就是本次动作实际省下的 token —— 这是 ROI 看板的数据源。
+            _before_tok = _context_tokens(messages, _overhead)
+            _final_tok, _bact = enforce_context_budget(
                 messages, agent_cfg, emit,
-                prov_cfg=helper_cfg,
+                prov_cfg=compact_cfg,
                 compress_fn=_compress_history,
                 # 归档需要知道压的是哪个项目/会话（压缩不可逆，原文必须留）
                 compress_project_dir=project_dir,
@@ -3115,8 +3213,9 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 overhead=_overhead,
                 budget=_budget,          # 已按模型窗口比例算好，直接用，别重算
             )
-            if trace and budget_action:
-                trace.record_budget_action(budget_action)
+            if trace and _bact:
+                _saved = _before_tok - _final_tok
+                trace.record_budget_action(_bact, saved_tokens=max(_saved, 0))
             continue  # next turn to let model use tool results
         else:
             asst = {"role": "assistant", "content": assistant_content}

@@ -331,6 +331,24 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
             prov_cfg = hit
         else:
             agent_note += "（⚠️ 角色指定的模型 %r 不存在，本次沿用当前模型）" % want
+    else:
+        # ★ 2026-09-23 省 token 优化 #4：子 Agent 便宜模型路由（可选开关）。
+        #   主 Agent 始终用用户选定的模型（遵守"用户用啥就用啥"铁律）；
+        #   子 Agent 是"省 token 装置"，可整体路由到更便宜/更快的模型。
+        #   由 config.agent.subagent_cheap_model 控制，缺省为空 = 继承主模型（零影响）。
+        #   只有用户显式配了且模型真实存在时才生效，否则沿用主模型并如实说明。
+        _cheap = str((config or {}).get("agent", {}).get("subagent_cheap_model") or "")
+        if _cheap:
+            _cheap_hit = None
+            for m in ((config or {}).get("models") or []):
+                if str(m.get("id")) == _cheap or str(m.get("name")) == _cheap:
+                    _cheap_hit = m
+                    break
+            if _cheap_hit:
+                prov_cfg = _cheap_hit
+                agent_note += "（子 Agent 已路由到便宜模型 %s）" % _cheap
+            else:
+                agent_note += "（⚠️ 配置的便宜模型 %r 不存在，子 Agent 沿用当前模型）" % _cheap
 
     messages = [system_msg]
     user_msg = {"role": "user", "content": "请开始执行任务。完成后给出最终结果总结。"}

@@ -141,8 +141,44 @@ async function openUsageModal() {
   openModal('usageModal');
   await fetchTotals();
   await fetchBalances();
+  await fetchTokenStats();
   if (usageState.timer) clearInterval(usageState.timer);
-  usageState.timer = setInterval(() => { fetchBalances(); }, 30000);
+  usageState.timer = setInterval(() => { fetchBalances(); fetchTokenStats(); }, 30000);
+}
+
+// ★ 2026-09-23 省 token 优化 #3：ROI 看板。
+//   聚合 data/traces 下所有历史运行，展示提示词缓存命中率、累计压缩/老化/移除
+//   回收的上下文 token、以及按输入单价折算的预估节省。让"省了多少"可见，
+//   而不是只看到余额在掉。后端 /api/token-stats 带 30s 进程内缓存。
+async function fetchTokenStats() {
+  const box = document.getElementById('tokenStatsBody');
+  if (!box) return;
+  try {
+    const r = await fetch('/api/token-stats');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    const rate = (d.cache_hit_rate || 0).toFixed(1);
+    const rateCls = d.cache_hit_rate >= 90 ? 'ok' : (d.cache_hit_rate >= 75 ? 'warn' : 'danger');
+    const fmt = (n) => Number(n || 0).toLocaleString();
+    box.innerHTML =
+      '<div class="ts-grid">' +
+        '<div class="ts-cell"><div class="ts-k">提示词缓存命中率</div>' +
+          '<div class="ts-v ' + rateCls + '">' + rate + '%</div>' +
+          '<div class="ts-sub">命中 ' + fmt(d.cache_hit_tokens) + ' / 输入 ' + fmt(d.prompt_tokens) + '</div></div>' +
+        '<div class="ts-cell"><div class="ts-k">累计回收上下文</div>' +
+          '<div class="ts-v">' + fmt(d.saved_tokens) + '</div>' +
+          '<div class="ts-sub">由压缩/老化/移除/转存</div></div>' +
+        '<div class="ts-cell"><div class="ts-k">预估节省</div>' +
+          '<div class="ts-v">¥' + Number(d.est_saved_cost_cny || 0).toFixed(2) + '</div>' +
+          '<div class="ts-sub">按输入单价折算（保守）</div></div>' +
+        '<div class="ts-cell"><div class="ts-k">已记录运行</div>' +
+          '<div class="ts-v">' + fmt(d.runs) + '</div>' +
+          '<div class="ts-sub">预算动作 ' + fmt(d.budget_steps) + ' 次</div></div>' +
+      '</div>' +
+      '<div class="ts-note">提示词缓存命中率越高，重复发送的上下文越省；回收的上下文是已被压缩掉、不再每轮重发的部分。</div>';
+  } catch (e) {
+    box.innerHTML = '<div class="ts-note">ROI 数据加载失败：' + escapeHtml(String(e.message || e)) + '</div>';
+  }
 }
 function closeUsageModal() {
   if (usageState.timer) { clearInterval(usageState.timer); usageState.timer = null; }

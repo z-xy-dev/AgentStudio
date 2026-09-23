@@ -342,6 +342,18 @@ def build_system_prompt(project_dir, config):
     except Exception:
         decisions_prompt = ""
     rules_prompt = load_project_rules(project_dir)
+
+    # ★ 2026-09-23 省 token 优化 #6：记忆/决策注入裁剪。
+    #   记忆是 agent 自己累积的，理论上会无限增长（实测曾攒到 13.5 万字符 ≈ 53K token，
+    #   每轮重发）。这里卡一个总上限，超出部分截断并明确告知模型去读全量记忆，
+    #   既不无限烧 token，也不静默丢信息（模型知道还有更多，可主动查）。
+    #   环境变量可调（MEMORY_PROMPT_MAX_CHARS）；默认 12000 字符 ≈ 6000 token。
+    _mem_cap = int(os.environ.get("MEMORY_PROMPT_MAX_CHARS") or 12000)
+    if len(memory_prompt) > _mem_cap:
+        memory_prompt = (memory_prompt[:_mem_cap]
+                         + "\n\n（项目记忆过长，已截断到前 %d 字符；"
+                           "完整记忆可用 Memory 工具读取，或查看 .agentstudio/memory/ 下的文件。）"
+                         % _mem_cap)
     skills = load_available_skills(project_dir)
 
     # 子 Agent 角色清单 + 委派纪律。动态从权威注册表读（用户可在
@@ -570,10 +582,8 @@ grep/sed/awk/find/ls/cat/head/tail/wc 等 Unix 命令都能用，不需要 Windo
 8. 要改动某个已有设计前，先用 `Memory(action=list_decisions)` 查一遍，
    确认不是在推翻一个已经定好、且当时有理由的结论。确需推翻，就用
    `supersedes` 指向旧编号记录新决策，而不是悄悄改掉。
-9. 已生效的决策会自动注入到下方上下文。
-
-{memory_prompt}
-{decisions_prompt}
+9. 已生效的决策会自动注入到上下文（见文末「已注入的项目记忆」区块，置于末尾是为了
+   让上方固定提示保持稳定、最大化 prompt 缓存命中）。
 
 ══════════════════════════════════════════════
 【项目规则】
@@ -601,5 +611,12 @@ grep/sed/awk/find/ls/cat/head/tail/wc 等 Unix 命令都能用，不需要 Windo
 【项目结构概览】
 ══════════════════════════════════════════════
 {tree if tree else '（空目录）'}
+
+══════════════════════════════════════════════
+【已注入的项目记忆（置于末尾：本区块随记忆/决策更新而变化，放在最后可避免污染上方固定提示的缓存前缀）】
+══════════════════════════════════════════════
+
+{memory_prompt}
+{decisions_prompt}
 """
     return prompt

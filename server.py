@@ -617,6 +617,77 @@ def api_usage():
     """Return cumulative token usage per model id."""
     return jsonify({"usage": usage_store.get_all()})
 
+
+# ── 省 token ROI 看板（2026-09-23 优化 #3）────────────────────────────
+# 聚合 data/traces 下所有 run，算出：提示词缓存命中率、累计压缩/老化/移除
+# 回收的上下文 token、按输入单价折算的预估节省。带 30s 进程内缓存，
+# 避免前端每次轮询都扫 2500+ 个 trace 文件。
+_TOKEN_STATS_CACHE = {"ts": 0, "data": None}
+_TOKEN_STATS_TTL = 30
+
+
+@app.route("/api/token-stats", methods=["GET"])
+def api_token_stats():
+    """Return cumulative token-saving ROI metrics aggregated from run traces."""
+    now = time.time()
+    if _TOKEN_STATS_CACHE["data"] is not None and now - _TOKEN_STATS_CACHE["ts"] < _TOKEN_STATS_TTL:
+        return jsonify(_TOKEN_STATS_CACHE["data"])
+    root = harness._root()
+    prompt = cache_hit = saved = 0
+    runs = model_steps = budget_steps = 0
+    try:
+        for conv in os.listdir(root):
+            cd = os.path.join(root, conv)
+            if not os.path.isdir(cd):
+                continue
+            for fn in os.listdir(cd):
+                if not fn.endswith(".json"):
+                    continue
+                fp = os.path.join(cd, fn)
+                try:
+                    with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                        j = json.load(f)
+                except Exception:
+                    continue
+                runs += 1
+                for s in (j.get("steps") or []):
+                    if s.get("kind") == "model":
+                        model_steps += 1
+                        prompt += int(s.get("prompt_tokens", 0) or 0)
+                        cache_hit += int(s.get("cache_hit_tokens", 0) or 0)
+                    elif s.get("kind") == "budget":
+                        budget_steps += 1
+                        saved += int(s.get("saved_tokens", 0) or 0)
+    except Exception:
+        pass
+    cache_rate = round(cache_hit / prompt * 100, 2) if prompt else 0.0
+    # 预估节省成本：压缩/老化回收的上下文 token，按当前主模型输入单价折算
+    # （保守口径 —— 这些 token 原本会在后续每一轮都被重发，真实节省更大）。
+    est_cost = 0.0
+    try:
+        active_id = (config or {}).get("active_model_id") or "main"
+        price = harness.resolve_pricing(config, active_id)
+        if price:
+            unit = price["unit"] or 1000000
+            est_cost = round(saved / unit * price["input"]
+                             * harness.usd_to_cny_rate(config), 4)
+    except Exception:
+        est_cost = 0.0
+    data = {
+        "runs": runs,
+        "model_steps": model_steps,
+        "prompt_tokens": prompt,
+        "cache_hit_tokens": cache_hit,
+        "cache_hit_rate": cache_rate,
+        "saved_tokens": saved,
+        "budget_steps": budget_steps,
+        "est_saved_cost_cny": est_cost,
+        "usage": usage_store.get_all(),
+    }
+    _TOKEN_STATS_CACHE["ts"] = now
+    _TOKEN_STATS_CACHE["data"] = data
+    return jsonify(data)
+
 @app.route("/api/conversations", methods=["GET"])
 def api_list_conv():
     # ★ scope=all：跨项目列出**手机侧（企业微信）**的会话。

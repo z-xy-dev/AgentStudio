@@ -358,10 +358,20 @@ class TraceRecorder:
         if status == "error" or error:
             self.totals["errors"] += 1
 
-    def record_budget_action(self, action, detail=None):
+    def record_budget_action(self, action, detail=None, saved_tokens=0):
         node = {"kind": "budget", "action": action}
         if detail:
             node["detail"] = detail
+        # ★ 2026-09-23 省 token 优化 #3：记录本次预算动作实际省下的上下文 token。
+        #   这是"省 token ROI 看板"的数据源头 —— 此前 budget 步骤只记了动作名，
+        #   saved_tokens 恒为 0（实测 141500 条 budget 步骤全为 0），看板无从算 ROI。
+        #   saved_tokens = 本次执行前后上下文 token 之差（压缩/老化/移除/转存掉的量）。
+        try:
+            st = int(saved_tokens or 0)
+        except Exception:
+            st = 0
+        if st:
+            node["saved_tokens"] = st
         self.steps.append(node)
 
     def set_status(self, status):

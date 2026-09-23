@@ -659,6 +659,36 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
 
     system_text = ""
     conv = []
+
+    def _append(role, content):
+        """追加一条消息；**相邻同角色必须合并**。
+
+        ── 为什么非合并不可（2026-09-23 端到端长任务演练实测）──
+        Anthropic Messages API 要求 `messages` 里 user / assistant **严格交替**，
+        相邻两条同角色会被直接拒：
+            "messages: roles must alternate between 'user' and 'assistant'"
+        而 OpenAI 格式允许连续同角色，本项目恰恰会**稳定产出**这类序列：
+
+          · 自动续写    ：finish_reason=length 后半截 assistant + 续写的 assistant
+                          （长任务模式的核心功能，越努力越容易踩）
+          · 用户插话    ：tool 结果转成 user(tool_result) 后，再追加一条插话 user
+                          （插话本来就是追加到 messages 末尾的）
+          · 纯文本多段回复：连续 assistant
+
+        OpenAI-compatible 端点对这些完全无感，所以问题只在使用 Anthropic
+        原生模型时暴露 —— 配置里就有 3 个 anthropic provider 的模型。
+        """
+        if isinstance(content, str):
+            content = ([] if content is None else [{"type": "text", "text": content}])
+        if conv and conv[-1]["role"] == role:
+            prev = conv[-1]["content"]
+            if isinstance(prev, str):          # 旧老消息形态，兜底归一化
+                prev = [{"type": "text", "text": prev}]
+                conv[-1]["content"] = prev
+            prev.extend(content)
+            return
+        conv.append({"role": role, "content": content})
+
     for m in messages:
         role = m.get("role")
         if role == "system":
@@ -676,14 +706,15 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
                 except Exception:
                     inp = {}
                 blocks.append({"type": "tool_use", "id": tc.get("id"), "name": fn.get("name"), "input": inp})
-            conv.append({"role": "assistant", "content": blocks})
+            _append("assistant", blocks)
         elif role == "tool":
-            conv.append({
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": m.get("tool_call_id"), "content": content or ""}],
-            })
+            _append("user", [{
+                "type": "tool_result",
+                "tool_use_id": m.get("tool_call_id"),
+                "content": content or "",
+            }])
         else:  # user
-            conv.append({"role": "user", "content": _to_anthropic_content(content)})
+            _append("user", _to_anthropic_content(content))
 
     payload = {
         "model": cfg["model"],
