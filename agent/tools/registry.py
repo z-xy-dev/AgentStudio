@@ -100,7 +100,9 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Read",
-            "description": "读取项目中的文件内容。可指定行范围。",
+            "description": ("读取项目中的文件内容。可指定行范围。"
+                            "读大文件时请先用 Grep 定位关键词再用 offset/limit 精读那一段，"
+                            "比整份读取省 token。"),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -166,7 +168,9 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Grep",
-            "description": "在项目文件中按正则搜索内容，返回匹配的文件与行。",
+            "description": ("在项目文件中按正则搜索内容，返回匹配的文件与行号。"
+                            "定位到行号后用 Read 带 offset/limit 精读，"
+                            "是阅读大文件最省 token 的方式。"),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -637,6 +641,27 @@ LOCAL_MODEL_CORE_TOOLS = {
     "SearchCodebase", "GitStatus", "GitDiff", "DeleteFile", "Skill",
 }
 
+
+def _read_max_chars_from_ctx(ctx):
+    """取出"单次 Read 最多塞进上下文多少字符"的上限。
+
+    ★ 为什么做成函数而不是就地写常量（2026-09-23）：
+      loop.py 已按预算把单条工具输出上限算成 tool_out_max（预算/20，封顶 30000），
+      但 Read 内部过去硬编码 12000 —— 两处口径打架，谁小谁说了算，于是
+      "把单条上限调大"这个配置对 Read 完全无效（实测：Server.py 读到 12000 就被砍）。
+      这里统一从 ctx 的 agent_cfg 取同一个键，Read 的 cap 与全局上限保持一致。
+
+      ctx 里拿不到（子 Agent / 测试直调）时退回 30000，与 loop.py 的上限同值。
+    """
+    try:
+        cfg = (ctx or {}).get("agent_cfg") or {}
+        v = int(cfg.get("tool_output_max_chars", 0) or 0)
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    return 30000
+
 def filter_tools_for_local_model(tools):
     """Filter tool list to only core tools for local models.
 
@@ -717,7 +742,9 @@ def execute(name, args, ctx):
             return _bash_background(cmd, project_dir, cwd=cwd, abort_check=abort_check, emit=emit, tool_id=tool_id, timeout=bg_timeout), []
         return _bash(cmd, project_dir, cwd=cwd, timeout=timeout, abort_check=abort_check, emit=emit, tool_id=tool_id), []
     if name == "Read":
-        return _read(args.get("path", ""), project_dir, args.get("offset", 1), args.get("limit", 2000), abort_check), []
+        return _read(args.get("path", ""), project_dir, args.get("offset", 1),
+                     args.get("limit", 2000), abort_check,
+                     read_max_chars=_read_max_chars_from_ctx(ctx)), []
     if name == "Edit":
         return _edit(args.get("path", ""), project_dir, args.get("old_string", ""), args.get("new_string", ""), abort_check), []
     if name == "Write":

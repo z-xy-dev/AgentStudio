@@ -357,17 +357,47 @@ def build_system_prompt(project_dir, config):
     # Build skills section
     # 渐进式披露（Agent Skills 标准）：清单里只给 id / name / description，
     # 技能正文不占上下文 —— 模型判断相关时自己用 Skill 工具按需加载。
+    #
+    # ★ 2026-09-23 二次瘦身：description 截到 100 字符 + **卡总字数上限**。
+    #   为什么必须卡（对标 Cursor 的 Dynamic Context Discovery，其 A/B 实测
+    #   "只按需加载 MCP 工具"使总 token 降 46.9%）：这是**每一轮请求都要重发**的
+    #   固定开销。本机实测把描述全量注入后技能清单 69 → 747 token，装了 30+ 技能
+    #   时单这一块就吃掉近 1000 token × 每轮，且几乎每轮的技能都命中不到几个。
+    #   截断策略：逐条按剩余预算给字符（先到先得，顺序稳定 = 缓存友好），
+    #   并明确告知"只列了一部分"，模型仍可用 Skill 工具试调或问用户。
     skills_prompt = ""
     if skills:
+        # 环境变量可调（SKILLS_PROMPT_MAX_CHARS）；默认 1200 字符 ≈ 600 token
+        try:
+            _sk_cap = int(os.environ.get("SKILLS_PROMPT_MAX_CHARS") or 1200)
+        except Exception:
+            _sk_cap = 1200
+        _sk_cap = max(_sk_cap, 200)
         skill_list = []
+        used = 0
+        dropped = 0
         for sid, s in skills.items():
-            skill_list.append(f"  - `{sid}` — {s['name']}: {s['description']}")
+            desc = (s.get("description") or "").strip().replace("\n", " ")
+            if len(desc) > 100:
+                desc = desc[:100] + "…"
+            line = f"  - `{sid}` — {s['name']}: {desc}"
+            if used and used + len(line) + 1 > _sk_cap:
+                dropped += 1
+                continue
+            skill_list.append(line)
+            used += len(line) + 1
         skills_prompt = (
             "【可用技能】（渐进式披露：这里只列 id 和描述，技能的正文步骤**不在**上面的上下文里）\n"
             + "\n".join(skill_list)
-            + "\n\n用法：当当前任务与上面某个技能的描述相符时，**先调用 Skill 工具**"
-              "（`Skill(name=\"<技能id>\")`）把它的完整说明加载进来，再严格按其中的步骤执行；"
-              "不要凭技能的标题猜步骤。用户也可以用 `$<技能id>` 在输入里显式指定要用的技能。"
+        )
+        if dropped:
+            skills_prompt += (f"\n  …（另有 {dropped} 个技能因清单长度上限未列出；"
+                              f"若当前任务在找某项专门能力，可直接 `Skill(name=\"<关键词>\")` 试探，"
+                              f"或问用户有哪些技能可用。）")
+        skills_prompt += (
+            "\n\n用法：当当前任务与上面某个技能的描述相符时，**先调用 Skill 工具**"
+            "（`Skill(name=\"<技能id>\")`）把它的完整说明加载进来，再严格按其中的步骤执行；"
+            "不要凭技能的标题猜步骤。用户也可以用 `$<技能id>` 在输入里显式指定要用的技能。"
         )
 
     # File system access info

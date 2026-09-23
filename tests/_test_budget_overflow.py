@@ -113,7 +113,7 @@ def _blk__2___缺陷1复现对照_条数少___每条极大___必须真的压下�
     check("修复后：发了通知", len(notices) >= 1, notices)
 
 def _blk__3___缺陷2_三级压缩全败时必须吭声_overflow_不再静默_():
-    print("[3] ★缺陷3：单条输出本身就是巨无霸 → 第 4 级截断后必须真的压下来")
+    print("[3] ★缺陷3：单条输出本身就是巨无霸 → 第 4 级必须真的瘦下来")
     # 实测真场景：Read 一个 200KB 的 server.py，单条 ≈5.4 万 token。
     # 前三级都因为"要保留最近 N 条完整输出"而失效（元凶正是那条要保留的）。
     chunk = "def foo():\n    return 1\n" * 9000       # ≈18 万字符 ≈ 4.5 万 token
@@ -126,13 +126,16 @@ def _blk__3___缺陷2_三级压缩全败时必须吭声_overflow_不再静默_()
     before = _context_tokens(msgs, 10000)
     after, action = enforce_context_budget(msgs, CFG, emit, overhead=10000, budget=60000)
     check("单条巨无霸时压缩前确实超预算", before > 60000, before)
-    check("★ 第 4 级截断后降到预算内", after <= 60000, after)
+    check("★ 第 4 级瘦身后降到预算内", after <= 60000, after)
     check("action = 'truncate'", action == "truncate", action)
     check("发了通知", len(notices) >= 1, notices)
-    check("截断后的内容带可操作提示（提示缩小范围重读）",
-          any(("缩小范围" in str(m.get("content")) or "已截断" in str(m.get("content")))
-              for m in msgs if m.get("role") == "tool"),
-          [str(m.get("content"))[:60] for m in msgs if m.get("role") == "tool"])
+    # ★ 2026-09-23 起第 4 级是"转存"优先（对标 Cursor：不截断、写文件、给取回路径）。
+    #   所以占位符里必须能**拿到带路径的取回方式**；只有归档失败才退回纯截断。
+    _tool_txt = "".join(str(m.get("content") or "") for m in msgs if m.get("role") == "tool")
+    check("占位符给出完整内容路径与取回方式（不丢信息）",
+          ("完整原文：" in _tool_txt and "tool_outputs_archive/" in _tool_txt
+           and "Grep" in _tool_txt),
+          _tool_txt[:160])
 
     # 多条巨无霸：应显著下降（不止压一点点）
     msgs2 = [{"role": "user", "content": "分析"}]

@@ -14,6 +14,7 @@ from . import providers
 from . import memory as mem
 from . import harness
 from . import compaction
+from . import tool_archive
 from .checkpoint import CheckpointManager
 from .diff_engine import StagingManager
 
@@ -1168,13 +1169,23 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
     # server.py → 单条 ≈5.4 万 token，keep 降到 1 时仍然一条不动、纹丝不动报 overflow。
     # 这里对**最长的几条近期工具输出**做有界截断（保头 65% + 保尾 35%，与
     # truncate_tool_output 同策略：头部多为路径/签名，尾部多为结果/报错）。
-    # ★ 为什么敢截断"模型正要用的"最新输出：它已经在上一轮完整进入过模型视野并
+    # ★ 为什么敢处理"模型正要用的"最新输出：它已经在上一轮完整进入过模型视野并
     #   产出了这一轮决策；此刻留着它只会把整个请求顶爆，反而让任务直接失败。
-    #   截断后保留头尾 + 明确提示"如需完整内容请缩小范围重读"，比整轮失败好得多。
-    # ★ 只截到**刚好够用**为止（逐条加严），不无差别砍所有输出。
+    #   ★ 只处理**刚好够用**为止（逐条加严），不无差别砍所有输出。
+    #
+    # ═══ 2026-09-23 二次改造：截断 → 转存（对标 Cursor Dynamic Context Discovery）═══
+    #   上一版这里是**直接截断**（丢掉中间、只留头尾）。问题：信息**不可逆丢失** ——
+    #   模型事后要那段中间内容时毫无办法，只能整份重读（再被截一次）或干脆猜。
+    #   Cursor 的实测做法是"把完整输出写成文件 + 告诉 agent 路径"：
+    #     "write the output to a file and give the agent the ability to read it ...
+    #      This has resulted in **fewer unnecessary summarizations**."
+    #   本项目已具备取回通道：Grep 返回 路径:行号、Read 支持 offset/limit，
+    #   归档又落在项目内（fs_access 白名单内），所以模型能直接精读回来。
+    #   因此：**先转存拿路径，拿不到路径（归档失败）才退回截断**。
     _final = _context_tokens(messages, overhead)
     if _final > budget:
-        _trunc_note = 0
+        _trunc_note = 0     # 退回截断的条数（无取回路径）
+        _arch_note = 0      # 成功转存的条数（有取回路径）
         for _cap in (40000, 20000, 10000, 5000, 2000):
             idxs4 = [i for i, m in enumerate(messages)
                      if m.get("role") == "tool" and isinstance(m.get("content"), str)]
@@ -1185,26 +1196,47 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                 c = m["content"]
                 if len(c) <= _cap:
                     continue
-                if c.startswith("[输出已老化") or c.startswith("[输出为控制上下文已截断"):
+                # 已经处理过的不再处理（老化摘要 / 已转存 / 已截断）
+                if (c.startswith("[输出已老化")
+                        or c.startswith("[输出已转存")
+                        or c.startswith("[输出为控制上下文已截断")):
                     continue
-                m["content"] = (
-                    "[输出为控制上下文已截断；如需完整内容请用 Grep/带 offset 的 Read 缩小范围]\n"
-                    + truncate_tool_output(c, _cap)
-                )
+                _res = tool_archive.store_tool_output(
+                    compress_project_dir, compress_conv_id, "tool_output",
+                    c, tool_id=str(m.get("tool_call_id") or ""))
+                if _res:
+                    m["content"] = tool_archive.build_stub(
+                        _res["rel"], c,
+                        head_chars=max(int(_cap * 0.6), 200),
+                        tail_chars=max(int(_cap * 0.24), 100))
+                    _arch_note += 1
+                else:
+                    # 归档失败（磁盘满 / 权限）→ 退回截断，但**措辞说明无法取回**，
+                    # 别让模型以为还能找回那段内容（静默降级 = 缺陷）
+                    m["content"] = (
+                        "[输出为控制上下文已截断（转存失败，该段内容无法取回）；"
+                        "如需完整内容请用 Grep/带 offset 的 Read 缩小范围]\n"
+                        + truncate_tool_output(c, _cap)
+                    )
+                    _trunc_note += 1
                 touched = True
-                _trunc_note += 1
             _final = _context_tokens(messages, overhead)
             if _final <= budget or not touched:
                 break
             if _cap == 2000:
                 break
-        if _trunc_note:
-            _log(f"[预算] 第4级截断超额工具输出（{_trunc_note} 条）→ 当前 {_final}")
+        if _arch_note or _trunc_note:
+            _log(f"[预算] 第4级转存 {_arch_note} 条 / 截断 {_trunc_note} 条 → 当前 {_final}")
         if _final <= budget:
             if emit:
-                emit({"type": "notice", "text":
-                      f"🧹 上下文超限，已截断 {_trunc_note} 条超大工具输出（保留头尾）"
-                      f"以控制长度。如需其中完整内容，请缩小范围重新读取。"})
+                _parts = []
+                if _arch_note:
+                    _parts.append(
+                        f"把 {_arch_note} 条超大工具输出**完整转存为文件**"
+                        f"（路径已写进上下文，需要时可 Grep + Read 精读取回）")
+                if _trunc_note:
+                    _parts.append(f"截断 {_trunc_note} 条（转存失败，无法取回）")
+                emit({"type": "notice", "text": "🧹 上下文超限，已" + "；".join(_parts) + "。"})
             return _final, "truncate"
 
     # ★ 四级压缩全部失败 → 上下文**仍然超限**。这一步必须吭声（2026-09-23 修）：
@@ -1217,7 +1249,7 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
     if emit:
         emit({"type": "notice", "text":
               f"⚠️ 上下文已达 {_final} token，超过预算 {budget}，"
-              f"且四级压缩（老化 / 移除 / AI 摘要 / 截断）都未能降到预算以内。"
+              f"且四级压缩（老化 / 移除 / AI 摘要 / 转存）都未能降到预算以内。"
               f"本轮仍会继续，但很可能被服务端拒绝。"
               f"建议：把任务拆小、少读整份大文件（用 Grep/Read 带范围），"
               f"或调大该模型的 context_window_ratio。"})
@@ -2308,6 +2340,8 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 {
                     "project_dir": project_dir,
                     "config": config,
+                    "agent_cfg": agent_cfg,
+                    "conv_id": conv_id,
                     "emit": emit,
                     "abort_check": abort_check,
                     "plan_callback": plan_callback,
@@ -2522,6 +2556,8 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     {
                         "project_dir": project_dir,
                         "config": config,
+                        "agent_cfg": agent_cfg,
+                        "conv_id": conv_id,
                         "emit": emit,
                         "abort_check": abort_check,
                         "plan_callback": plan_callback,
@@ -2641,6 +2677,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                             out, imgs = toolmod.execute(name, args, {
                                 "project_dir": project_dir,
                                 "config": config,
+                                # ★ agent_cfg 必须透传（2026-09-23）：
+                                #   Read 工具要靠它把"单条输出上限"与全局口径对齐
+                                #   （过去 Read 内部硬编码 12000，把配置的 30000 顶回去）。
+                                "agent_cfg": agent_cfg,
+                                "conv_id": conv_id,
                                 "emit": emit,
                                 "abort_check": abort_check,
                                 "tool_id": c["id"],

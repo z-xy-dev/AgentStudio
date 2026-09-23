@@ -43,7 +43,28 @@ def _resolve_or_error(path, project_dir, tool_name="Tool"):
         return None, f"[{tool_name}] {err}"
     return full, None
 
-def _read(path, project_dir, offset, limit, abort_check=None):
+def _read(path, project_dir, offset, limit, abort_check=None, read_max_chars=30000):
+    """读取文件的一段。
+
+    ═══ 2026-09-23 改造：从"悄悄砍掉"到"给得出取回路径" ═══
+
+    旧实现是 `if len(body) > 12000: body = body[:12000] + "\\n... (内容过长已截断)"`，
+    三个问题：
+
+      ① **静默**：模型完全不知道被砍了。它以为拿到的就是全文，于是基于
+         "文件里没有这个函数"做出错误判断（真实缺陷：读一个 200KB 的文件，
+         命中第 1-2000 行，砍到 12000 字符后模型看不到后面的 1500 行，
+         却以为自己看完了）。
+      ② **不可取回**：砍掉的部分没有任何回收路径，只能整份重读（再砍一次）。
+      ③ **与调用方参数打架**：调用方按预算把单条输出上限放到 30000 字符，
+         这里却硬编码 12000 —— 上限被这里偷偷压回 12000，白配。
+
+    现在：
+      · 上限改为可配（由 registry 按预算注入 read_max_chars），默认 30000；
+      · 超出时把**这一段的完整内容**转存成文件，返回头尾预览 + 归档路径，
+        模型可以 Grep 定位后 Read 带 offset 精读,或直接 Read 归档文件；
+      · 归档失败（磁盘满等）才退回旧的纯截断，且**明确写清被砍了多少字符**。
+    """
     full, err = _resolve_or_error(path, project_dir, "Read")
     if err:
         return err
@@ -77,10 +98,40 @@ def _read(path, project_dir, offset, limit, abort_check=None):
     limit = int(limit or 2000)
     chunk = lines[offset - 1: offset - 1 + limit]
     body = "".join(chunk)
-    head = f"（文件 {path}，共 {total} 行，显示第 {offset}–{min(offset - 1 + limit, total)} 行）\n"
-    if len(body) > 12000:
-        body = body[:12000] + "\n... (内容过长已截断)"
-    return head + body
+    shown_to = min(offset - 1 + limit, total)
+    head = f"（文件 {path}，共 {total} 行，显示第 {offset}–{shown_to} 行）\n"
+
+    cap = int(read_max_chars or 30000)
+    if len(body) <= cap:
+        return head + body
+
+    # ── 超限：转存文件，而不是悄悄砍掉 ──
+    from .. import tool_archive
+    res = tool_archive.store_tool_output(
+        project_dir, conv_id="", tool_name="Read_%s" % os.path.basename(str(path)),
+        content=body, tool_id="%s:%d-%d" % (path, offset, limit))
+    _hd, _tl = int(cap * 0.6), int(cap * 0.25)
+    if res:
+        _t = tool_archive.preview(body, head_chars=_hd, tail_chars=_tl)
+        # ★ 占位符格式要求（2026-09-23 踩坑）：路径必须单独占一行、行首**没有别的空格或
+        #   前缀、并且"完整内容："这个标记在全文里只能出现一次**。
+        #   第一版把说明写成「**未截断**：完整内容已存为文件，需要时…」——其中也含
+        #   "完整内容" 四个字，而下游（模型 / 脚本）是按 `startswith("完整内容：")`
+        #   取路径的，于是先命中了那一行，取到的是「已存为文件，需要时…」这种垃圾尾巴，
+        #   实测直接把 Grep 打成了"无匹配"。宁可啰嗦，也要保证**路径行唯一可解析**。
+        return (head
+                + f"⚠️ 这一段有 {len(body)} 字符，超过单条上限 {cap}。**没有截断任何内容**：\n"
+                + f"完整内容：{res['rel']}\n"
+                + "取回方式：Grep 在该文件里定位关键词拿行号 → Read 带 offset/limit 精读。\n"
+                + "（想继续看这个源文件的后续行，直接加大 offset 重读本文件更直接。）\n"
+                + "\n──── 预览（头 %d / 尾 %d 字符）────\n" % (_hd, _tl)
+                + _t)
+
+    # 归档失败 → 退回截断，但必须**说清被砍了多少**
+    _cut = len(body) - cap
+    return (head + body[:cap]
+            + f"\n\n…[⚠️ 本段还有 {_cut} 字符被截断（归档失败，无法取回）。"
+              f"请用 offset/limit 缩小范围重读。]…")
 
 EDIT_FUZZY_THRESHOLD = 0.70  # 模糊匹配接受阈值
 
@@ -393,6 +444,39 @@ def _glob(pattern, subpath, project_dir):
         return f"（Glob '{pattern}' 无匹配）"
     return "\n".join(matches[:200])
 
+def _rel_of(path, project_dir):
+    """把绝对路径转成相对项目根的显示形式（跨盘符时退回绝对路径）。"""
+    try:
+        rel = os.path.relpath(path, project_dir)
+        if not rel.startswith(".."):
+            return rel
+    except ValueError:
+        pass
+    return path
+
+
+def _is_tool_archive_rel(rel):
+    """判断某个相对路径是否属于"工具输出归档"（转存文件的取回通道）。
+
+    ★ 为什么必须单独放行（2026-09-23 实测事故）：
+      `.agentstudio/.gitignore` 里是 `*` + `!.gitignore`，于是 ignore 规则把
+      `.agentstudio/` 下**所有**内容都判为忽略。归档最初就放在
+      `.agentstudio/tool_outputs/`，结果模型拿到归档路径后用 Grep 去定位
+      **永远"无匹配"** —— 我们给了一个取回不了的"死链接"，
+      第 4 级转存辛辛苦苦保下来的信息，模型实际拿不到。
+      （实测：`Grep(pattern='enforce_context_budget', path=归档)` → 「无匹配」；
+        同样的 pattern 不指定 path 时能在 agent/loop.py 正常命中。）
+
+      现在的归档目录已挪到项目根的 `tool_outputs_archive/`（天然不被那条规则命中），
+      这个函数作为**第二道保险**：即便有人把归档挪回忽略目录下，取回通道也不会再断。
+      归档是运行产物，但它同时是"模型必须能读回的工作文件"，后者优先级更高。
+    """
+    if not rel:
+        return False
+    r = str(rel).replace("\\", "/").lstrip("./")
+    return r.startswith("tool_outputs_archive/") or "/tool_outputs_archive/" in r
+
+
 def _grep(pattern, glob_filter, subpath, project_dir):
     try:
         rx = re.compile(pattern, re.IGNORECASE)
@@ -403,9 +487,37 @@ def _grep(pattern, glob_filter, subpath, project_dir):
         base, err = _resolve_or_error(subpath, project_dir, "Grep")
         if err:
             return err
+        # ★ 路径不存在必须**直说**（2026-09-23）：以前 os.walk 空跑 → 落到
+        #   「Grep 'x' 无匹配」，用户/AI 会以为"搜过了但真没有"，
+        #   而真相是"你给的路径根本不存在"——两者排查方向完全不同。
+        if not os.path.exists(base):
+            return f"[Grep] 路径不存在: {subpath}"
     is_ignored = load_ignore(project_dir)
     from .. import fs_access
     results = []
+    # ★ subpath 指向单个文件时必须单独处理（2026-09-23 修，实测真缺陷）：
+    #   `os.walk(文件路径)` 什么都不产出（它只遍历**目录**），于是
+    #   `Grep(pattern, path="某个文件.txt")` 永远返回「无匹配」——
+    #   明明文件里就有这个字符串。实测：全项目搜 'L01500' 能命中
+    #   `tool_outputs_archive\a.txt:2`，但同一 pattern 加上 path 指向该文件就"无匹配"。
+    #   这条路径正好是"工具输出转存"给模型的取回说明（用 Grep 定位归档文件里的行号），
+    #   卡在这里等于转存了个拿不回来的文件 —— 所以必须修。
+    if os.path.isfile(base):
+        _rel_f = _rel_of(base, project_dir)
+        # 这里**不套 ignore 规则**：调用方已用明确路径点名了这个文件
+        # （ignore 的本意是"别在搜索里带上产物文件"，不是"禁止点名读取"）。
+        try:
+            with open(base, "r", encoding="utf-8", errors="ignore") as f:
+                for i, line in enumerate(f, 1):
+                    if rx.search(line):
+                        results.append("%s:%d: %s" % (_rel_f, i, line.rstrip()))
+                        if len(results) >= 100:
+                            break
+        except Exception as e:
+            return f"[Grep] 读取失败: {e}"
+        if not results:
+            return f"（Grep '{pattern}' 在 {_rel_f} 中无匹配）"
+        return "\n".join(results[:100])
     for root, dirs, files in os.walk(base):
         # Filter directories by whitelist
         allowed_dirs = []
@@ -425,7 +537,7 @@ def _grep(pattern, glob_filter, subpath, project_dir):
                 rel = os.path.relpath(fp, project_dir)
             except ValueError:
                 rel = fp
-            if is_ignored(rel):
+            if is_ignored(rel) and not _is_tool_archive_rel(rel):
                 continue
             if glob_filter and not fn.lower().endswith(glob_filter.lower().lstrip("*")):
                 continue
