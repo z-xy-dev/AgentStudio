@@ -10,7 +10,8 @@ BUILTIN = [
 ]
 
 DEFAULT_DIR_RULES = {".git", "node_modules", "__pycache__", ".venv", "venv",
-                     "dist", "build", ".next", ".nuxt", "target", "out"}
+                     "env", "vendor", "dist", "build", ".next", ".nuxt",
+                     "target", "out"}
 
 # ══════════════════════════════════════════════════════════════════
 # ★ 敏感文件必须**同时**不进检索索引（2026-09-23）

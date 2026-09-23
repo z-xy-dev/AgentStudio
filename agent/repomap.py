@@ -155,7 +155,7 @@ def build_repo_map(project_dir, config=None, max_chars=_DEFAULT_MAX_CHARS):
     try:
         if config and not (config.get("agent") or {}).get("repo_map_enabled", True):
             return ""
-        t0 = time.monotonic()
+        setup_t0 = time.monotonic()
 
         from . import codeindex
         idx = codeindex.get_index(project_dir, config=config)
@@ -165,7 +165,15 @@ def build_repo_map(project_dir, config=None, max_chars=_DEFAULT_MAX_CHARS):
         except Exception:
             pass  # index 建不起来就退化为"无重要度"，骨架照常输出
 
-        files = idx._walk_files()  # [(abs, rel)]，ignore/上限都在权威实现里
+        # 文件清单：索引已建时直接复用索引清单（增量维护过），零 walk 成本。
+        # 全量 walk 在 2 万文件就要 ~1.8s、10 万文件 ~9s，每请求都走一遍
+        # 会把 _TIME_BUDGET_S 整个吃光 → 骨架恒空（2026-09-23 规模探针实测）。
+        # 只有索引不可用时才退回 walk（新项目首次请求，一次性成本）。
+        if idx._built and idx._file_mtimes:
+            root = idx.project_dir
+            files = [(os.path.join(root, rel), rel) for rel in idx._file_mtimes]
+        else:
+            files = idx._walk_files()  # [(abs, rel)]，ignore/上限都在权威实现里
         if not files:
             return ""
         importance = dict(getattr(idx, "_file_importance", {}) or {})
@@ -174,6 +182,9 @@ def build_repo_map(project_dir, config=None, max_chars=_DEFAULT_MAX_CHARS):
             return (importance.get(item[1], 0.0), item[1])
         ranked = sorted(files, key=_rank, reverse=True)
 
+        # 时间预算只管符号循环：前置成本（索引加载/兜底 walk）不该挤占
+        # 骨架本身的额度。实测 top60 符号抽取只要 ~12ms（2 万文件仓库）。
+        t0 = time.monotonic()
         lines = []
         used = 0
         for fp, rel in ranked[:_MAX_FILES_IN_MAP]:
@@ -190,6 +201,13 @@ def build_repo_map(project_dir, config=None, max_chars=_DEFAULT_MAX_CHARS):
             lines.append(line)
             used += len(line) + 1
         if not lines:
+            # 静默降级必须留痕（项目铁律）：输出为空且前置成本异常高时打日志，
+            # 否则"骨架没了"永远查不到原因。
+            setup_cost = time.monotonic() - setup_t0
+            if setup_cost > _TIME_BUDGET_S:
+                print("[repomap] 骨架输出为空：前置成本 %.1fs 已超预算 %.1fs"
+                      "（索引加载/兜底 walk 过重），请检查索引状态"
+                      % (setup_cost, _TIME_BUDGET_S), flush=True)
             return ""
         return ("【代码库骨架（repo map，按重要度排序；改前先看这里定方向，"
                 "细节用 Grep/Read）】\n" + "\n".join(lines))
