@@ -27,6 +27,7 @@ import agent.usage_store as usage_store
 import agent.providers as providers
 import agent.harness as harness
 import agent.runstate as runstate
+import agent.substate as substate
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -1519,7 +1520,7 @@ def chat_agent():
                 produced = agent_loop.run_agent(
                     new_user, history, project_dir, runtime, bemit, bperm, babort,
                     conv_id=conv["id"], plan_callback=bplan, balance_watch=balance_watch,
-                    produced_out=_produced_box)
+                    produced_out=_produced_box, turn_id=bg_turn_id)
             except Exception as e:
                 try:
                     friendly = agent_loop._friendly_error(e)
@@ -1804,7 +1805,7 @@ def chat_agent():
                                                emit, permission_callback, abort_check,
                                                conv_id=conv["id"], plan_callback=plan_callback,
                                                balance_watch=balance_watch,
-                                               inject_poll=inject_poll)
+                                               inject_poll=inject_poll, turn_id=turn_id)
         except Exception as e:
             # ★ 以前这里只抛一句原始异常（如 "PermissionError: [WinError 32]..."）
             #   就结束，用户根本看不懂、也不知道该怎么办——表现为"AI 突然停了啥也不说"。
@@ -2060,11 +2061,22 @@ def api_runs_resume(turn_id):
     rec = _find_interrupted_run(turn_id, cid)
     if not rec:
         return jsonify({"error": "找不到这条未完成的任务（可能已被清理或已恢复）"}), 404
+    # ★ 子任务断点并入续跑指令（2026-09-23）：主任务的 resume 只知道"做到哪"，
+    #   不知道"派出去的子任务各自做到哪"。没有这一段，续跑会把已跑 20 轮的
+    #   子任务从零重做。summarize_for_resume 只摆事实 + 给建议，不自动续跑，
+    #   与"由用户决定要不要继续"的哲学一致。
+    resume_text = runstate.build_resume_prompt(rec)
+    try:
+        _sub_sum = substate.summarize_for_resume(rec.get("conv_id", ""), str(turn_id))
+        if _sub_sum:
+            resume_text = resume_text + "\n" + _sub_sum
+    except Exception:
+        pass  # 子任务断点只是辅助信息，取不到不影响主任务续跑
     return jsonify({
         "ok": True,
         "conversation_id": rec.get("conv_id", ""),
         "turn_id": str(turn_id),
-        "resume_text": runstate.build_resume_prompt(rec),
+        "resume_text": resume_text,
         "run": rec,
     })
 
@@ -4475,6 +4487,24 @@ if __name__ == "__main__":
         runstate.prune()
     except Exception as _e:
         print("[runstate] 启动扫描失败（不影响服务）: %s" % _e)
+    # ── 子任务检查点同样处理：上一进程跑着的子 Agent 一律算被中断 ──
+    # 少了这步，主任务 resume 时看不到"上次派出去的子任务做到哪了"，
+    # 续跑就会把已跑 20 轮的子任务从零重做。
+    try:
+        _sub_orphans = substate.scan_interrupted(mark=True)
+        if _sub_orphans:
+            print("[substate] 上次有 %d 个子任务没跑完，已标记为 interrupted" % len(_sub_orphans))
+        substate.prune()
+    except Exception as _e:
+        print("[substate] 启动扫描失败（不影响服务）: %s" % _e)
+    # ── 对话历史启动备份（2026-09-23）：conversations/ 是唯一零冗余的核心数据 ──
+    # 后台线程执行，不阻塞启动；失败只打印（"没有备份"退回现状）。
+    try:
+        from agent import backup as _backup
+        _backup.startup_backup(DATA_DIR, keep=int(
+            (config.get("agent") or {}).get("backup_keep", 5) or 5))
+    except Exception as _e:
+        print("[backup] 启动备份初始化失败（不影响服务）: %s" % _e)
     host = config.get("server", {}).get("host", "127.0.0.1")
     port = int(config.get("server", {}).get("port", 8999))
     app.run(host=host, port=port, threaded=True, debug=False)

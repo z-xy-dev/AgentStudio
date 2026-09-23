@@ -1364,12 +1364,25 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                 except TypeError:
                     summary = compress_fn(old, prov_cfg, 4096, emit, abort_check)
                 if summary:
+                    # ★ 压缩后重读（与主压缩路径同等待遇，2026-09-23 补收口）：
+                    #   本级是"最容易丢信息也最不可逆"的一级，且长任务跑爆预算时
+                    #   它才是真正常触发的入口——只给启动前压缩配重读、漏掉这里，
+                    #   就是"同一机制的多个入口没过同一道闸"的老坑。
+                    try:
+                        _reread = session_state.build_reread_block(
+                            compress_project_dir, old)
+                    except Exception:
+                        _reread = ""
+                    if _reread and emit:
+                        emit({"type": "notice",
+                              "text": "📖 已自动重读压缩前最近编辑的文件，防压缩失忆"})
                     new_msgs = ([head] if head else []) + [
                         # 与主压缩路径同一句提醒：模型失忆后最容易做出与先前
                         # 不一致的修改，明确告知"先读再改"
                         {"role": "system", "content":
                             "[前序对话摘要]\n（注意：更早的对话已被压缩，细节你看不到了。"
-                            "若下一步动作依赖某文件的当前内容，**先读一遍再改**。）\n" + summary}
+                            "若下一步动作依赖某文件的当前内容，**先读一遍再改**。）\n"
+                            + (_reread + "\n\n" if _reread else "") + summary}
                     ] + body[-keep:]
                     messages[:] = new_msgs
                     now = _context_tokens(messages, overhead)

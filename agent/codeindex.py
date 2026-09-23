@@ -17,6 +17,7 @@ import math
 import time
 import json
 import pickle
+import threading
 from collections import defaultdict
 from .ignore import load_ignore
 
@@ -472,6 +473,12 @@ class CodeIndex:
         # Cache of file mtimes
         self._file_mtimes = {}
 
+        # ★ 构建锁（2026-09-23）：同一项目的 index 是进程内单例（get_index 缓存），
+        #   用户开多个会话窗口时，repo map / auto-context 会在各自线程同时触发
+        #   build() —— 没锁就是并发构建竞态（重复全量重建、半成品索引互相覆盖）。
+        #   实例级锁即可：同 key 拿到的是同一实例。
+        self._build_lock = threading.Lock()
+
         # Dependency graph: file_rel -> set of file_rel it imports/depends on
         self._file_deps = {}  # file -> set of files it imports
         self._file_reverse_deps = defaultdict(set)  # file -> set of files that import it
@@ -721,6 +728,10 @@ class CodeIndex:
           2) 只有少量文件变动 → 增量重建（只重索引变动的文件）；
           3) 变动过大 → 全量重建。
         """
+        with self._build_lock:
+            self._build_impl(force=force)
+
+    def _build_impl(self, force=False):
         if not force and self.is_index_fresh():
             if self.load_from_disk():
                 return
