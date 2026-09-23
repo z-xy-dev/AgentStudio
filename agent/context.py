@@ -372,6 +372,15 @@ def build_system_prompt(project_dir, config, inject_handoff=False):
     except Exception:
         agents_prompt = ""
 
+    # Repo map（长任务瓶颈#3，Aider 式骨架）：大库里给模型"结构感"，
+    # 减少盲搜定向的轮次。预算内输出（默认 ≈1k token），config
+    # agent.repo_map_enabled=false 可关；小项目/空项目自然返回空串（零影响）。
+    try:
+        from . import repomap
+        repo_map_prompt = repomap.build_repo_map(project_dir, config)
+    except Exception:
+        repo_map_prompt = ""  # 旁路逻辑：失败不阻断
+
     # Build skills section
     # 渐进式披露（Agent Skills 标准）：清单里只给 id / name / description，
     # 技能正文不占上下文 —— 模型判断相关时自己用 Skill 工具按需加载。
@@ -628,6 +637,8 @@ grep/sed/awk/find/ls/cat/head/tail/wc 等 Unix 命令都能用，不需要 Windo
 【项目结构概览】
 ══════════════════════════════════════════════
 {tree if tree else '（空目录）'}
+
+{repo_map_prompt}
 
 ══════════════════════════════════════════════
 【已注入的项目记忆（置于末尾：本区块随记忆/决策更新而变化，放在最后可避免污染上方固定提示的缓存前缀）】
