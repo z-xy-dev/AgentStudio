@@ -27,6 +27,49 @@ import json
 
 WHITELIST_FILE = os.path.join(".agentstudio", "fs_whitelist.json")
 
+# ── 永远不许读写的路径（沙箱规则，2026-09-22）──
+#   白名单（project_only / whitelist）解决的是"能进哪些目录"，这条解决的是
+#   "哪些文件即使在项目目录里也不该进模型上下文"。对照 Claude Code 的
+#   credential masking：核心是让 .env / 私钥这类文件的内容根本不进入对话，
+#   而不是"读到了再提醒模型别说出去"——后者靠自觉，不靠代码。
+#   命中后直接拒绝读取，并把"为什么拒绝"告诉模型（否则它会反复换路径重试）。
+#   可用环境变量 AGENTSTUDIO_FS_ALLOW_SENSITIVE=1 显式关掉（默认开启）。
+DENY_NAMES = {
+    ".env", ".env.local", ".env.production", ".env.development",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "credentials", "credentials.json", ".netrc", ".npmrc", ".pypirc",
+    "secrets.json", "secrets.yaml", "secrets.yml",
+    ".htpasswd", "shadow",
+}
+DENY_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".jks", ".keystore", ".ppk")
+DENY_DIRS = {".ssh", ".aws", ".gnupg", ".docker", ".kube"}
+
+
+def check_sensitive_path(path):
+    """检查路径是否属于"永不进上下文"的敏感文件。
+
+    返回 (blocked: bool, reason: str)。**只读判断，不做任何 IO**。
+    """
+    if os.environ.get("AGENTSTUDIO_FS_ALLOW_SENSITIVE") == "1":
+        return False, ""
+    try:
+        p = os.path.normpath(str(path or ""))
+        if not p:
+            return False, ""
+        name = os.path.basename(p).lower()
+        parts = [x.lower() for x in p.replace("\\", "/").split("/") if x]
+        if name in DENY_NAMES:
+            return True, f"「{name}」是密钥/凭据类文件，内容不允许进入 AI 上下文"
+        if name.endswith(DENY_SUFFIXES):
+            return True, f"「{name}」是私钥/证书类文件，内容不允许进入 AI 上下文"
+        for d in DENY_DIRS:
+            if d in parts[:-1] or d == name:
+                return True, f"路径位于敏感目录「{d}」内，内容不允许进入 AI 上下文"
+        return False, ""
+    except Exception:
+        # 判断本身出错时**放行**：宁可漏拦，也不能因为一个异常让所有读取失效
+        return False, ""
+
 
 def _config_path(project_dir):
     return os.path.join(project_dir, WHITELIST_FILE)
@@ -198,6 +241,16 @@ def resolve_path(path, project_dir, require_allowed=True):
         allowed, reason = is_path_allowed(resolved, project_dir)
         if not allowed:
             return None, f"访问被拒绝：{reason}。如需访问此路径，请在白名单配置中添加对应目录。"
+
+    # ── 敏感文件硬闸（在目录白名单【之后】判，两关都过才放行）──
+    #   放在这里是因为所有文件工具（Read/Write/Edit/MultiEdit/DeleteFile/
+    #   Glob/Grep）都汇聚到这一个函数。逐个工具去加拦截迟早会漏掉新增的那个，
+    #   而漏掉一次密钥就已经进了模型上下文 —— 能力边界必须收在收口处。
+    blocked, why = check_sensitive_path(resolved)
+    if blocked:
+        return None, (f"访问被拒绝：{why}。\n"
+                      f"这是硬性规则，换路径/换工具都读不到，请不要反复重试；"
+                      f"如果你确实需要里面的配置项，请让用户自己填到项目配置里。")
 
     return resolved, None
 

@@ -409,7 +409,10 @@ lt = CP.build_transcript(long_msgs, max_chars=5000)
 check("超长 transcript 被压到上限附近", len(lt) <= 6000, len(lt))
 check("★ 保留开头（初始目标）", "初始目标" in lt)
 check("★ 保留结尾（最新进展）", "最新进展" in lt)
-check("裁剪处有说明", "未纳入" in lt)
+# 断言"有裁剪标注"这件事本身，不绑死某一句措辞 ——
+# 措辞会随实现演进（"未纳入" → "已压缩"），绑死措辞会在无害改动后假红。
+check("裁剪处有说明（任一形式的标注）",
+      ("未纳入" in lt) or ("已压缩" in lt) or ("跳过" in lt) or ("已截断" in lt))
 
 # 上限参数真的生效
 check("max_chars 生效", len(CP.build_transcript(long_msgs, max_chars=2000)) <= 2600)

@@ -321,8 +321,8 @@ async function openSettings() {
     $('#setPermMode').value = (cfg.agent && cfg.agent.permission_mode) || 'ask';
     // 默认开；只有显式 false 才不勾
     $('#setAutoReview').checked = !(cfg.agent && cfg.agent.auto_code_review === false);
-    try { $('#setHooks').value = JSON.stringify(cfg.hooks || { post_edit: [], on_done: [] }, null, 2); }
-    catch (_) { $('#setHooks').value = '{\n  "post_edit": [],\n  "on_done": []\n}'; }
+    try { $('#setHooks').value = JSON.stringify(cfg.hooks || { pre_tool: [], post_edit: [], on_done: [] }, null, 2); }
+    catch (_) { $('#setHooks').value = '{\n  "pre_tool": [],\n  "post_edit": [],\n  "on_done": []\n}'; }
     try { $('#setAutomations').value = JSON.stringify(cfg.automations || [], null, 2); }
     catch (_) { $('#setAutomations').value = '[]'; }
     $('#setTabComplete').checked = (cfg.tab_complete ? cfg.tab_complete.enabled !== false : true);

@@ -35,7 +35,6 @@
     "confirm_destructive": true,
     "max_turns": 50,
     "max_tokens": 32768,
-
     "_comment_long_task": "长任务不中断模式（默认开启）：让 agent 像专业 agent 一样一气呵成跑完长任务。",
     "long_task_mode": true,
     "max_auto_continue": 12,
@@ -80,6 +79,7 @@
     "fim": "auto"
   },
   "hooks": {
+    "pre_tool": [],
     "post_edit": [],
     "on_done": []
   },
@@ -520,7 +520,7 @@
       "pricing": {
         "currency": "USD",
         "input": 0.83,
-        "output": 2.50,
+        "output": 2.5,
         "unit": 1000000
       },
       "console_url": "https://console.cloud.tencent.com/tokenhub/apikey",

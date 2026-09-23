@@ -3914,6 +3914,39 @@ body.panel-resizing iframe { pointer-events: none; }
 .token-bar-fill.token-warn { background: #f59e0b; }
 .token-bar-fill.token-danger { background: #ef4444; }
 
+/* 手动压缩按钮：贴在 token 条右侧，只在有溢出风险时才值得点 */
+.token-compact-btn {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  font-size: 11px;
+  line-height: 16px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.token-compact-btn:hover { color: var(--primary); border-color: var(--primary); }
+.token-compact-btn:disabled { opacity: .5; cursor: default; }
+
+.compact-preview {
+  font-size: 12px;
+  line-height: 1.7;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-subtle, transparent);
+  color: var(--text);
+  max-height: 220px;
+  overflow: auto;
+}
+.compact-preview code {
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 11px;
+  word-break: break-all;
+}
+
 /* ==================== 斜杠命令下拉框 ==================== */
 .slash-item {
   cursor: pointer;

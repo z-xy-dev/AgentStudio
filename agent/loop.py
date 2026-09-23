@@ -382,6 +382,125 @@ def _is_catastrophic(name, args):
     return False, ""
 
 
+def _tool_digest(name, args):
+    """把一次工具调用压成一行供用户审查（pre_tool 钩子与确认弹窗共用）。
+
+    只取"决定了这次调用实质"的字段，刻意不做通用 JSON dump：Write 的 content
+    可能是上万字符，塞进弹窗既没人看也拖慢渲染。
+    """
+    try:
+        a = args if isinstance(args, dict) else {}
+    except Exception:
+        a = {}
+    if name == "Bash":
+        return str(a.get("command") or "").strip()[:400]
+    if name in ("Edit", "Write", "MultiEdit"):
+        _p = a.get("path") or a.get("file") or ""
+        _extra = ""
+        if name == "Edit":
+            _old = str(a.get("old_string") or "")
+            _extra = "  ←「%s」" % _old.replace("\n", "⏎")[:60] if _old else ""
+        elif name == "Write":
+            _extra = "（写入 %d 字符）" % len(str(a.get("content") or ""))
+        elif name == "MultiEdit":
+            _extra = "（%d 处替换）" % len(a.get("edits") or [])
+        return f"{_p}{_extra}".strip()
+    if name == "DeleteFile":
+        _ps = a.get("paths") or ([a["path"]] if a.get("path") else [])
+        return "、".join(str(x) for x in _ps)[:400]
+    if name == "SubAgent":
+        return str(a.get("task") or "").replace("\n", " ")[:200]
+    if name == "Skill":
+        return str(a.get("name") or "")
+    for _k in ("query", "pattern", "test_cmd", "summary", "message"):
+        if a.get(_k):
+            return str(a[_k]).replace("\n", " ")[:200]
+    return ""
+
+
+def _tool_paths(name, args):
+    """取一次工具调用涉及的文件路径（供钩子做后缀/目录判断）。
+
+    为什么单独给这个（2026-09-22 实测踩到）：digest 是**给人看的一行摘要**，
+    Write 的 digest 形如 `NOTES.md（写入 5 字符）` —— 钩子作者写
+    `digest.endswith('.md')` 永远为假，钩子看起来生效了却从不拦截，
+    这种"静默不生效"最难排查。所以把结构化字段单独提供给钩子：
+    要判断路径就用 AGENTSTUDIO_TOOL_PATHS，不要解析 digest。
+    返回 JSON 数组（可能为空数组）。
+    """
+    try:
+        a = args if isinstance(args, dict) else {}
+    except Exception:
+        a = {}
+    out = []
+    for k in ("path", "file"):
+        v = a.get(k)
+        if v:
+            out.append(str(v))
+    for p in (a.get("paths") or []):
+        if p:
+            out.append(str(p))
+    try:
+        return json.dumps(out, ensure_ascii=False)
+    except Exception:
+        return "[]"
+
+
+def _run_pre_tool_hooks(hooks, name, args, project_dir):
+    """执行 pre_tool 钩子。返回 (verdict, out, hook_name)。
+
+    verdict 三态，**语义必须严格区分**（这是本项目的铁律：绝不能用真假值搪塞）：
+      ""    = 没有钩子表态，照常走后续权限判定
+      "allow" = 钩子明确放行 → 跳过后续确认（**但不越过 _is_catastrophic**）
+      "deny"  = 钩子明确拒绝 → 不执行，理由回给模型
+    钩子崩溃 / 超时 / 输出无法解析一律视为**不表态**，绝不能当成拒绝 ——
+    否则一个配置写错的钩子会让所有工具调用静默失效。
+    """
+    if not hooks:
+        return "", "", ""
+    import subprocess as _sp
+    for h in hooks:
+        if not isinstance(h, dict):
+            continue
+        cmd = h.get("run")
+        if not cmd:
+            continue
+        hname = h.get("name") or cmd
+        timeout = int(h.get("timeout", 10))
+        env = os.environ.copy()
+        env["AGENTSTUDIO_TOOL"] = str(name)
+        env["AGENTSTUDIO_TOOL_ARGS"] = json.dumps(args, ensure_ascii=False, default=str)[:4000]
+        env["AGENTSTUDIO_TOOL_DIGEST"] = _tool_digest(name, args)
+        # 结构化路径：让钩子能可靠地按后缀/目录过滤，不必解析 digest（见 _tool_paths）
+        env["AGENTSTUDIO_TOOL_PATHS"] = _tool_paths(name, args)
+        try:
+            r = _sp.run(cmd, shell=True, cwd=project_dir, capture_output=True,
+                        text=True, timeout=timeout, encoding="utf-8",
+                        errors="replace", env=env)
+            out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+            verdict = ""
+            for line in out.splitlines():
+                _l = line.strip().lower()
+                if _l in ("allow", "deny"):
+                    verdict = _l
+                elif _l.startswith("allow:"):
+                    verdict = "allow"
+                elif _l.startswith("deny:"):
+                    verdict = "deny"
+            _log(f"[hooks] pre_tool「{hname}」{name} → {verdict or '(不表态)'} "
+                 f"(exit={r.returncode})")
+            if verdict:
+                return verdict, out, hname
+        except _sp.TimeoutExpired:
+            _log(f"[hooks] pre_tool「{hname}」超时(>{timeout}s)，按不表态处理")
+            return "", f"[pre_tool 钩子「{hname}」超时，未表态，已忽略]", hname
+        except Exception as e:
+            # 钩子自身出错绝不能拦下工具调用，只记日志
+            _log(f"[hooks] pre_tool「{hname}」异常: {e}，按不表态处理")
+            return "", f"[pre_tool 钩子「{hname}」执行异常，未表态，已忽略]", hname
+    return "", "", ""
+
+
 def _needs_confirm(name, args, cat, perm_mode, always_confirm=True):
     """
     判断一次工具调用是否需要弹窗让用户确认。
@@ -966,7 +1085,7 @@ def _force_summary(messages, helper_cfg, max_tokens, mid, emit, abort_check):
 
 
 def _compress_history(old_messages, prov_cfg, max_tokens, emit, abort_check,
-                      project_dir="", conv_id=""):
+                      project_dir="", conv_id="", focus=""):
     """把较早的对话历史压缩成一份**信息完整**的摘要（调用 LLM）。
 
     ═══ 2026-09-23 重写：从"丢信息"到"保清单" ═══
@@ -1019,7 +1138,15 @@ def _compress_history(old_messages, prov_cfg, max_tokens, emit, abort_check,
         # （通用提示词只能写通常重要的，项目特有的信息类型得项目自己说）
         {"role": "system", "content": compaction.build_compact_system_prompt(project_dir)},
         {"role": "user", "content":
-            "以下是需要压缩的对话历史。请按系统提示的要求输出摘要。\n\n"
+            # focus 来自用户手动压缩时指定的关注点（对照 Claude Code 的
+            # `/compact Focus on X`）。自动压缩时为空，不影响原有行为。
+            # 它只加"还要重点保住什么"，**不取消**系统提示里的 6 类必留信息：
+            # 否则用户说"重点保留测试结果"就可能丢掉已改文件清单，反而更糟。
+            (("【用户本次特别要求保留的重点】%s\n"
+              "在上面 6 类必留信息全都保留的前提下，与上述重点相关的内容请写得更详细、"
+              "更具体（保留原始文件名、函数名、命令与报错原文）。\n\n" % str(focus)[:1000])
+             if str(focus or "").strip() else "")
+            + "以下是需要压缩的对话历史。请按系统提示的要求输出摘要。\n\n"
             "════════ 对话历史开始 ════════\n%s\n════════ 对话历史结束 ════════"
             % transcript_text},
     ]
@@ -2051,10 +2178,49 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     ent["allowed"] = False
                     continue
                 nm, ag, ct = ent["name"], ent["args"], ent["cat"]
+                # ── 用户定义的 pre_tool 钩子（2026-09-22）──
+                #   对照 Claude Code 的 PreToolUse：这是"在动作发生【之前】由用户
+                #   自己的脚本表态"的唯一卡点。放在这里（而非执行处）是刻意的——
+                #   它必须早于 checkpoint 备份与并发预取，否则钩子判 deny 时
+                #   文件已经进过备份队列、只读工具已经在并发线程里跑完了。
+                #   emit 面向用户：钩子拦了什么必须看得见，静默拦截是缺陷。
+                _verdict, _hook_out, _hook_name = _run_pre_tool_hooks(
+                    hooks_cfg.get("pre_tool"), nm, ag, project_dir
+                )
+                if _verdict:
+                    ent["hook_verdict"] = _verdict
+                    ent["hook_name"] = _hook_name
+                    ent["hook_out"] = _hook_out
+                    ent["hook_output"] = _hook_out   # deny 分支的说明用这个键
+                    ent["hook_digest"] = _tool_digest(nm, ag)
+                if _verdict == "deny":
+                    ent["allowed"] = False
+                    ent["deny_reason"] = (f"pre_tool 钩子「{_hook_name}」拒绝执行。"
+                                          f"钩子输出：{(_hook_out or '(无输出)')[:400]}")
+                    if emit:
+                        emit({"type": "notice", "text":
+                              f"🪝 pre_tool 钩子「{_hook_name}」拦下了 `{nm}`。"
+                              f"这类拦截来自你配置的规则，不是 AI 的判断。"})
+                    continue
                 need_confirm, confirm_reason, force_confirm = _needs_confirm(
                     nm, ag, ct, perm_mode,
                     always_confirm=bool(agent_cfg.get("confirm_destructive", True)),
                 )
+                # ── 最后一道闸：不可逆操作优先级最高 ──
+                #   ★ 顺序铁律（2026-09-22）：_is_catastrophic 必须在 pre_tool
+                #   "allow" 之前判。钩子能放行的是"要不要弹窗问你"，绝不能放行
+                #   "要不要格式化磁盘"。钩子写错一个 allow 就把删盘放过去了，
+                #   这种能力边界要靠代码保证，不能靠钩子作者自觉。
+                _catastrophic, _cat_why = _is_catastrophic(nm, ag)
+                if _catastrophic:
+                    need_confirm, confirm_reason, force_confirm = (
+                        True, f"高危操作：{_cat_why}", True)
+                elif _verdict == "allow":
+                    # 钩子明确放行：把 reason 换成钩子署名，便于前端显示"因钩子免确认"
+                    need_confirm, confirm_reason, force_confirm = False, "", False
+                    if emit and ct in ("write", "exec"):
+                        emit({"type": "notice", "text":
+                              f"🪝 pre_tool 钩子「{_hook_name}」放行了 `{nm}`，本步不再弹窗确认。"})
                 ent["allowed"] = True
                 if need_confirm:
                     if perm_mode == "unattended" and force_confirm:
@@ -2208,7 +2374,18 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     #   两张几乎一样的警告卡，还以为是两个问题。
                 elif not allowed:
                     _why = _prep[c["id"]].get("deny_reason")
-                    if _why:
+                    _hook_denied = _prep[c["id"]].get("hook_verdict") == "deny"
+                    if _hook_denied:
+                        # pre_tool 钩子拒绝：给模型的说明必须与"用户点了拒绝"区分开。
+                        # 说成"用户拒绝了"会让模型以为这只是暂时不同意、下轮再问一次；
+                        # 说成"安全策略"又会让它以为是自己操作太危险。两种都是误导。
+                        out = (f"[pre_tool 钩子拒绝] 项目配置的钩子「{_prep[c['id']].get('hook_name')}」"
+                               f"不允许执行 `{name}`（{_prep[c['id']].get('hook_digest') or ''}）。\n"
+                               f"钩子输出：{(_prep[c['id']].get('hook_output') or '')[:400] or '(无)'}\n"
+                               f"这是项目自动执行的规则，不是用户临时拒绝。请【换一种做法】"
+                               f"达成目标（例如改用别的工具/路径、或先向用户说明为什么必须这么做），"
+                               f"不要原样重复这次调用。")
+                    elif _why:
                         # 无人值守下的安全兜底：说清"为什么没执行"，并明确要求换方法，
                         # 否则模型会以为用户只是暂时拒绝，下一轮原样再试。
                         out = (f"[操作被安全策略拦截] 原因：{_why}。\n"

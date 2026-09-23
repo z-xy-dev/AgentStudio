@@ -296,6 +296,7 @@
       <div id="tokenCounter" class="token-counter" hidden>
         <span class="token-count-text">0 / 200K (0%)</span>
         <div class="token-bar"><div class="token-bar-fill" style="width:0%"></div></div>
+        <button id="btnCompact" class="token-compact-btn" title="压缩上下文：把较早的对话换成一份信息完整的摘要，腾出窗口继续长任务（压缩前的原文会完整归档，可回查）">压缩</button>
       </div>
       <!-- 斜杠命令菜单 -->
       <div id="slashDropdown" class="mention-dropdown" hidden>
@@ -895,9 +896,10 @@
       </section>
       <section class="cfg-section">
         <h3>生命周期 Hooks（可选）</h3>
-        <label>post_edit / on_done（JSON，每行一个 shell 命令）</label>
-        <textarea id="setHooks" rows="5" class="form-input" placeholder='{"post_edit":[],"on_done":[{"name":"测试","run":"pytest","timeout":60}]}'></textarea>
+        <label>pre_tool / post_edit / on_done（JSON）</label>
+        <textarea id="setHooks" rows="5" class="form-input" placeholder='{"pre_tool":[],"post_edit":[],"on_done":[{"name":"测试","run":"pytest","timeout":60}]}'></textarea>
         <p style="font-size:11px;color:var(--text-muted);margin:4px 0 0">post_edit 在每次文件写入后运行；on_done 在任务结束时运行。失败仅提示，不中断主流程。</p>
+        <p style="font-size:11px;color:var(--text-muted);margin:4px 0 0">pre_tool 在工具执行<b>前</b>运行，可以拦下操作：脚本输出 <code>deny</code> 即拒绝执行，输出 <code>allow</code> 即跳过弹窗确认。可用环境变量：<code>AGENTSTUDIO_TOOL</code>（工具名）、<code>AGENTSTUDIO_TOOL_PATHS</code>（涉及的文件路径，JSON 数组，<b>按后缀过滤请用这个</b>）、<code>AGENTSTUDIO_TOOL_ARGS</code>（完整参数 JSON）、<code>AGENTSTUDIO_TOOL_DIGEST</code>（仅供展示的一行摘要，不要用它做判断）。脚本崩溃或超时视为不表态，不会误拦。删除磁盘/格式化这类无回滚余地的操作<b>不受 allow 影响</b>，永远需要确认。</p>
       </section>
       <section class="cfg-section">
         <h3>自动化编排（Automations，可选）</h3>
@@ -927,6 +929,40 @@
     <div class="modal-foot">
       <button class="btn-ghost" data-close="dirModal">取消</button>
       <button id="btnDirSelect" class="btn-primary">选择此目录</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 手动压缩上下文 ============ -->
+<div id="compactModal" class="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head">
+      <span>压缩上下文</span>
+      <button class="modal-close" data-close="compactModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="compactPreview" class="compact-preview">正在统计…</div>
+      <label style="display:block;margin-top:12px;font-size:12px;color:var(--text-muted)">
+        必须重点保留的内容（可留空）
+      </label>
+      <textarea id="compactFocus" rows="3" class="form-input"
+        placeholder="例：接口签名、测试命令与报错原文、已改动的文件清单"></textarea>
+      <label style="display:block;margin-top:10px;font-size:12px;color:var(--text-muted)">
+        保留最后
+        <input id="compactKeepTail" type="number" value="12" min="2" max="200"
+               style="width:64px;display:inline-block;margin:0 4px" class="form-input">
+        条消息不压缩
+      </label>
+      <p style="font-size:11px;color:var(--text-muted);margin:8px 0 0">
+        较早的对话会被换成一份摘要。摘要里写着的就是 AI 还"记得"的，没写的它就不记得了 ——
+        所以摘要要求保留改动清单、命令与报错的原文、已定决策及理由。
+        压缩前的完整原文会自动归档到项目目录下，之后可以回查。
+      </p>
+      <p id="compactWarn" style="font-size:11px;color:var(--warn,#d97706);margin:8px 0 0"></p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn-ghost" data-close="compactModal">取消</button>
+      <button id="btnCompactRun" class="btn-primary">开始压缩</button>
     </div>
   </div>
 </div>
@@ -1412,6 +1448,7 @@
 <script src="/static/js/app.plan.js?v=20260919v1"></script>
 <script src="/static/js/app.conv.js?v=20260919v1"></script>
 <script src="/static/js/app.ui.js?v=20260919v1"></script>
+<script src="/static/js/app.compact.js?v=20260922v1"></script>
 <script src="/static/js/app.bootstrap.js?v=20260919v2"></script>
 <script src="/static/js/panels.js?v=20260916v58"></script>
 </body>
