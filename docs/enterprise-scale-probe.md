@@ -107,3 +107,20 @@
 - `_test_repomap.py` 19/19、codeindex scale/incr/capacity 21+18+39 全绿
 - 本轮涉及：`agent/codeindex.py`、`agent/repomap.py`、`agent/ignore.py`、
   `scripts/probe_enterprise_scale.py`
+
+## 七、语义检索落地（2026-09-24 追加）
+
+此前 `stats()` 里虽有 `BM25 + Vector(RRF) + PageRank` 的字样，但语义检索
+实际从未生效。本轮端到端打通并实测：
+
+| 项 | 结果 |
+|---|---|
+| 后端 | 智谱 embedding-3（helper 槽位自动探测），2048 维 |
+| 覆盖 | AgentStudio 仓库 2123/2123 chunks 全量覆盖，~73s，≈0.75 元 |
+| 中文查询 | **从"全空"到可用**（修复：无 token 查询走纯语义路径） |
+| 质量 | 6 个概念式查询 top1 全部语义命中，纯 BM25 同类查询全空 |
+| 延迟 | 1.2s → ~400ms（Session keep-alive）+ 查询向量 LRU（命中 ~107ms） |
+| 覆盖策略 | `embedding_max_chunks` = 向量库目标容量（默认 2 万），按 PageRank 重要度从全库未编码 chunk 补齐，每次 build 收敛；fresh 路径 `_backfill_vectors` 兜底；已满覆盖零 API 成本 |
+
+语义检索开关：`agent.semantic_search`（默认开）；无可用后端自动降级纯 BM25。
+

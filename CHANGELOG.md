@@ -7,6 +7,35 @@
 > 说明：界面标题栏显示的 `vYYYYMMDDvNN` 是前端构建戳（用于确认浏览器
 > 是否加载到最新前端），与本文件中的发布版本号是两套标识。
 
+## [2026-09-24-02] 语义检索正式落地：中文查询从全盲到可用、向量全覆盖收敛
+
+端到端实测（AgentStudio 自身仓库 2123 chunks 全量覆盖，智谱 embedding-3，
+2048 维，一次性成本 ≈0.75 元）：
+
+### ① 中文/自然语言查询从"全空"到可用（关键正确性修复）
+中文查询在 BM25 分词器里产不出 token，`search` 直接返回 `[]`——语义检索
+对此全盲且从未被发现。修复：无 token 查询走**纯语义路径**（整句编码 →
+余弦 top-k，`match_type='semantic'`）。6 个概念式查询评测 top1 全部命中
+（"压缩对话"→ routes_compact，"防重复操作"→ loop.py 的 churn 熔断，
+"工具输出挪走"→ tool_archive），纯 BM25 对同类查询全部空结果。
+
+### ② 向量覆盖策略：从"截断前 2000"到"预算 + 重要度收敛"
+`embedding_max_chunks` 语义改为**向量库目标容量**（默认 2 万，env
+`AGENTSTUDIO_EMB_MAX_CHUNKS` 可调）：本次新增 chunk 优先编码，剩余预算
+从全库未编码 chunk 按 PageRank 重要度降序补齐——每次 build 向全覆盖
+收敛，冷启动不必一次付全量 API 成本。向量编码挪到 PageRank 之后（补齐
+排序需要重要度）；fresh 短路路径补加 `_backfill_vectors`（否则刚开启
+语义检索的新鲜索引永远不编码）；已满覆盖时零 API 调用。编码数量与
+chars 留痕（花的是真金白银，不静默）。
+
+### ③ 查询延迟 1.2s → ~400ms
+RemoteBackend 改 `requests.Session` keep-alive（裸 post 每次重做 TLS
+握手是延迟大头）；查询向量 LRU 缓存（相同查询 ~107ms，不再打 API）。
+
+### 回归
+五套全绿：ledger_heal 10 + repomap 19 + codeindex scale/incr/capacity
+21+18+39。无 embedding 后端时全链路优雅降级纯 BM25（回归隐式覆盖）。
+
 ## [2026-09-24-01] 检索性能优化 + 账实核对自愈：100k 实测搜索 -82%、PageRank -98%
 
 插桩量化驱动（30 万 chunk 索引上逐相计时），全部有等价性/回归背书：

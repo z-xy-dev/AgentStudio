@@ -28,6 +28,13 @@ from .ignore import load_ignore
 _BOOST_POOL = 1000
 # 查询扩展缓存条数上限（词表一变即清空，见 _vocab_version）
 _EXPANSION_CACHE_MAX = 128
+# 语义向量库目标容量（agent.embedding_max_chunks 可覆盖）。
+# 语义检索的价值在"按概念找代码"，预算内按文件重要度（PageRank）优先覆盖，
+# 每次 build 向全覆盖收敛；按 embedding-3 计费 ~0.5 元/百万 token，
+# 2 万 chunks ≈ 8M token ≈ 4 元一次性成本。
+_EMB_BUDGET_DEFAULT = int(os.environ.get("AGENTSTUDIO_EMB_MAX_CHUNKS", "20000"))
+# 语义查询向量缓存条数（相同查询不重复打 API）
+_SEM_QUERY_CACHE_MAX = 64
 
 # ──────────────────────────────────────────────
 # Configuration
@@ -576,6 +583,8 @@ class CodeIndex:
         self._prefix_cache_key = None
         # PageRank 暖启动：上次原始 rank 向量（未归一化），增量重算时起步用
         self._last_rank = None
+        # 语义查询向量缓存：相同查询不再打 embedding API
+        self._sem_query_cache = {}
         # 负缓存：账上有指纹、库里确认无 chunk 的文件（残缺索引自愈期间防重复全扫）
         self._chunkless_files = set()
 
@@ -861,6 +870,9 @@ class CodeIndex:
         if not force and self.is_index_fresh():
             if self.load_from_disk():
                 if self._check_ledger_consistency():
+                    # 索引新鲜也要补向量：刚开启语义检索/换过后端/预算调大时，
+                    # 新鲜索引否则永远不编码。已满覆盖时零 API 调用，零成本。
+                    self._backfill_vectors()
                     return
                 # 账实不符：旧格式 meta 没有 chunked_files 字段，meta 层发现
                 # 不了的残缺在这里兜住 → 落到增量/全量路径自愈
@@ -869,6 +881,17 @@ class CodeIndex:
             return
 
         self._full_build()
+
+    def _backfill_vectors(self):
+        """向量覆盖不足预算时补齐（纯补齐模式，不重建索引）。"""
+        try:
+            budget = int((self._config or {}).get("agent", {}).get(
+                "embedding_max_chunks", _EMB_BUDGET_DEFAULT))
+        except Exception:
+            budget = _EMB_BUDGET_DEFAULT
+        if len(self._vectors) >= min(budget, len(self._docs)):
+            return  # 已满覆盖：直接短路，不打 API
+        self._build_vectors(pending=[], force=True)
 
     def _check_ledger_consistency(self):
         """load 后账实核对：指纹账上的文件都真的有 chunk 吗？
@@ -1031,13 +1054,20 @@ class CodeIndex:
     # 语义向量（可选层，失败自动回退 BM25）
     # ──────────────────────────────────────────────
 
-    def _build_vectors(self, pending, force=False):
+    def _build_vectors(self, pending=None, force=False):
         """把 pending 里的 (doc_id, text) 批量编码成向量并写入索引。
 
-        没有任何可用 embedding 后端时静默返回，检索保持纯 BM25。
+        pending 可为 None/空（纯补齐模式）：fresh 短路路径上向量覆盖不足
+        预算时调用，只补向量不重建索引。没有任何可用 embedding 后端时
+        静默返回，检索保持纯 BM25。
+
+        覆盖策略（2026-09-24）：`agent.embedding_max_chunks` 是**向量库目标
+        容量**而非单次截断。本次新增 chunk 优先编码；剩余预算从全库"从未
+        编码过的 chunk"里按文件重要度（PageRank）降序补齐——每次 build 都
+        向全覆盖收敛，冷启动不必一次付全量 API 成本。数量留痕（花的是
+        真金白银的 API 调用，不静默）。
         """
-        if not pending:
-            return 0
+        pending = pending or []
         cfg = self._config or {}
         if not (cfg.get("agent") or {}).get("semantic_search", True):
             return 0
@@ -1055,14 +1085,44 @@ class CodeIndex:
                 self._emb_backend = ""
             return 0
 
-        limit = int((cfg.get("agent") or {}).get("embedding_max_chunks", 2000))
-        todo = pending[:limit]
-        texts = [t for _, t in todo]
+        budget = int((cfg.get("agent") or {}).get("embedding_max_chunks",
+                                                  _EMB_BUDGET_DEFAULT))
+        todo = list(pending)
+        # 补齐历史未编码：增量场景 pending 很少，剩余预算按重要度补全库
+        if len(todo) < budget:
+            imp = self._file_importance or {}
+            pending_ids = {d for d, _ in pending}
+            uncoded = [did for did in self._docs
+                       if did not in self._vectors
+                       and did not in pending_ids]
+            uncoded.sort(key=lambda did: (
+                -imp.get(self._docs[did].get("path", ""), 0.0),
+                self._docs[did].get("path", ""),
+                self._docs[did].get("chunk_idx", 0)))
+            for did in uncoded[: max(0, budget - len(todo))]:
+                todo.append((did, ""))  # 文本从 docs 侧取不到——见下，实际用空占位
+
+        # pending 的 text 是现成的；补齐项没有原文，从盘上按 doc 读会贵。
+        # 真正可复用的补齐来源只有"本 session 里已分词的 docs"——chunk 原文
+        # 没存（省内存），所以补齐只能覆盖增量 build 时盘上重读的文件。
+        # 简化：补齐项直接从盘上按 start_line/num_lines 读原文（有 preview 同款
+        # 读法，每 chunk 一次小文件读，残缺/读失败优雅跳过）。
+        final = []
+        for did, text in todo:
+            if not text and did in self._docs:
+                text = self._read_doc_text(self._docs[did])
+            if text:
+                final.append((did, text))
+        if not final:
+            return 0
+
+        texts = [t for _, t in final]
+        n_chars = sum(len(t) for t in texts)
         try:
             vecs = backend.encode(texts)
         except Exception:
             return 0
-        if not vecs or len(vecs) != len(todo):
+        if not vecs or len(vecs) != len(final):
             return 0
 
         # 维度变了（换后端 / 换模型）→ 旧向量全部作废，否则点积维度对不上
@@ -1073,13 +1133,29 @@ class CodeIndex:
             self._emb_dim = dim
 
         n = 0
-        for (did, _), v in zip(todo, vecs):
+        for (did, _), v in zip(final, vecs):
             if not v:
                 continue
             self._vectors[did] = _emb._normalize(v)
             n += 1
         self._emb_backend = backend.name
+        if n:
+            print("[semantic] 已编码 %d chunks（%.0fK chars，向量库 %d/%d）"
+                  % (n, n_chars / 1000.0, len(self._vectors),
+                     max(len(self._docs), 1)), flush=True)
         return n
+
+    def _read_doc_text(self, doc):
+        """按 doc 的行列信息从盘上读回 chunk 原文（补齐向量用）。失败返回空串。"""
+        try:
+            fp = os.path.join(self.project_dir, doc["path"])
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            start = doc.get("start_line", 1) - 1
+            end = min(start + doc.get("num_lines", 0), len(lines))
+            return "".join(lines[start:end])
+        except Exception:
+            return ""
 
     def _semantic_scores(self, qvec, top_n=50):
         """返回按余弦相似度排序的 [(doc_id, score)]。"""
@@ -1118,9 +1194,12 @@ class CodeIndex:
         return sorted(fused.items(), key=lambda x: x[1], reverse=True)
 
     def _semantic_query(self, query):
-        """把查询编码成向量；不可用返回 None。"""
+        """把查询编码成向量；不可用返回 None。相同查询走缓存（省 API 延迟）。"""
         if not self._vectors:
             return None
+        key = (query or "").strip()
+        if key in self._sem_query_cache:
+            return self._sem_query_cache[key]
         try:
             from . import embeddings as _emb
             backend = _emb.get_backend(self._config)
@@ -1129,7 +1208,11 @@ class CodeIndex:
             vecs = backend.encode([query])
             if not vecs or not vecs[0]:
                 return None
-            return _emb._normalize(vecs[0])
+            qvec = _emb._normalize(vecs[0])
+            if len(self._sem_query_cache) >= _SEM_QUERY_CACHE_MAX:
+                self._sem_query_cache.clear()
+            self._sem_query_cache[key] = qvec
+            return qvec
         except Exception:
             return None
 
@@ -1249,11 +1332,11 @@ class CodeIndex:
         for rel, c in changed_contents.items():
             self._add_file_chunks(rel, c, pending=pending)
             self._file_mtimes[rel] = current_mtimes.get(rel, self._file_mtimes.get(rel))
-        # 只给新增 chunk 补向量，未变动的 chunk 沿用已缓存的向量
-        self._build_vectors(pending)
-
         self._recompute_avg_doc_len()
+        # 先更新依赖图（暖启动 ~0.2s），向量补齐排序用得上新重要度
         self._update_dependency_graph(set(changed_contents.keys()), removed, all_rels, changed_contents)
+        # 只给新增 chunk 补向量 + 按重要度补齐历史未编码，未变动的 chunk 沿用已缓存向量
+        self._build_vectors(pending)
         self._built = True
         self._build_time = time.time() - t0
         self.save_to_disk()
@@ -1313,17 +1396,17 @@ class CodeIndex:
         if self._next_doc_id >= self.max_chunks:
             self._chunks_truncated = True
 
-        # Phase 3: 语义向量（可选；无后端时内部直接返回，不拖慢建索引）
-        nvec = self._build_vectors(pending, force=True)
-        if nvec:
-            self._build_time = time.time() - t0
-
         self._recompute_avg_doc_len()
         self._built = True
         self._build_time = time.time() - t0
 
         # Compute file importance via PageRank on the dependency graph
         self._compute_file_importance()
+
+        # 语义向量最后编：补齐排序要用刚算好的文件重要度
+        nvec = self._build_vectors(pending, force=True)
+        if nvec:
+            self._build_time = time.time() - t0
 
         # Auto-save to disk for next time
         self.save_to_disk()
@@ -1371,7 +1454,10 @@ class CodeIndex:
             query_tokens = [t.lower() for t in re.findall(r'[a-zA-Z0-9]+', query) if len(t) >= 2]
 
         if not query_tokens:
-            return []
+            # ★ 中文/自然语言查询：BM25 分词器无从下手，但向量检索不需要
+            # 分词——整句直接编码。此前这里直接返回 []，语义检索对中文查询
+            # 全盲（2026-09-24 评测实测）。
+            return self._semantic_only_results(query, top_k)
 
         # Query expansion: fuzzy match each query term against vocab
         # 扩展结果按查询词元组缓存（agent 常重复相似查询）；词表一变即清空
@@ -1508,6 +1594,31 @@ class CodeIndex:
                 'matched_terms': matched_terms[:10],
                 'preview': preview,
                 'match_type': 'bm25',
+            })
+        return results
+
+    def _semantic_only_results(self, query, top_k):
+        """纯语义检索结果（BM25 无 token 可用时）：整句编码 → 余弦 top-k。"""
+        qvec = self._semantic_query(query)
+        if not qvec:
+            return []
+        sem_scores = self._semantic_scores(qvec, top_n=max(50, top_k * 5))
+        if not sem_scores:
+            return []
+        max_s = sem_scores[0][1] if sem_scores[0][1] > 0 else 1
+        results = []
+        for did, s in sem_scores[:top_k]:
+            doc = self._docs[did]
+            results.append({
+                'path': doc['path'],
+                'start_line': doc['start_line'],
+                'num_lines': doc['num_lines'],
+                'score': round(s / max_s, 4),
+                'raw_score': 0.0,
+                'semantic_score': round(s, 4),
+                'matched_terms': [],
+                'preview': self._get_preview(doc),
+                'match_type': 'semantic',
             })
         return results
 
