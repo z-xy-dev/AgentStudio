@@ -17,6 +17,7 @@ from . import compaction
 from . import tool_archive
 from . import microcompact
 from . import churn_guard
+from . import session_state
 from .checkpoint import CheckpointManager
 from .diff_engine import StagingManager
 
@@ -959,20 +960,23 @@ def _messages_tokens(messages):
 _session_tokens_cache = {}
 
 
-def get_session_overhead(project_dir, config, tool_schemas=None):
+def get_session_overhead(project_dir, config, tool_schemas=None, inject_handoff=False):
     """估算"每次请求都要重发的固定开销"：system prompt + 工具 schema。
 
     这是 _context_tokens 与前端 /api/tokens/count 的共同口径来源。
+    inject_handoff: 新会话第一轮 system 里会多一块 handoff 注入，
+    这里传同样的标志，保证预算口径与模型实际看到的一致。
     任何异常都退化为 0——预算统计绝不能让主流程崩。
     """
     try:
-        key = (str(project_dir or ""), id(config), len(tool_schemas or ()))
+        key = (str(project_dir or ""), id(config), len(tool_schemas or ()), bool(inject_handoff))
         hit = _session_tokens_cache.get(key)
         if hit is not None:
             return hit
         total = 0
         try:
-            total += _est_tokens(context.build_system_prompt(project_dir, config))
+            total += _est_tokens(context.build_system_prompt(
+                project_dir, config, inject_handoff=inject_handoff))
         except Exception:
             pass
         if tool_schemas is None:
@@ -1760,7 +1764,7 @@ def _sanitize(messages, provider_is_vision):
 def _run_agent_inner(new_user, history, project_dir, config, emit,
                      permission_callback, abort_check=None, conv_id="", plan_callback=None,
                      trace=None, balance_watch=None, inject_poll=None,
-                     produced_out=None):
+                     produced_out=None, turn_id=""):
     """Run one conversation turn.
 
     new_user: {"content": str, "images": [{"type","data","name"}]}
@@ -2184,7 +2188,15 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     compact_cfg = m
                 break
 
-    system = {"role": "system", "content": context.build_system_prompt(project_dir, config)}
+    # ★ Handoff 交接注入（2026-09-23，对标 Claude Code 的 plan/memory 重注入）：
+    #   只有新会话第一轮（history 基本为空）才注入上一个会话的自动交接；
+    #   第 2 轮起交接内容已在对话上下文里，重复注入既费 token 又误导模型。
+    #   这个标志同时传给 get_session_overhead，保证"预算判据的 system 开销"
+    #   与"模型真正看到的 system"同口径（项目铁律：口径必须一致）。
+    _inject_handoff = len(history or []) <= 1
+    system = {"role": "system",
+              "content": context.build_system_prompt(project_dir, config,
+                                                     inject_handoff=_inject_handoff)}
     user_msg = _user_message(new_user.get("content", ""), new_user.get("images"))
 
     # ── Auto-Context: automatically retrieve relevant code from the codebase ──
@@ -2287,7 +2299,19 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                      "更早的细节你**看不到**了 —— 档案路径见摘要末尾。"
                      "继续工作前，如果接下来的动作依赖某个具体文件的当前内容或某个函数的现有实现，"
                      "**先读一遍再改**，不要凭印象动手。）\n")
-            hist = [{"role": "system", "content": _head + summary}] + recent
+            # ★ 压缩后重读（2026-09-23，对标 Claude Code 已验证机制）：
+            #   摘要管"叙事"，文件重读管"精确事实"。从被压缩掉的历史里提取最近
+            #   读/编辑过的文件，把当前内容重新注入 —— 压缩从纯有损变成两层补偿。
+            #   只取被压缩部分（old_msgs）：最近 keep_count 条模型仍完整可见，
+            #   重读它们是纯浪费。旁路逻辑，失败不阻断压缩主流程。
+            try:
+                _reread = session_state.build_reread_block(project_dir, old_msgs)
+            except Exception:
+                _reread = ""
+            if _reread:
+                emit({"type": "notice",
+                      "text": "📖 已自动重读压缩前最近编辑的文件，防压缩失忆（详见摘要上方注入内容）"})
+            hist = [{"role": "system", "content": _head + (_reread + "\n\n" if _reread else "") + summary}] + recent
             emit({"type": "notice", "text": f"（较早的 {len(old_msgs)} 条对话已自动压缩为摘要，保留最近 {keep_count} 条）"})
         else:
             hist = recent
@@ -2308,7 +2332,8 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     # 每次请求都要重发的固定开销（system prompt + 工具 schema）。
     # 预算判定与前端进度条都按"含这份开销"的口径算，否则新会话看起来才用
     # 30%，模型侧其实已经吃掉一大截，压缩永远来不及触发。
-    _overhead = get_session_overhead(project_dir, config, all_tool_schemas)
+    _overhead = get_session_overhead(project_dir, config, all_tool_schemas,
+                                     inject_handoff=_inject_handoff)
     _log(f"上下文固定开销（system prompt + {len(all_tool_schemas)} 个工具 schema）≈ {_overhead} token")
     _log(f"开始 agent 循环，max_turns={max_turns}, max_tokens={max_tokens}, 工具数量={len(all_tool_schemas)}")
 
@@ -2893,6 +2918,9 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     {
                         "project_dir": project_dir,
                         "config": config,
+                        "agent_cfg": agent_cfg,
+                        "conv_id": conv_id,
+                        "turn_id": turn_id,
                         "emit": emit,
                         "abort_check": abort_check,
                         "plan_callback": plan_callback,
@@ -2999,6 +3027,7 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                                 #   （过去 Read 内部硬编码 12000，把配置的 30000 顶回去）。
                                 "agent_cfg": agent_cfg,
                                 "conv_id": conv_id,
+                                "turn_id": turn_id,
                                 "emit": emit,
                                 "abort_check": abort_check,
                                 "tool_id": c["id"],
@@ -3381,7 +3410,7 @@ def _run_hooks(hooks, project_dir, emit, ctx):
 
 def run_agent(new_user, history, project_dir, config, emit,
               permission_callback, abort_check=None, conv_id="", plan_callback=None,
-              balance_watch=None, inject_poll=None, produced_out=None):
+              balance_watch=None, inject_poll=None, produced_out=None, turn_id=""):
     """Public entry — wraps the inner loop with a DSH-style run trace.
 
     This is the "Harness" in the DSH formula ``Agent = Model + Harness``:
@@ -3396,13 +3425,17 @@ def run_agent(new_user, history, project_dir, config, emit,
     run_id = uuid.uuid4().hex[:12]
     user_text = (new_user or {}).get("content", "")
     trace = harness.TraceRecorder(conv_id, config, user_text=user_text, run_id=run_id)
+    # handoff 落盘用的消息容器：优先复用 produced_out（异常时调用方仍拿得到的
+    # 那份），否则自己兜一份。异常分支里 produced 可能未绑定，必须提前备好。
+    _handoff_msgs = produced_out if produced_out is not None else []
     try:
         produced = _run_agent_inner(
             new_user, history, project_dir, config, emit,
             permission_callback, abort_check=abort_check, conv_id=conv_id,
             plan_callback=plan_callback, trace=trace, balance_watch=balance_watch,
-            inject_poll=inject_poll, produced_out=produced_out,
+            inject_poll=inject_poll, produced_out=produced_out, turn_id=turn_id,
         )
+        _handoff_msgs = produced
         if trace.status == "running":
             trace.set_status("done")
         return produced
@@ -3410,6 +3443,14 @@ def run_agent(new_user, history, project_dir, config, emit,
         trace.set_status("error")
         raise
     finally:
+        # ★ Handoff 自动交接（2026-09-23）：无论正常结束/中断/出错都写。
+        #   纯寒暄轮次（无工具调用且文本产出少）由 write_handoff 内部跳过，
+        #   不会用废话覆盖上一次有价值的交接。旁路逻辑，失败不影响本次运行。
+        try:
+            session_state.write_handoff(project_dir, user_text, _handoff_msgs,
+                                        status=trace.status)
+        except Exception:
+            pass
         try:
             trace.finish()
         except Exception:

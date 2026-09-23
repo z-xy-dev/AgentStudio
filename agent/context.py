@@ -297,7 +297,13 @@ Use the built-in Glob/Grep tools for searching instead of shell commands.
     return prompt
 
 
-def build_system_prompt(project_dir, config):
+def build_system_prompt(project_dir, config, inject_handoff=False):
+    """构建系统提示词。
+
+    inject_handoff: 仅新会话第一轮传 True —— 注入上一个会话的自动交接
+    （.agentstudio/handoff.md）。同一会话的第 2 轮起不注入（内容已在
+    对话上下文里，重复注入既费 token 又误导）。子 Agent 默认 False。
+    """
     today = datetime.date.today().isoformat()
 
     # Check if using a local model — use simplified prompt for better performance
@@ -435,6 +441,17 @@ def build_system_prompt(project_dir, config):
 模式：无限制（unrestricted）
 你可以访问系统任意路径的文件。请谨慎操作，特别是删除和修改系统文件。
 """
+
+    # Handoff 交接注入（对标 Claude Code 的 plan/memory 重注入）：
+    # 放在系统提示最末尾（记忆/决策之后）——它按"会话"变化，变化频率比记忆还低，
+    # 且只有第一轮存在，放在尾部对固定前缀缓存的影响最小。
+    handoff_prompt = ""
+    if inject_handoff:
+        try:
+            from . import session_state
+            handoff_prompt = session_state.build_handoff_prompt(project_dir)
+        except Exception:
+            handoff_prompt = ""  # 旁路逻辑：失败不阻断
 
     prompt = f"""你是一个专业的 AI 编程助手，工作在用户的项目目录中。你的能力对标 Cursor Agent 和 Cline。
 
@@ -618,5 +635,6 @@ grep/sed/awk/find/ls/cat/head/tail/wc 等 Unix 命令都能用，不需要 Windo
 
 {memory_prompt}
 {decisions_prompt}
+{handoff_prompt}
 """
     return prompt
