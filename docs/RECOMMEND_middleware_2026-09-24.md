@@ -41,7 +41,12 @@ embedding chunks > 100K ─┤ 引入 Qdrant（轻量向量库，不要 pgvector
 
 ## 三、三个中间件的 docker-compose 模板（**全部带 `_agentstudio` 后缀**防误删）
 
-`D:\localhost-DOCKER\agentstudio-stack\docker-compose.yml`：
+> **主人按需启用**：下面是参考模板，**不要直接落成实物**。当你决定启用时，
+> 在你自己选定的目录（如 `D:\localhost-DOCKER\agentstudio-stack\`）下新建
+> `docker-compose.yml`、把下面这段贴进去，再 `docker compose up -d`。
+> **默认不启动**，AgentStudio 继续用 JSON 文件存储，不受影响。
+
+`docker-compose.yml`（参考模板，主人按需启用时复制走）：
 
 ```yaml
 # 三个中间件全部独立容器、独立数据卷、端口标注
@@ -112,9 +117,13 @@ MYSQL_PWD=agentstudio_local_pwd
 RABBITMQ_PWD=guest_local_pwd
 ```
 
-**启动命令**：
+**启动命令**（在你自己的目录）：
 ```bash
-cd D:\localhost-DOCKER\agentstudio-stack
+# 1) 进你选定的工作目录（如 D:\localhost-DOCKER\agentstudio-stack\）
+cd <你的工作目录>
+# 2) 复制环境变量模板
+cp .env.example .env       # macOS/Linux；Windows 用 copy
+# 3) 启动（默认全部启动；不需要可以 up -d <service>）
 docker compose up -d
 # 验证：docker ps | grep _agentstudio
 # 关闭：docker compose down        ← 数据卷保留（重启恢复）

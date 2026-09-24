@@ -46,10 +46,9 @@ task_dag 83/83、handoff_v2 8/8、run_integrity 12/12、continue_anchor 15/15。
 
 `docs/RECOMMEND_middleware_2026-09-24.md` 含完整 compose 模板（**全部
 `_agentstudio` 后缀**：mysql_agentstudio / redis_agentstudio / rabbitmq_agentstudio，
-**避开系统端口 3306/6379/5672/15672 → 33060/63790/56720/15670**）。同时在
-`D:\localhost-DOCKER\agentstudio-stack\` 落了可直接用的 compose 目录（含
-README + .env.example + .gitignore），默认**不启动**——AgentStudio 用 JSON 文件
-存储，中间件宕了不感知、不受影响。
+**避开系统端口 3306/6379/5672/15672 → 33060/63790/56720/15670**）。**默认不
+启动**——AgentStudio 用 JSON 文件存储，中间件宕了不感知、不受影响。
+模板仅作参考，主人按需启用时复制到自己选定的目录即可。
 
 ### ④ README 文档导航 + 定位说明
 README 新增三段：
@@ -77,7 +76,6 @@ README 新增三段：
 - `tests/_test_index_progress.py`（85 行）
 - `tests/_test_prompt_cache.py`（169 行，8/8 passed）
 - `docs/env-vars-reference.md`（140 行）—— 环境变量速查表
-- `D:\localhost-DOCKER\agentstudio-stack\` —— 私有 docker compose 栈
 
 ### ⑧ 数据隔离
 本轮按主人指示把 `data/backups/ 154 MB` 挪到 `D:\AgentStudio-backups\`（用
