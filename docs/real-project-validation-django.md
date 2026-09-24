@@ -98,5 +98,29 @@ AgentStudio（unattended 模式，成本上限 ¥5）下发真实修改任务，
 
 ## 遗留事项（需要主人）
 
-- **智谱 embedding 余额耗尽（HTTP 429）**：30207 chunks 全量编码把资源包烧完。向量检索（纯中文语义查询）当前降级为 BM25；充值后下一次增量构建会自动补齐向量。或考虑换 embedding provider。
-- 建议给 embedding 余额加监控提醒（balance_watch 目前只盯 LLM 余额）。
+- ~~智谱 embedding 余额耗尽（HTTP 429）~~ → **已解决**：主人一句"千问不也有embedding吗"拍板，切到 DashScope `text-embedding-v3`（千问 key 现成，实测 10 条/批可用，v3 约 ¥0.5/百万 token），写入 config.json 的 `embedding` 槽位。建议给 embedding 余额加监控提醒（balance_watch 目前只盯 LLM 余额）——仍待做。
+
+---
+
+# 千问切换轮：embedding 批次弹性修复（2026-09-24 下午）
+
+## 背景实锤
+
+切 DashScope 后首次全量重建：30207 chunks 编码跑了 **862s（14.4 分钟）**，最后一批 `ReadTimeout` 让 `encode` **整体 return 空**——30207 块颗粒无收（log 内无一行 [semantic] 已编码；pkl 63MB 但零向量）。这是"单批失败拖垮整体"的真缺陷：前面 14 分钟的成果全作废，还可能反复白烧钱重编。
+
+## 修复（`agent/embeddings.py` + `agent/codeindex.py`）
+
+1. **单批失败重试 3 次**（`_BATCH_RETRIES=3`，指数退避 `_RETRY_BACKOFF=2`），read 超时 60→120s。
+2. **失败批只占位不拖垮**：重试仍失败的批次用空向量占位（`out.extend([[]] * len(batch))`），保留其余全部成果；下次增量构建会自动补齐这些块。
+3. **dim 取首个非空向量**（原来是取第一个，遇到占位空向量会算错维度）。
+4. 回归：`tests/_test_embedding_batch_resilience.py` 8/0；semantic/ledger/codeindex 全过。18 条实测 18/18 向量。
+
+## DashScope 适配细节（同轮修）
+
+- **批量上限 10**：实测 25/64 条 400、10 条可用 → `RemoteBackend` 支持 `batch_size`，DashScope 端点自动设 10。修复时曾漏改切片窗口（`texts[i:i+BATCH_SIZE]` 未跟 range 同步），实测抓出后统一为 `self.batch_size`。
+- **代理陷阱**：宿主 `HTTP(S)_PROXY` 曾让探测走本地代理失败 → `session.trust_env=False`（上一轮已修，本轮重建受益）。
+
+## 验证
+
+- 服务重启后用 `POST /api/codebase/search`（中文查询）触发全量重建，结果见 `D:\realtest\vec_rebuild3.log` / `vec_rebuild3_result.json`。
+- 相关提交：`7ba7234`（批次弹性）、`bfe5eff`（ignore .agentstudio）。
