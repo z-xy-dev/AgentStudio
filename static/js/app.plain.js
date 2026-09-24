@@ -263,12 +263,48 @@ function plainCommand(cmd) {
   try {
     const s = safeStr(cmd);
     if (!s.trim()) return null;
+    // ★ 纯等待命令优先识别（2026-09-25 实测）：
+    //   AI 会拿 `ping -n 200 127.0.0.1 >nul` 当 sleep 等后台日志，一次睡 3 分钟。
+    //   若不单独识别，它会被当成普通命令（"执行命令"），用户看到界面静止就以为死了。
+    //   翻译成"等待 N 秒后继续"，用户立刻明白是在等、且能估出还要多久。
+    const w = plainWaitIntent(s);
+    if (w) return w;
     for (const [re, label] of PLAIN_CMD_RULES) {
       if (re.test(s)) return label;
     }
     return null;
   } catch (e) {
     return null;
+  }
+}
+
+// 「用命令凑出来的 sleep」→ 人话等待意图。认不出返回 null，交给后面的规则。
+const PLAIN_WAIT_RULES = [
+  // ping -n N 是 Windows 下最常见的凑合睡眠（-n 次数 ≈ 秒数）
+  [/ping\s+-\w*\s*n\s+(\d+)/i, 1],
+  [/(?:^|[&|;\s])sleep\s+(\d+)/i, 1],
+  [/Start-Sleep\s+(?:-Seconds\s+|-s\s+)?(\d+)/i, 1],
+  [/(?:^|[&|;]\s*)timeout\s+(?:\/t\s+)?(\d+)/i, 1],
+];
+
+function plainWaitIntent(s) {
+  try {
+    for (const [re, scale] of PLAIN_WAIT_RULES) {
+      const m = safeStr(s).match(re);
+      if (!m) continue;
+      const n = parseInt(m[1], 10);
+      if (!isFinite(n) || n <= 0) continue;
+      const sec = n * scale;
+      const dur = sec >= 60
+        ? (Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒')
+        : (sec + ' 秒');
+      // 后面还接着别的命令（& / && / ;）→ 说明是"先等，再干别的"
+      const chained = /[&;|]{1,2}\s*\S/.test(safeStr(s).replace(re, ' '));
+      return chained ? ('等待 ' + dur + '后继续') : ('等待 ' + dur);
+    }
+    return null;
+  } catch (e) {
+    return null;   // 认不出就算了，绝不因此让界面出错
   }
 }
 
@@ -290,8 +326,11 @@ function plainToolAction(name, input) {
     }
     // 2) 命令类
     if (inp.command) {
-      const human = plainCommand(inp.command);
       const sub = safeStr(inp.command).replace(/\s+/g, ' ').trim();
+      // 等待类命令单独挑出来：图标用 ⏳（归到"🧪验证"阶段看着别扭）
+      const w = plainWaitIntent(inp.command);
+      if (w) return { text: w, sub, icon: '⏳' };
+      const human = plainCommand(inp.command);
       return { text: human ? human : '执行命令', sub };
     }
     // 3) 搜索/匹配类
@@ -323,7 +362,7 @@ function plainStatusLine(name, input) {
   try {
     const stage = plainStage(name);
     const act = plainToolAction(name, input);
-    const icon = stage ? stage.icon : '🔧';
+    const icon = (act && act.icon) || (stage ? stage.icon : '🔧');
     return `${icon} 正在${act.text}`;
   } catch (e) {
     return `🔧 ${'处理中'}…`;

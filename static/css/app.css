@@ -2519,6 +2519,16 @@ body.panel-resizing iframe { pointer-events: none; }
 }
 .tool-block.tool-subagent-running .tool-header { cursor: default; }
 .tool-block.tool-subagent-running .tool-header:hover { background: transparent; }
+/* ★ 跑中工具的"已执行时长"（2026-09-25）：秒数在走 = 没卡死 */
+.tool-block.tool-live .tool-header { cursor: default; }
+.run-elapsed {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+  padding-left: 8px;
+}
 .subagent-spinner {
   width: 11px; height: 11px; border-radius: 50%;
   border: 2px solid var(--border);

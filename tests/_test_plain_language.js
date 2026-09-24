@@ -13,6 +13,7 @@
 // 运行： node tests/_test_plain_language.js
 'use strict';
 const path = require('path');
+const fs = require('fs');
 
 const P = require(path.join(__dirname, '..', 'static', 'js', 'app.plain.js'));
 
@@ -136,8 +137,33 @@ out.push('\n[8] 阶段归类');
   ok('未知工具返回 null（不硬猜）', P.plainStage('ZzqqTool') === null);
 }
 
-// ── 9. 健壮性：任何异常输入都不能抛错/返回空 ──────────────────────────
-out.push('\n[9] 健壮性：异常输入退回原文，绝不空白或抛错');
+// ── 9. 等待类命令（2026-09-25 实测：AI 拿 ping 当 sleep，一次睡 3 分钟）──
+out.push('\n[9] 等待类命令 → 「等待 N 秒」');
+{
+  const w1 = P.plainToolAction('Bash', { command: 'ping -n 200 127.0.0.1 >nul' });
+  ok('ping -n 200 识别为等待', /等待/.test(w1.text), JSON.stringify(w1));
+  ok('等待时长算对（200 秒 = 3 分 20 秒）', /3 分 20 秒/.test(w1.text), JSON.stringify(w1));
+
+  // 真实日志里那条：ping 后面还接着别的命令 → "等待…后继续"
+  const w2 = P.plainToolAction('Bash', { command: 'ping -n 140 127.0.0.1 >nul & python -X utf8 -c y' });
+  ok('ping 后接命令 → 「后继续」', /后继续/.test(w2.text), JSON.stringify(w2));
+
+  ok('sleep 30 → 等待 30 秒', /等待 30 秒/.test((P.plainToolAction('Bash', { command: 'sleep 30' }) || {}).text || ''));
+  ok('Start-Sleep -Seconds 45 → 等待 45 秒',
+    /等待 45 秒/.test((P.plainToolAction('Bash', { command: 'Start-Sleep -Seconds 45' }) || {}).text || ''));
+
+  // 图标：等待不能归到「🧪验证」，必须是 ⏳
+  ok('等待图标是 ⏳（不是🧪）', w1.icon === '⏳', JSON.stringify(w1));
+  ok('状态行带 ⏳', /⏳/.test(P.plainStatusLine('Bash', { command: 'ping -n 150 127.0.0.1' })));
+
+  // 不能误伤正常命令
+  ok('正常命令不被误判为等待',
+    (P.plainToolAction('Bash', { command: 'python _run_all_tests.py' }) || {}).icon !== '⏳');
+  ok('等待命令仍保留真实命令（sub 不丢）', /ping/.test(w1.sub || ''), JSON.stringify(w1));
+}
+
+// ── 10. 健壮性：任何异常输入都不能抛错/返回空 ─────────────────────────
+out.push('\n[10] 健壮性：异常输入退回原文，绝不空白或抛错');
 {
   let threw = false;
   try {
@@ -159,6 +185,29 @@ out.push('\n[9] 健壮性：异常输入退回原文，绝不空白或抛错');
   ok('兜底仍有文案（不返回空串）', !!r && typeof r.text === 'string', JSON.stringify(r));
   const s = P.plainStatusLine(null, null);
   ok('状态行兜底非空', typeof s === 'string' && s.length > 0, JSON.stringify(s));
+}
+
+// ── 11. 跑中工具可见性（2026-09-25 主人"还是以为停了"）────────────────
+out.push('\n[11] 跑中工具必须看得见（源码级）');
+{
+  const ROOT = path.join(__dirname, '..');
+  const rd = (p) => { try { return fs.readFileSync(path.join(ROOT, p), 'utf8'); } catch (e) { return ''; } };
+  const ev = rd('static/js/app.events.js');
+  const css = rd('static/css/app.css');
+
+  ok('emitTool 不再只优待 SubAgent（普通跑中工具也渲染）',
+    /shouldShowRunningTool/.test(ev) && /renderRunningToolCard/.test(ev));
+  ok('定义了 renderRunningToolCard', /function renderRunningToolCard/.test(ev));
+  ok('工具开始执行时记录 _startTs', /_startTs/.test(ev));
+  ok('有每秒跳动的计时器', /function startRunningToolTicker/.test(ev) && /startRunningToolTicker\(\)/.test(ev));
+  ok('计时器用 renderActive 整行重建（updateActiveContent 只会重绘正文尾部，卡片出不来）',
+    /needRender[\s\S]{0,200}renderActive/.test(ev));
+  ok('没有跑中工具时计时器自停（不泄漏 interval）', /function stopRunningToolTicker/.test(ev));
+
+  // ★ 假修复防线：前端引用了 class 但 CSS 里没定义 → 转圈渲染成空白 = 看着改了其实没变
+  ok('CSS 定义了 .run-elapsed（秒数）', /\.run-elapsed\s*\{/.test(css));
+  ok('CSS 定义了 .subagent-spinner（转圈）', /\.subagent-spinner\s*\{/.test(css));
+  ok('CSS 定义了 .tool-live', /\.tool-live/.test(css));
 }
 
 console.log('人话翻译层（app.plain.js）—— 回归测试');

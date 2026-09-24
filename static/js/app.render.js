@@ -672,7 +672,9 @@ function renderTool(t, msg) {
     try { plain = plainToolAction(t.name, t.input); } catch (e) { plain = null; }
   }
   let stageIcon = '🔧';
-  if (typeof plainStage === 'function') {
+  if (plain && plain.icon) {
+    stageIcon = plain.icon;                    // 工具自带图标优先（如等待=⏳）
+  } else if (typeof plainStage === 'function') {
     try {
       const st = plainStage(t.name);
       if (st && st.icon) stageIcon = st.icon;

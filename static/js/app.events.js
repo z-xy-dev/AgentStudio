@@ -319,6 +319,14 @@ function handleEvent(ev) {
       let t = m.tools.find((x) => x.tool_id === tid) || null;
       if (!t) { t = { tool_id: tid, name: ev.name, input: ev.input, status: ev.status, output: '' }; m.tools.push(t); }
       else { t.status = ev.status; if (ev.output != null) t.output = ev.output; if (ev.input) t.input = ev.input; }
+      // ★ 记录开始时间 + 启动跑中可见性计时器（2026-09-25 主人"还是以为停了"）：
+      //   单条长命令（如 ping 睡 2.5 分钟等回归日志）执行期间，轮次不推进、
+      //   心跳不发、气泡静止 —— 用户无法区分"在跑"和"死了"。
+      //   现在超过 8 秒的工具会在气泡里显示转圈卡片 + 每秒跳动的已执行时长。
+      if (ev.status === 'running') {
+        if (!t._startTs) t._startTs = Date.now();
+        startRunningToolTicker();
+      }
       // 实时活动条目（带加载图标）
       let a = m.activities.find((x) => x.tool_id === tid) || null;
       if (!a) { a = { tool_id: tid, name: ev.name, input: ev.input || {}, status: ev.status, output: '' }; m.activities.push(a); }
@@ -951,9 +959,15 @@ function buildNarrationFlow(msg) {
     if (t.status !== 'running') {
       h += renderTool(t, msg);
     } else if (t.name === 'SubAgent') {
-      // ★ 子 Agent 跑中卡片（2026-09-24 主人反馈）：别的 running 工具不渲染（避免流式跳），
-      //   但 SubAgent 可能跑 12 分钟——必须显示"还在跑"，否则客户以为卡死。
+      // ★ 子 Agent 跑中卡片（2026-09-24 主人反馈）：可能跑十几分钟，必须显示"还在跑"
       h += renderRunningSubagentCard(t);
+    } else if (shouldShowRunningTool(t)) {
+      // ★ 普通工具跑过阈值也要显示（2026-09-25 主人反馈"还是以为停了"）：
+      //   实测 AI 用 `ping -n 150` 当睡眠等后台日志，一睡 2.5 分钟。
+      //   期间轮次不推进 → 后端心跳不发（12 轮才一次且只在轮次边界）→
+      //   气泡里这个工具又不渲染 → 用户看到的就是"彻底静止"，与死了无法区分。
+      //   所以超过 8 秒一律出转圈卡片 + 每秒跳动的已执行时长。
+      h += renderRunningToolCard(t);
     }
     // running 的工具卡片不渲染，但它已经打开的文件要显示
     h += renderFileChips(msg.files, t.tool_id, msg);
@@ -1774,6 +1788,83 @@ function renderRunningSubagentCard(t) {
     + '<span class="tool-summary">' + escapeHtml(short) + '</span></div>'
     + (act ? '<div class="subagent-action">' + act + '</div>' : '')
     + '</div>';
+}
+
+/* ── 跑中工具可见性（2026-09-25）─────────────────────────────────────────
+   长命令执行期间：轮次不推进 → 后端心跳不发（每 12 轮且只在轮次边界发）→
+   气泡静止。用户无法区分"在跑"和"死了"。
+   对策：跑过 8 秒的工具一律在气泡里出转圈卡片 + 每秒跳动的已执行时长。
+   秒数在走 = 没卡死，这是最低成本也最可信的证据。 */
+const RUNNING_TOOL_SHOW_AFTER_MS = 8000;
+
+function runningToolElapsedMs(t) {
+  if (!t || !t._startTs) return 0;
+  return Date.now() - t._startTs;
+}
+
+function shouldShowRunningTool(t) {
+  return !!t && t.status === 'running' && runningToolElapsedMs(t) >= RUNNING_TOOL_SHOW_AFTER_MS;
+}
+
+function renderRunningToolCard(t) {
+  // 人话优先，翻译失败退回"正在调用 X"（展示层绝不能因为翻译出错就空白）
+  let plain = null;
+  if (typeof plainToolAction === 'function') {
+    try { plain = plainToolAction(t.name, t.input); } catch (e) { plain = null; }
+  }
+  let stageIcon = '🔧';
+  if (plain && plain.icon) {
+    stageIcon = plain.icon;                    // 工具自带图标优先（如等待=⏳）
+  } else if (typeof plainStage === 'function') {
+    try {
+      const st = plainStage(t.name);
+      if (st && st.icon) stageIcon = st.icon;
+    } catch (e) { /* 保持 🔧 */ }
+  }
+  const titleText = (plain && plain.text) ? ('正在' + plain.text) : ('正在调用 ' + String(t.name || ''));
+  const subText = (plain && plain.sub) ? plain.sub : '';
+  const start = t._startTs || Date.now();
+  return '<div class="tool-block tool-running tool-live" data-tool-id="'
+    + escapeHtml(String(t.tool_id || '')) + '">'
+    + '<div class="tool-header"><span class="tool-status-icon">'
+    + '<span class="subagent-spinner"></span></span>'
+    + '<span class="tool-name">' + stageIcon + ' ' + escapeHtml(titleText) + '</span>'
+    + (subText ? '<span class="tool-summary">' + escapeHtml(subText) + '</span>' : '')
+    + '<span class="run-elapsed" data-start="' + start + '">'
+    + formatElapsed(Math.floor((Date.now() - start) / 1000)) + '</span>'
+    + '</div></div>';
+}
+
+// ★ 每秒跳一次：①新工具跨过阈值时整块重渲让卡片出现；②之后只改秒数文本（省开销）
+function startRunningToolTicker() {
+  if (state._runToolTimer) return;
+  const tick = () => {
+    let anyRunning = false;
+    let needRender = false;
+    const m = state.activeMsg;
+    for (const t of ((m && m.tools) || [])) {
+      if (!t || t.status !== 'running') continue;
+      anyRunning = true;
+      if (shouldShowRunningTool(t) && !t._shownRunning) { t._shownRunning = true; needRender = true; }
+    }
+    // 必须用 renderActive 整行重建（updateActiveContent 只重绘正文尾部，
+    // 不会重新生成工具卡片——用它卡片根本出不来）。只在跨过阈值那一次重建。
+    if (needRender && typeof renderActive === 'function') {
+      try { renderActive(); } catch (e) { /* ignore */ }
+    }
+    document.querySelectorAll('.run-elapsed').forEach((n) => {
+      const ts = Number(n.getAttribute('data-start') || 0);
+      if (!ts) return;
+      n.textContent = formatElapsed(Math.floor((Date.now() - ts) / 1000));
+    });
+    if (!anyRunning) stopRunningToolTicker();
+  };
+  tick();
+  state._runToolTimer = setInterval(tick, 1000);
+}
+
+function stopRunningToolTicker() {
+  if (state._runToolTimer) { clearInterval(state._runToolTimer); state._runToolTimer = null; }
 }
 
 function formatToolResult(ev) {
