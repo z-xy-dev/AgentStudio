@@ -190,6 +190,60 @@ def test_running_card_renders_action_line():
     print("  ✓ 跑中卡片含 spinner + 当前动作行")
 
 
+def test_e2e_subagent_action_really_emitted():
+    """端到端真跑一次 _subagent，确认 subagent_action 真的从 emit 出来。
+
+    静态扫描只能证明"源码里写了 emit"，证明不了"跑起来真会发"——
+    桩掉 LLM 与工具执行后真调一次，是最直接的链路验证。
+    """
+    import json as _json
+
+    sys.path.insert(0, ROOT)
+    try:
+        import agent.providers as prov
+        import agent.tools.subagent as sa
+        import agent.tools.registry as reg
+    except Exception as e:
+        raise AssertionError(f"无法导入 subagent 相关模块: {e}")
+
+    captured = []
+    n = {"i": 0}
+
+    def fake_chat(cfg, messages, tools=None, max_tokens=0, temperature=0):
+        n["i"] += 1
+        if n["i"] == 1:
+            yield {"type": "tool_calls", "calls": [
+                {"id": "c1", "function": {"name": "Bash",
+                 "arguments": _json.dumps({"command": "python _run_all_tests.py"})}}]}
+        else:
+            yield {"type": "text", "text": "全部通过"}
+        yield {"type": "done", "reason": "stop"}
+
+    old_chat, old_exec = prov.chat, reg.execute
+    try:
+        prov.chat = fake_chat
+        reg.execute = lambda name, args, ctx: ("OK-OUTPUT", None)
+        sa._subagent(".", "跑全量回归", config={}, emit=lambda ev: captured.append(ev))
+    finally:
+        prov.chat, reg.execute = old_chat, old_exec   # 必须还原，别污染同批其他测试
+
+    types = [e.get("type") for e in captured]
+    assert "subagent_start" in types, f"缺少 subagent_start，实际: {types}"
+    acts = [e for e in captured if e.get("type") == "subagent_action"]
+    assert acts, (
+        f"端到端跑完没有 subagent_action —— 用户依旧看不到子 Agent 在跑什么。实际事件: {types}"
+    )
+    a = acts[0]
+    assert a.get("name") == "Bash", f"工具名应为 Bash，实际 {a.get('name')!r}"
+    assert a.get("detail") == "python _run_all_tests.py", (
+        f"detail 应为命令本身，实际 {a.get('detail')!r}"
+    )
+    # 顺序：action 必须在 end 之前、start 之后
+    assert types.index("subagent_action") > types.index("subagent_start")
+    assert types.index("subagent_action") < types.index("subagent_end")
+    print(f"  ✓ 端到端事件序列: {' → '.join(types)}")
+
+
 if __name__ == "__main__":
     print("=== 子 Agent 长任务可见性测试（2026-09-24 主人'体验差到极致'反馈）===")
     test_subagent_action_emitted_before_execute()
@@ -200,4 +254,5 @@ if __name__ == "__main__":
     test_frontend_handles_subagent_action()
     test_status_prefers_current_action_over_task()
     test_running_card_renders_action_line()
-    print("\nALL PASS: 8/8")
+    test_e2e_subagent_action_really_emitted()
+    print("\nALL PASS: 9/9")
