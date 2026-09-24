@@ -748,7 +748,19 @@ let timelineItems = [];
 
 function addTimelineItem(item) {
   if (!item) return;
-  timelineItems.push({ ...item, time: Date.now() });
+  // ★ 人话化（2026-09-25 主人要求"全流程可视化"）：
+  //   时间线是用户回看"AI 一路做了什么"的地方，写 `MultiEdit`/`Grep` 这种
+  //   技术名对非技术用户等于天书。统一在**入口**翻译，3 个调用点自动受益，
+  //   不用逐个改（改调用点会漏，将来新增也会悄悄失效）。
+  //   技术细节仍留在 detail 里（`改「AI 聊天」` + 真实路径），两头都不丢。
+  const it = { ...item, time: Date.now() };
+  try {
+    if (!it.plainName && it.name && typeof plainToolAction === 'function') {
+      const p = plainToolAction(it.name, it.input || {});
+      if (p && p.text) it.plainName = p.text;
+    }
+  } catch (e) { /* 翻译失败保持原技术名，绝不影响时间线渲染 */ }
+  timelineItems.push(it);
   renderTimeline();
 }
 
@@ -777,7 +789,8 @@ function renderTimeline() {
       : item.status === 'running' ? 'tl-running'
       : item.status === 'done' ? 'tl-done'
       : item.status === 'denied' ? 'tl-denied' : '';
-    const name = item.type === 'checkpoint' ? 'Checkpoint' : item.name;
+    // 有人话翻译就优先显示（非技术用户看得懂），否则退回技术工具名
+    const name = item.type === 'checkpoint' ? 'Checkpoint' : (item.plainName || item.name);
     const detail = item.detail || item.label || '';
     const t = item.time ? new Date(item.time).toLocaleTimeString() : '';
     const restoreBtn = item.type === 'checkpoint' && item.checkpoint_id

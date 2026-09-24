@@ -663,6 +663,23 @@ function renderTool(t, msg) {
   const inputStr = t.input ? escapeHtml(fmtInput(t.input)).slice(0, 600) : '';
   const outputStr = (t.status === 'done' && t.output) ? escapeHtml(t.output).slice(0, 1200) : '';
   const summary = t.input ? truncate(fmtInput(t.input).replace(/\n/g, ' '), 50) : '';
+
+  // ★ 人话翻译（2026-09-25 主人要求：不懂技术的用户也要看得懂）
+  //   主文案 = 人话（"改「身份管理弹窗」"），真实路径/命令降为副行保留
+  //   —— 只翻成人话而抹掉技术细节是另一种信息丢失，技术用户需要能查证。
+  let plain = null;
+  if (typeof plainToolAction === 'function') {
+    try { plain = plainToolAction(t.name, t.input); } catch (e) { plain = null; }
+  }
+  let stageIcon = '🔧';
+  if (typeof plainStage === 'function') {
+    try {
+      const st = plainStage(t.name);
+      if (st && st.icon) stageIcon = st.icon;
+    } catch (e) { /* 保持 🔧 */ }
+  }
+  const titleText = (plain && plain.text) ? plain.text : String(t.name || '');
+  const subText = (plain && plain.sub) ? plain.sub : summary;
   // ★ 默认折叠：用户一般只看结果，工具的输入/输出细节想看再点开。
   //   展开状态记录在 msg._toolsExpanded（key 用稳定的 tool_id），流式重渲染不丢失。
   const key = String(t.tool_id || (t.name + '_' + (msg ? (msg.tools || []).indexOf(t) : 0)));
@@ -672,8 +689,8 @@ function renderTool(t, msg) {
   return `<div class="tool-block tool-${t.status || 'done'}${collapsedCls}" data-tool-id="${toolId}" data-tool-key="${escapeHtml(key)}" data-tool-ts="${escapeHtml(ts)}">
     <div class="tool-header" data-toggle="tool">
       <span class="tool-status-icon">${statusIcon}</span>
-      <span class="tool-name">🔧 ${escapeHtml(t.name)}</span>
-      ${summary ? '<span class="tool-summary">' + escapeHtml(summary) + '</span>' : ''}
+      <span class="tool-name">${stageIcon} ${escapeHtml(titleText)}</span>
+      ${subText ? '<span class="tool-summary">' + escapeHtml(subText) + '</span>' : ''}
       <span class="tool-chevron">▼</span>
     </div>
     <div class="tool-body">

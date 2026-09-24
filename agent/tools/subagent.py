@@ -430,10 +430,35 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     _sub_overhead = _est_messages_tokens([system_msg]) + 200  # 200 ≈ 工具 schema
     _sub_compacted = 0  # 已压缩次数，用于回告（静默压缩=缺陷）
 
+    # ══════════════════════════════════════════════════════════════
+    # ★ 时间预算（2026-09-25 主人要求）
+    #
+    # 背景：一个子 Agent 跑 `python _run_all_tests.py` 整整 12 分 23 秒，
+    #   期间主循环完全阻塞。可见性修好之后用户能看见"在跑什么"，
+    #   但"跑多久"仍然没有上限 —— 一个卡住的子任务能让主任务无限期挂起。
+    #
+    # 为什么是"带部分结果返回"而不是直接掐断：
+    #   直接抛异常/返回空 → 前面十几轮白干，主 Agent 只看到一句"[子 Agent 错误]"，
+    #   用户也不知道做到哪一步。这里把已完成的部分如实交回去，
+    #   由主 Agent 决定"继续执行"还是"告诉用户没跑完"。
+    #
+    # 默认 900s（15 分钟）：够跑完大多数测试套件，又能兜住真正失控的情况。
+    #   配 0 = 不限时（保持旧行为）。
+    # ══════════════════════════════════════════════════════════════
+    _time_budget_s = 900
+    try:
+        _time_budget_s = int(((config or {}).get("agent", {}) or {}).get(
+            "subagent_time_budget_s", 900) or 0)
+    except Exception:
+        _time_budget_s = 900
+    _sub_deadline = (time.time() + _time_budget_s) if _time_budget_s > 0 else None
+    _sub_timed_out = False
+
     # Mini agent loop
     turn = 0
     max_turns = mc["max_turns"]
     final_output = ""
+    _last_action = ""   # 供超时回告：说明"停在哪一步"
     _sub_status = substate.STATUS_DONE  # 收尾状态：done/aborted/error
 
     try:
@@ -441,6 +466,23 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
             if abort_check and abort_check():
                 final_output = "[子 Agent 被中断]"
                 _sub_status = substate.STATUS_ABORTED
+                break
+
+            # ── 时间预算：跑满就带"做到哪了"返回，绝不无限期阻塞主循环 ──
+            #   放在 turn 递增**之前**，这样报告里的轮数是真实完成的轮数。
+            if _sub_deadline and time.time() >= _sub_deadline:
+                _sub_timed_out = True
+                _sub_status = substate.STATUS_ABORTED
+                final_output = (
+                    f"（⏱️ 子任务跑满时间预算 {_time_budget_s}s，到此为止 —— "
+                    f"**不是失败，是没跑完**。已完成 {turn} 轮。\n"
+                    f"最后在做：{_last_action or '（未知）'}\n"
+                    f"请判断是否继续、换个做法，或如实告诉用户这部分没完成。）"
+                )
+                if emit:
+                    emit({"type": "notice",
+                          "text": f"⏱️ 小助手跑满时间预算（{_time_budget_s}s），"
+                                  f"已带部分结果返回（未完成）"})
                 break
 
             turn += 1
@@ -553,6 +595,10 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
                 # Add tool results
                 messages.extend(tool_results)
 
+                # 记录本轮动作，供超时回告"停在哪一步"
+                if last_tool_names:
+                    _last_action = ", ".join([n for n in last_tool_names if n])
+
                 # ★ 每轮边界更新子任务检查点（substate 内部 3 秒节流，非每轮写盘）
                 if _persist:
                     try:
@@ -641,9 +687,14 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
         emit({"type": "subagent_end", "turns": turn, "status": "completed" if turn < max_turns else "max_turns"})
 
     role_head = f" · 角色 {agent_def['name']}" if agent_def else ""
-    # Return formatted result
+    # ★ 超时必须让主 Agent 一眼看见"没跑完"，不能混在"完成"里 ——
+    #   否则主 Agent 会把一份残缺结论当完整结论用（静默失败是最坏的一种）。
+    if _sub_timed_out:
+        head_status = f"⚠️ 子任务**未完成**（跑满时间预算 {_time_budget_s}s）"
+    else:
+        head_status = "子任务完成"
     return (
-        f"[SubAgent] 子任务完成（{mc['label']}模式{role_head} · {turn}/{max_turns} 轮）{agent_note}\n\n"
+        f"[SubAgent] {head_status}（{mc['label']}模式{role_head} · {turn}/{max_turns} 轮）{agent_note}\n\n"
         f"📋 任务：{task[:80]}{'...' if len(task) > 80 else ''}\n\n"
         f"📝 结果：\n{final_output}{todo_note}{compact_note}"
     )

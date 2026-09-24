@@ -149,15 +149,20 @@ def test_css_has_subagent_spinner_and_action():
 def test_frontend_handles_subagent_action():
     """app.events.js 必须有 case 'subagent_action' 并更新 state._subagent.action。"""
     js = _read(APP_EVENTS_JS)
-    assert "case 'subagent_action':" in js, (
+    i = js.find("case 'subagent_action':")
+    assert i >= 0, (
         "前端未处理 subagent_action 事件 —— 后端发了也没人接，用户依旧看不见。"
     )
-    # 必须写进 state._subagent.action（后面状态栏/卡片都读它）
-    m = re.search(
-        r"case\s+'subagent_action':[\s\S]{0,600}?state\._subagent\.action\s*=",
-        js,
+    # ★ 按**分支边界**截取（到下一个 break;），不要用固定字符数窗口。
+    #   之前写 {0,600} 的正则，后来在该分支加了人话翻译块（注释+逻辑变长），
+    #   赋值语句落到窗口外 → 测试假红，而代码其实是对的。
+    #   "断言绑死字符数"是隐性债务，改注释/加逻辑都会误伤。
+    j = js.find("\n      break;", i)
+    block = js[i:(j if j > 0 else i + 3000)]
+    assert "state._subagent.action =" in block, (
+        "subagent_action 分支必须把内容写进 state._subagent.action"
+        "（后面状态栏/卡片都读它）。分支内容:\n" + block[:600]
     )
-    assert m, "subagent_action 分支必须把内容写进 state._subagent.action"
     print("  ✓ 前端接住 subagent_action 并写入 state._subagent.action")
 
 

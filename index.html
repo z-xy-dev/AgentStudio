@@ -1461,6 +1461,8 @@
 <!-- 前端已拆分为按依赖顺序加载的模块化 classic script（共享全局词法作用域，零构建）。
      改前端后必须升 ?v= 强制刷新；APP_VER 在 app.bootstrap.js 内同步。-->
 <script src="/static/js/app.core.js?v=20260919v1"></script>
+<!-- 人话翻译层：必须在 app.render.js / app.events.js 之前加载（它们调用 plainStatusLine 等） -->
+<script src="/static/js/app.plain.js?v=20260925v1"></script>
 <script src="/static/js/app.usage.js?v=20260919v1"></script>
 <script src="/static/js/app.idxmgr.js?v=20260924v1"></script>
 <script src="/static/js/app.editor.js?v=20260919v1"></script>

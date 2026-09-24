@@ -229,7 +229,20 @@ function handleEvent(ev) {
       if (state._subagent) {
         const nm = ev.name || '';
         const dt = (ev.detail || '').replace(/\s+/g, ' ').trim();
-        state._subagent.action = dt ? (nm + '：' + dt) : nm;
+        // ★ 人话化：后端给的 detail 是"技术摘要"（命令/路径/搜索词），
+        //   这里按工具名还原成 input 形状再交给翻译层，得到"跑测试"这种人话。
+        let act = dt ? (nm + '：' + dt) : nm;   // 翻译失败时的兜底（技术原文）
+        if (typeof plainToolAction === 'function') {
+          try {
+            const fakeInput = (nm === 'Bash') ? { command: dt }
+              : (nm === 'Grep' || nm === 'Glob') ? { pattern: dt }
+              : (nm === 'WebSearch' || nm === 'SearchCodebase') ? { query: dt }
+              : { path: dt };
+            const p = plainToolAction(nm, fakeInput);
+            if (p && p.text) act = p.text;
+          } catch (e) { /* 保留上面的技术原文兜底 */ }
+        }
+        state._subagent.action = act;
         if (ev.turn) state._subagent.turn = ev.turn;
         updateSubagentStatus();
         rerenderActiveSubagentCard();
@@ -259,6 +272,7 @@ function handleEvent(ev) {
         // 时间线
         addTimelineItem({
           name: ev.name,
+          input: ev.input || {},   // 供 addTimelineItem 做人话翻译
           status: 'running',
           tool_id: ev.tool_id,
           detail: formatToolDetail(ev),
@@ -1653,9 +1667,20 @@ function truncate(str, n) {
 }
 
 // 把工具调用事件翻译成人类可读的实时状态，让用户知道 AI 到底在干什么
+//
+// ★ 2026-09-25 主人要求：「让不懂技术的用户也知道 AI 在干什么」。
+//   原来的 `🔧 MultiEdit：app/client/src/pages/AIChat.tsx` 对非技术用户等于天书。
+//   现在优先走 app.plain.js 的人话翻译层（`✏️ 正在改「身份管理弹窗」`），
+//   翻译层缺失或抛错时退回原技术文案 —— **展示层绝不能因为翻译失败而空白**。
 function formatToolStatus(ev) {
   const name = ev.name || 'tool';
   const input = ev.input || {};
+  if (typeof plainStatusLine === 'function') {
+    try {
+      const line = plainStatusLine(name, input);
+      if (line) return line;
+    } catch (e) { /* fall through：翻译层异常不影响状态栏 */ }
+  }
   const base = `🔧 ${name}`;
   switch (name) {
     case 'Bash':
@@ -1720,13 +1745,12 @@ function updateSubagentStatus() {
   const sa = state._subagent;
   const elapsedSec = Math.floor((Date.now() - sa.startTs) / 1000);
   const turnPart = sa.max_turns ? ` · 第 ${sa.turn}/${sa.max_turns} 轮` : '';
-  // ★ 有"正在做什么"优先显示它——那是此刻真实的进展（如 Bash: python _run_all_tests.py），
+  // ★ 有"正在做什么"优先显示它——那是此刻真实的进展（如"跑测试"），
   //   比任务摘要有用得多；子 Agent 刚启动还没收到 action 时才退回任务摘要。
+  //   文案刻意不说"子 Agent"（技术黑话），说"小助手"。
   const what = sa.action ? truncate(sa.action, 70) : truncate(sa.task, 50);
-  setStatus(
-    `🧩 子 Agent 跑中：${what}${turnPart} · 已跑 ${formatElapsed(elapsedSec)}`,
-    'tool'
-  );
+  const head = sa.action ? `🧩 小助手正在${what}` : `🧩 小助手去办：${what}`;
+  setStatus(`${head}${turnPart} · 已跑 ${formatElapsed(elapsedSec)}`, 'tool');
 }
 
 // 收到新的 subagent_action 时重绘气泡，让卡片里的"当前动作"行跟着更新。
@@ -1746,7 +1770,7 @@ function renderRunningSubagentCard(t) {
     + escapeHtml(t.tool_id || '') + '">'
     + '<div class="tool-header"><span class="tool-status-icon">'
     + '<span class="subagent-spinner"></span></span>'
-    + '<span class="tool-name">🧩 子 Agent 跑中</span>'
+    + '<span class="tool-name">🧩 小助手工作中</span>'
     + '<span class="tool-summary">' + escapeHtml(short) + '</span></div>'
     + (act ? '<div class="subagent-action">' + act + '</div>' : '')
     + '</div>';
