@@ -120,6 +120,43 @@ def _truncate_sub_output(out, max_chars=SUB_TOOL_OUT_MAX):
             + out[-tail:])
 
 
+def _action_detail(name, args):
+    """从子 Agent 的工具参数里抽一句人能看懂的"在干什么"（仅供 UI 展示）。
+
+    ═══ 为什么必须补这个（2026-09-24 主人反馈"客户体验差到极致"）═══
+
+    子 Agent 内部的子工具事件是刻意不下发主 UI 的（下面 tool_ctx 里
+    emit=None）—— 一个子任务动辄几十次 Read/Grep，全量下发会把主界面刷爆。
+    但代价是：子 Agent 跑一个 12 分钟的 `python _run_all_tests.py` 期间，
+    前端除了"子 Agent 跑中"什么都看不到，用户分不清"在跑"还是"死了"。
+
+    这里只发**一条**轻量信号（工具名 + 一句话摘要，不带输出内容）：
+    足以让用户看见"正在执行 Bash: python _run_all_tests.py"，又不刷屏。
+
+    展示层绝不能拖垮工具执行 —— 任何异常一律返回空串。
+    """
+    try:
+        if not isinstance(args, dict):
+            return ""
+        if name == "Bash":
+            return str(args.get("command") or "")[:160]
+        if name in ("Read", "Write", "Edit", "MultiEdit", "DeleteFile", "CreateFile"):
+            return str(args.get("path") or args.get("file_path") or "")
+        if name == "Grep":
+            return str(args.get("pattern") or "")
+        if name == "Glob":
+            return str(args.get("pattern") or "")
+        if name == "SearchCodebase":
+            return str(args.get("query") or "")
+        if name == "WebSearch":
+            return str(args.get("query") or "")[:100]
+        if name == "SubAgent":
+            return str(args.get("task") or args.get("prompt") or "")[:100]
+    except Exception:
+        return ""
+    return ""
+
+
 def _compact_sub_messages(messages, budget, overhead):
     """按预算收缩子 Agent 的消息列表，返回本轮实际做的压缩动作数。
 
@@ -479,6 +516,14 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
                             "content": result,
                         })
                         continue
+
+                    # ★ 子 Agent "正在做什么"必须可见（2026-09-24 主人反馈）。
+                    #   放在闸门**之后**（被拒绝的工具不算"在做的事"）、execute
+                    #   **之前**（长命令要跑十几分钟，必须跑之前就先告诉用户）。
+                    if emit:
+                        emit({"type": "subagent_action", "turn": turn,
+                              "name": tc_name,
+                              "detail": _action_detail(tc_name, tc_args)})
 
                     result, _ = execute(tc_name, tc_args, tool_ctx)
 

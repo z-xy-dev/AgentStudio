@@ -201,6 +201,50 @@ function handleEvent(ev) {
         m._narrBreaks.push({ len: (m.content || '').length, tids: ev.tool_ids || [] });
       }
       break;
+    case 'subagent_start':
+      // ★ 子 Agent 启动：状态栏显示进度 + 任务摘要 + 启动 elapsed 计时器。
+      //   修主人 22:37 截图"做完一项就停了"——之前 SubAgent 跑 12 分钟没有任何信号,
+      //   现在每秒刷新"🧩 子 Agent 跑中: <task> · 第 N/M 轮 · 已跑 XmYs"。
+      if (ev.task) {
+        state._subagent = {
+          task: ev.task, mode: ev.mode || '', agent: ev.agent || '',
+          startTs: Date.now(), turn: 0, max_turns: 0, action: '',
+        };
+        startSubagentTimer();
+        updateSubagentStatus();
+      }
+      break;
+    case 'subagent_turn':
+      // 子 Agent 每轮边界：更新 turn 计数，elapsed 由定时器自动刷新
+      if (state._subagent) {
+        state._subagent.turn = ev.turn || 0;
+        state._subagent.max_turns = ev.max_turns || 0;
+        updateSubagentStatus();
+      }
+      break;
+    case 'subagent_action':
+      // ★ 子 Agent 内部"正在执行什么"（2026-09-24 主人反馈）：
+      //   一个跑 12 分钟的 bash 期间，只有这条信号能说明它没死、且在干什么。
+      //   没它用户只能盯着秒数猜——那跟卡死没区别。
+      if (state._subagent) {
+        const nm = ev.name || '';
+        const dt = (ev.detail || '').replace(/\s+/g, ' ').trim();
+        state._subagent.action = dt ? (nm + '：' + dt) : nm;
+        if (ev.turn) state._subagent.turn = ev.turn;
+        updateSubagentStatus();
+        rerenderActiveSubagentCard();
+      }
+      break;
+    case 'subagent_end':
+      // 子 Agent 完成/退出：清掉 timer，状态栏显示完成总结
+      if (state._subagent) {
+        stopSubagentTimer();
+        const turns = ev.turns || state._subagent.turn;
+        const totalSec = Math.floor((Date.now() - state._subagent.startTs) / 1000);
+        setStatus(`✅ 子 Agent 完成 · 共 ${turns} 轮 · 用时 ${formatElapsed(totalSec)}`, 'done');
+        state._subagent = null;
+      }
+      break;
     case 'tool': {
       if (ev.status === 'running') {
         // 新工具开始：清除之前的"工具完成"定时器
@@ -890,7 +934,13 @@ function buildNarrationFlow(msg) {
     const k = String((t && t.tool_id) || '');
     if (placed.has(k)) return;   // 同一个工具只出现一次
     placed.add(k);
-    if (t.status !== 'running') h += renderTool(t, msg);
+    if (t.status !== 'running') {
+      h += renderTool(t, msg);
+    } else if (t.name === 'SubAgent') {
+      // ★ 子 Agent 跑中卡片（2026-09-24 主人反馈）：别的 running 工具不渲染（避免流式跳），
+      //   但 SubAgent 可能跑 12 分钟——必须显示"还在跑"，否则客户以为卡死。
+      h += renderRunningSubagentCard(t);
+    }
     // running 的工具卡片不渲染，但它已经打开的文件要显示
     h += renderFileChips(msg.files, t.tool_id, msg);
   };
@@ -1624,6 +1674,9 @@ function formatToolStatus(ev) {
       return `🌐 联网搜索：${truncate(input.query, 60)}`;
     case 'ImageGen':
       return `🎨 生成图片：${truncate(input.prompt, 60)}`;
+    case 'SubAgent':
+      // 子 Agent 在 subagent_start 事件到达前会先到这里：给出初始状态文字
+      return `🧩 子 Agent 跑中：${truncate(input.task || input.prompt || '', 60)}`;
     default:
       return `${base}…`;
   }
@@ -1640,8 +1693,63 @@ function formatToolDetail(ev) {
     case 'Grep': return truncate(input.pattern, 50);
     case 'WebSearch': return truncate(input.query, 50);
     case 'ImageGen': return truncate(input.prompt, 50);
+    case 'SubAgent': return truncate(input.task || input.prompt || '', 50);
     default: return '';
   }
+}
+
+// ★ SubAgent 进度展示（2026-09-24 主人反馈）：子 Agent 跑多久都没信号 = 客户体验差到极致。
+//   计时器每秒刷新状态栏：<任务摘要> · 第 N/M 轮 · 已跑 XmYs。
+//   秒数在走 = AI 没卡死 = 客户不用猜"停了还是慢"。
+function formatElapsed(sec) {
+  if (sec < 60) return sec + 's';
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m + 'm' + (s < 10 ? '0' : '') + s + 's';
+}
+let _subagentTimerId = null;
+function startSubagentTimer() {
+  stopSubagentTimer();
+  _subagentTimerId = setInterval(updateSubagentStatus, 1000);
+}
+function stopSubagentTimer() {
+  if (_subagentTimerId) { clearInterval(_subagentTimerId); _subagentTimerId = null; }
+}
+function updateSubagentStatus() {
+  if (!state._subagent) return;
+  const sa = state._subagent;
+  const elapsedSec = Math.floor((Date.now() - sa.startTs) / 1000);
+  const turnPart = sa.max_turns ? ` · 第 ${sa.turn}/${sa.max_turns} 轮` : '';
+  // ★ 有"正在做什么"优先显示它——那是此刻真实的进展（如 Bash: python _run_all_tests.py），
+  //   比任务摘要有用得多；子 Agent 刚启动还没收到 action 时才退回任务摘要。
+  const what = sa.action ? truncate(sa.action, 70) : truncate(sa.task, 50);
+  setStatus(
+    `🧩 子 Agent 跑中：${what}${turnPart} · 已跑 ${formatElapsed(elapsedSec)}`,
+    'tool'
+  );
+}
+
+// 收到新的 subagent_action 时重绘气泡，让卡片里的"当前动作"行跟着更新。
+// updateActiveContent 只是标脏 + requestAnimationFrame 调度，频繁调用无副作用。
+function rerenderActiveSubagentCard() {
+  if (typeof updateActiveContent === 'function') updateActiveContent();
+}
+
+// ★ 子 Agent 跑中卡片（2026-09-24 主人反馈）：让 running 状态可见，避免 12 分钟"空白"假象。
+//   卡片显示任务摘要 + spinner + 当前动作行（动作是"此刻在跑什么"，最关键的一条）。
+function renderRunningSubagentCard(t) {
+  const task = (t.input && (t.input.task || t.input.prompt)) || '';
+  const short = truncate(task, 80);
+  const sa = state._subagent || {};
+  const act = sa.action ? escapeHtml(truncate(sa.action, 110)) : '';
+  return '<div class="tool-block tool-running tool-subagent-running" data-tool-id="'
+    + escapeHtml(t.tool_id || '') + '">'
+    + '<div class="tool-header"><span class="tool-status-icon">'
+    + '<span class="subagent-spinner"></span></span>'
+    + '<span class="tool-name">🧩 子 Agent 跑中</span>'
+    + '<span class="tool-summary">' + escapeHtml(short) + '</span></div>'
+    + (act ? '<div class="subagent-action">' + act + '</div>' : '')
+    + '</div>';
 }
 
 function formatToolResult(ev) {

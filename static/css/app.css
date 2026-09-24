@@ -2507,6 +2507,36 @@ body.panel-resizing iframe { pointer-events: none; }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* ===== 子 Agent 跑中卡片（2026-09-24 主人反馈）=====
+   子 Agent 在前台跑会阻塞主循环；它内部的子工具事件是刻意不下发主 UI 的
+   （subagent.py: emit=None，否则子工具的每次 Read/Bash 都会刷屏主界面）。
+   代价就是：一个跑 12 分钟的子任务期间前端"看起来死了"——
+   主人原话"客户体验差到极致"。所以这里必须把"还在跑"做成可见信号：
+   转圈 + 任务摘要 + 当前正在执行哪条命令。秒数在走 = 没卡死 = 客户不用猜。 */
+.tool-block.tool-running {
+  border-color: var(--accent);
+  opacity: 1;
+}
+.tool-block.tool-subagent-running .tool-header { cursor: default; }
+.tool-block.tool-subagent-running .tool-header:hover { background: transparent; }
+.subagent-spinner {
+  width: 11px; height: 11px; border-radius: 50%;
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  display: inline-block;
+  animation: spin .7s linear infinite;
+}
+/* 当前动作行：子 Agent 内部正在执行什么（命令/文件路径/搜索词） */
+.subagent-action {
+  padding: 0 10px 6px 28px;
+  font-size: 11px;
+  color: var(--muted);
+  font-family: "SFMono-Regular", Consolas, 'Microsoft YaHei', monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .activity-list.all-done { opacity: .7; }
 
 /* ===== 内嵌文件卡片：跟在打开它的那次工具调用后面 ===== */
