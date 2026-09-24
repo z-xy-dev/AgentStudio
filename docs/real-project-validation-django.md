@@ -129,3 +129,49 @@ AgentStudio（unattended 模式，成本上限 ¥5）下发真实修改任务，
   - 查询「中间件如何注册处理请求」→ #1 `tests/middleware/test_security.py`、#2 `tests/middleware/tests.py`、#4 `docs/topics/http/middleware.txt`、#5 `django/contrib/messages/middleware.py`，前八名全部 middleware 相关。
 - 日志实锤：`[semantic] 已编码 30207 chunks（27298K chars，向量库 30207/30207）`。
 - 相关提交：`7ba7234`（批次弹性）、`bfe5eff`（ignore .agentstudio）、`0315641`（本报告）。
+
+---
+
+# embedding 预算监控轮（2026-09-24 中午）
+
+## 需求与方案
+
+主人拍板给 embedding 加跨阈值提醒。先实测：`sk-ws-` key 对 DashScope 的
+`token-plan/balance`、`coding-plan/balance` 均 404——**余额远端查不到**。
+方案改为**本地用量台账**：编码响应自带 `usage.total_tokens`（真实计量），
+按单价估算当月成本，跨阈值提醒一次。
+
+## 实现（`agent/embedding_ledger.py` 新模块 + 三处接线）
+
+- 台账落 `data/embedding_usage.json`（按月桶，tmp+os.replace，损坏静默重建）；
+- 阈值 `embedding.cost_threshold_cny`（默认 0=关；本机配 10 元），单价
+  `price_cny_per_mtok`（显式配置 > 模型查表 v3=0.7 > 兜底 1.0）；
+- 提醒三通道：agent 循环每轮 notice（不打断任务）、搜索响应
+  `embedding_alert` 字段、`GET /api/embedding/usage` 查询 + `/reset` 重置；
+- 语义对齐 balance_watch：跨阈值提醒一次，同月不重复，月末滚动/reset 重武装；
+- 记账是旁路逻辑：台账写失败/损坏绝不打断编码（测试实锤）。
+- 测试 21/0（`tests/_test_embedding_usage_alert.py`）。
+
+## 顺带抓出的两个真 bug（都在烧真钱/拖时间）
+
+1. **账实核对永久误判**（`7ba7234` 之后引入的检查的反例）：Django 有 622 个
+   空 `__init__.py`——指纹了但天然无 chunk，旧判据把 `chunked_files(3597) <
+   指纹数(4219)` 一律当"意外残缺"→ **每次重启后首次检索都全量重建+全量重编码
+   （26 分钟 + ~¥9.5 API 费）**。修复：构建记录 `no_content_files`，三处核对
+   （is_index_fresh / _try_incremental / _check_ledger_consistency）共用
+   `_ledger_healthy` 权威判据；legacy 索引保守一回，存盘后走精确判据。
+   测试 10/0（`tests/_test_ledger_healthy.py`）。
+2. **供应商故障时的雪崩延迟**：DashScope 对本 key 返回 400 Access denied
+   （风控）后，每个查询都被"探测 3 次重试"拖 20 多秒。修复：连续 5 批全败
+   熔断本会话 + get_backend 负缓存（探测失败也记 key）。实测熔断后查询 0.0s
+   降级 BM25。
+
+## 部署状态
+
+- 修复后实测：重启后首次检索 29.4s（=340MB pickle 热加载，**不再重建**），
+  向量库 30012/1024/remote 满血，top1 精确命中；后续查询熔断秒回。
+- **遗留（外部）**：DashScope 当前对本 key 全面 400"Access denied, account
+  in good standing"——疑似突发大量编码请求触发风控。向量检索会在供应商
+  恢复后自动回来（进程重启即重试）；期间检索自动降级 BM25 不中断。
+  需要主人去阿里云百炼控制台确认账户状态。
+- 提交：`e43aff8`。
