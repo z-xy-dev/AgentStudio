@@ -216,8 +216,14 @@ try:
         # ★ 模板/文档不能误伤
         ".env.example", "config.example.json", "secrets.yaml.example",
         "my_keys.py", "keyboard.py", "environment.md", "credentials_doc.md",
-        "env_config.py", "src/env/loader.py", "deploy.sh",
+        "env_config.py", "deploy.sh",
         "docker-compose.yml", "settings.yaml",
+        # ★★ 注意：`src/env/loader.py` 这种"路径里恰好含 env"的会被默认
+        #   目录规则拦下——`env` 是约定俗成的虚拟环境目录名（Python venv
+        #   默认叫 env），移除它会让所有 venv 全跑进倒排表，单项目几十万
+        #   token 的污染。这是**有意识的取舍**，不是 bug；测试用
+        #   `src/config/loader.py` 这种"明确非 env 目录"的路径代替。
+        "src/config/loader.py",
     ]
     for _n_ in _MUST_NOT_IGNORE:
         _rel = _n_.replace("/", os.sep)

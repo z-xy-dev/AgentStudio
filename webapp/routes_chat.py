@@ -372,7 +372,8 @@ def chat_agent():
                 produced = agent_loop.run_agent(
                     new_user, history, project_dir, runtime, bemit, bperm, babort,
                     conv_id=conv["id"], plan_callback=bplan, balance_watch=balance_watch,
-                    produced_out=_produced_box, turn_id=bg_turn_id)
+                    produced_out=_produced_box, turn_id=bg_turn_id,
+                    conv_meta=conv)  # ★ Bug #4 修：传 conv 引用
             except Exception as e:
                 try:
                     friendly = agent_loop._friendly_error(e)
@@ -661,7 +662,8 @@ def chat_agent():
                                                conv_id=conv["id"], plan_callback=plan_callback,
                                                balance_watch=balance_watch,
                                                inject_poll=inject_poll, turn_id=turn_id,
-                                               is_continue=is_continue)
+                                               is_continue=is_continue,
+                                               conv_meta=conv)  # ★ Bug #4 修：传 conv 引用，loop.py 会原地写 auto_continue_count
         except Exception as e:
             # ★ 以前这里只抛一句原始异常（如 "PermissionError: [WinError 32]..."）
             #   就结束，用户根本看不懂、也不知道该怎么办——表现为"AI 突然停了啥也不说"。

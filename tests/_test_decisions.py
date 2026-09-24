@@ -218,7 +218,9 @@ ctx = open(os.path.join(ROOT, "agent", "context.py"), encoding="utf-8").read()
 check("系统提示注入决策", "{decisions_prompt}" in ctx)
 check("系统提示教了 decide", "action=decide" in ctx)
 check("系统提示要求先查再改", "list_decisions" in ctx)
-check("注入失败不影响主流程", "decisions_prompt = memory.build_decisions_prompt" in ctx)
+check("注入失败不影响主流程",
+      # 上下文构建时调 memory.build_decisions_prompt（直接调或经缓存包装都行）
+      ("memory.build_decisions_prompt" in ctx))
 
 memsrc = open(os.path.join(ROOT, "agent", "memory.py"), encoding="utf-8").read()
 check("决策落盘是原子写", "os.replace(tmp, path)" in memsrc)

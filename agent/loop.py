@@ -1908,7 +1908,7 @@ def _sanitize(messages, provider_is_vision):
 def _run_agent_inner(new_user, history, project_dir, config, emit,
                      permission_callback, abort_check=None, conv_id="", plan_callback=None,
                      trace=None, balance_watch=None, inject_poll=None,
-                     produced_out=None, turn_id="", is_continue=False):
+                     produced_out=None, turn_id="", is_continue=False, conv_meta=None):
     """Run one conversation turn.
 
     new_user: {"content": str, "images": [{"type","data","name"}]}
@@ -2064,7 +2064,14 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     long_task_mode = _cfg_bool(agent_cfg.get("long_task_mode"), True)
     max_auto_continue = int(agent_cfg.get("max_auto_continue", 12) or 12)
     max_turns_hard = int(agent_cfg.get("max_turns_hard", 300) or 300)
-    auto_continue_count = 0
+    # ★ 2026-09-24 完美项目修 Bug #4：auto_continue_count 从 conv 持久层读
+    #   跨 turn 累计。conv_meta 是 routes_chat 传入的 dict 引用（指向 conv），
+    #   本轮累加的最终值会原地写回 dict，调用方收尾前 save_conversation 落盘。
+    #   不传 conv_meta 走旧行为（每次 turn 重置）—— 保持向后兼容。
+    if conv_meta is not None:
+        auto_continue_count = int(conv_meta.get("auto_continue_count", 0) or 0)
+    else:
+        auto_continue_count = 0
 
     # ── 余额实时监控（回调由 server.py 注入）──
     # 签名 balance_watch(run_cost_cny) -> (stop: bool, message: str)
@@ -3535,6 +3542,9 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 if turn_finish_reason == "length":
                     if long_task_mode and auto_continue_count < max_auto_continue:
                         auto_continue_count += 1
+                        # ★ Bug #4 修：每轮累加的最终值要写回持久层，让下一轮接着累计
+                        if conv_meta is not None:
+                            conv_meta["auto_continue_count"] = auto_continue_count
                         _log(f"长任务模式：回答被截断，自动续写（{auto_continue_count}/{max_auto_continue}）")
                         emit({"type": "notice", "text":
                               f"✍️ 回答较长，已自动续写（{auto_continue_count}/{max_auto_continue}）…"})
@@ -3567,7 +3577,32 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                                          "如果内容其实已经写完，就直接给出收尾。）"
                                          + _todo_block})
                         continue
-                    emit({"type": "notice", "text": "⚠️ 回答已达到输出长度上限，内容可能被截断。你可以发送「继续」让 AI 接着说。"})
+                    # ★ 2026-09-24 完美项目修 Bug #4：超过 max_auto_continue 时
+                    #   不再让模型陷入"接着写同一个长文"的循环——明确告诉用户
+                    #   "任务过长建议新建会话"，并把所有当前 todo 状态告诉他。
+                    #   把当前计数写回持久层，跨 turn 累计。
+                    if conv_meta is not None:
+                        conv_meta["auto_continue_count"] = auto_continue_count
+                    _log(f"长任务模式：已超过 max_auto_continue={max_auto_continue}，停止自动续写")
+                    try:
+                        from .tools import task as _task_mod_for_cap
+                        _cap_todos = _task_mod_for_cap._TODO_STORE or []
+                        _cap_lines = []
+                        for _t in _cap_todos:
+                            _st = _t.get("status") or "pending"
+                            if _st in ("pending", "in_progress"):
+                                _cap_lines.append(f"- [ ] {( _t.get('content') or '').strip()[:80]}")
+                        _cap_block = "\n".join(_cap_lines) if _cap_lines else "-（无未完成任务）"
+                    except Exception:
+                        _cap_block = "-（无法读取任务列表）"
+                    emit({"type": "notice", "text":
+                          f"⚠️ 自动续写已达上限（{auto_continue_count}/{max_auto_continue}），"
+                          f"回答已暂停。建议：①新建会话分段处理；或②发「继续」手动接着写。\n"
+                          f"当前未完成任务：\n{_cap_block}"})
+                    emit({"type": "text", "text":
+                          f"\n\n[已自动续写 {auto_continue_count} 次，达上限后停止。"
+                          f"请发「继续」让 AI 接着写，或拆任务到新会话。]"})
+                    # 不再 continue，自然落到收尾
                 # ★ 模型返回文字≠任务全做完：不自动标记完成，而是提醒用户哪些没完成。
                 #   旧逻辑把 in_progress/pending 一律标 completed，导致回归测试还没跑完
                 #   就显示 ✓（2026-09-24 截图反馈）。现在保留真实状态，让用户自己判断。
@@ -3683,7 +3718,7 @@ def _run_hooks(hooks, project_dir, emit, ctx):
 def run_agent(new_user, history, project_dir, config, emit,
               permission_callback, abort_check=None, conv_id="", plan_callback=None,
               balance_watch=None, inject_poll=None, produced_out=None, turn_id="",
-              is_continue=False):
+              is_continue=False, conv_meta=None):
     """Public entry — wraps the inner loop with a DSH-style run trace.
 
     This is the "Harness" in the DSH formula ``Agent = Model + Harness``:
@@ -3694,6 +3729,11 @@ def run_agent(new_user, history, project_dir, config, emit,
     inject_poll: 见 _run_agent_inner 的说明（插话/追加对话，默认 None = 不支持）。
     produced_out: 可选共享容器（list）。传入后异常时调用方仍能拿到已产出的消息
                   （server 后台任务用：跑了几十轮的任务崩了不至于整段丢失）。
+
+    conv_meta: ★ 2026-09-24 完美项目修：可选 dict 引用。loop.py 会原地读写
+              ``auto_continue_count``，跨 turn 累计（修 Bug #4）。
+              调用方传 ``conv`` dict 进来即可，收尾前最后把它写盘。
+              不传就走旧行为（每次 turn 重置）。
     """
     run_id = uuid.uuid4().hex[:12]
     user_text = (new_user or {}).get("content", "")
@@ -3712,7 +3752,7 @@ def run_agent(new_user, history, project_dir, config, emit,
             permission_callback, abort_check=abort_check, conv_id=conv_id,
             plan_callback=plan_callback, trace=trace, balance_watch=balance_watch,
             inject_poll=inject_poll, produced_out=produced_out, turn_id=turn_id,
-            is_continue=is_continue,
+            is_continue=is_continue, conv_meta=conv_meta,
         )
         _handoff_msgs = produced
         if trace.status == "running":

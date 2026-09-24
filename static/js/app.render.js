@@ -1152,6 +1152,25 @@ async function sendMessage(text, images, opts) {
   const blk = checkBalanceBlock(activeModelId());
   if (blk) { showBalanceBlock(blk); return; }
 
+  // ★ 2026-09-24 完美项目修：双源不一致——sendMessage 新一轮 chat 启动时
+  //   从 messages 末尾派生 state.todos（单一权威来源 = messages，最后一条
+  //   assistant 的 _todos）。否则上一轮 chat 跑完后 state.todos 残留在内存，
+  //   本轮 chat 跑到一半/没 todo_update 时显示旧任务；现在 sendMessage 一进来
+  //   就同步刷新，杜绝这种"上一轮的待办一直挂着"的视觉残留。
+  //   ★ 插话模式（state.streaming=true 上方 return 过）不走这里——保留当前轮的 state.todos。
+  try {
+    let _lastTodoMsg = null;
+    for (let _i = state.messages.length - 1; _i >= 0; _i--) {
+      const _mm = state.messages[_i];
+      if (_mm.role === 'assistant' && Array.isArray(_mm._todos) && _mm._todos.length) {
+        _lastTodoMsg = _mm;
+        break;
+      }
+    }
+    state.todos = _lastTodoMsg ? _lastTodoMsg._todos.slice() : [];
+    if (typeof renderTodos === 'function') renderTodos();
+  } catch (e) { /* ignore：渲染异常不影响发送主流程 */ }
+
   // 流代数：本次 sendMessage 的唯一标识。
   // 如果 processNextQueued 启动了新的 sendMessage，_streamGen 会自增，
   // 旧 sendMessage 末尾的 finishStream 调用会被跳过，避免竞态条件。

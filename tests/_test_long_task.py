@@ -74,8 +74,13 @@ if __name__ == "__main__":
                      "max_auto_continue": 3, "max_turns_hard": 300, "max_cost_per_run": 0})
     n_auto = _count(ev, "notice")
     # 应有 3 条"已自动续写（k/3）"通知，且最终有 1 条手动继续提示
-    auto_continue = [e for e in ev if "已自动续写" in e.get("text", "")]
-    manual = [e for e in ev if "你可以发送「继续」" in e.get("text", "")]
+    # ★ 精确只数 notice（不要把文本事件里的"已自动续写 X 次"误算）—— 收尾
+    #   文本里也会包含这句，是给 LLM/用户读的最终总结，不属于"自动续写通知"。
+    auto_continue = [e for e in ev if e.get("type") == "notice"
+                     and "已自动续写（" in e.get("text", "")]
+    manual = [e for e in ev if e.get("type") == "notice"
+              and ("自动续写已达上限" in e.get("text", "")
+                   or "你可以发送「继续」" in e.get("text", ""))]
     ok &= check("场景1 自动续写恰好 3 次", len(auto_continue) == 3, f"got {len(auto_continue)}")
     ok &= check("场景1 超限后发手动继续提示", len(manual) == 1, f"got {len(manual)}")
     ok &= check("场景1 产生 done 事件", _count(ev, "done") >= 1)
@@ -84,8 +89,11 @@ if __name__ == "__main__":
     ev2, _ = _run(["length", "length"],
                   {"long_task_mode": False, "max_turns": 50, "max_tokens": 100,
                    "max_auto_continue": 3, "max_turns_hard": 300, "max_cost_per_run": 0})
-    auto2 = [e for e in ev2 if "已自动续写" in e.get("text", "")]
-    manual2 = [e for e in ev2 if "你可以发送「继续」" in e.get("text", "")]
+    auto2 = [e for e in ev2 if e.get("type") == "notice"
+             and "已自动续写（" in e.get("text", "")]
+    manual2 = [e for e in ev2 if e.get("type") == "notice"
+               and ("自动续写已达上限" in e.get("text", "")
+                    or "你可以发送「继续」" in e.get("text", ""))]
     ok &= check("场景2 关闭后不自动续写", len(auto2) == 0, f"got {len(auto2)}")
     ok &= check("场景2 关闭后发手动提示", len(manual2) == 1, f"got {len(manual2)}")
 
@@ -93,7 +101,8 @@ if __name__ == "__main__":
     ev3, _ = _run(["stop"],
                   {"long_task_mode": True, "max_turns": 50, "max_tokens": 100,
                    "max_auto_continue": 3, "max_turns_hard": 300, "max_cost_per_run": 0})
-    auto3 = [e for e in ev3 if "已自动续写" in e.get("text", "")]
+    auto3 = [e for e in ev3 if e.get("type") == "notice"
+             and "已自动续写（" in e.get("text", "")]
     ok &= check("场景3 正常无续写", len(auto3) == 0, f"got {len(auto3)}")
 
     print("RESULT:", "ALL PASS" if ok else "HAS FAIL")
