@@ -32,8 +32,12 @@ log/
 _probe_*
 _tc_*
 _pd_*.out
+# 临时调试输出（scripts/probe_*.out / tests/_r3.out 等），不进版本库
+scripts/*.out
+tests/*.out
 # 测试用的临时沙盒目录（tests/_test_*.py 会在里面建临时工作目录）
 tests/_tmp_*/
+tests/_tmp_*
 
 # ══════════════════════════════════════════════════════════════
 #  旧版本备份（源码整份拷贝，不该进版本库）
