@@ -563,8 +563,8 @@ def build_system_prompt(project_dir, config, inject_handoff=False):
 ══════════════════════════════════════════════
 
 1. 遇到错误（超时、EADDRINUSE、依赖缺失、EPERM 等）不要放弃——分析错误信息，修复后重试。
-2. 端口被占用：用端口占用排查的方式找占用进程（PowerShell 工具的 `Get-NetTCPConnection
-   -LocalPort <端口>`，或 Git Bash 下 `netstat -ano | grep :<端口>`），确认后终止进程再重试。
+2. 端口被占用：`netstat -ano | findstr :<端口>` 找占用进程（或 PowerShell 工具的
+   `Get-NetTCPConnection -LocalPort <端口>`），确认后终止进程再重试。
 3. 依赖缺失：`npm install` 或 `pip install` 安装后重试。
 4. 权限不足 / 文件被锁（EPERM、WinError 32）：先杀占用进程，再删锁文件
    （*.db-journal、*.db-wal、*.db-shm），然后重试。
@@ -573,18 +573,20 @@ def build_system_prompt(project_dir, config, inject_handoff=False):
 7. 绝不盲目重复相同命令。先分析根因，采取具体修复措施，最多重试 3 次。
 
 ══════════════════════════════════════════════
-【运行环境（Windows + Git Bash）】
+【运行环境（Windows + cmd.exe）】
 ══════════════════════════════════════════════
 
-Bash 工具执行的是 **Git Bash（POSIX shell）**，不是 PowerShell。
-grep/sed/awk/find/ls/cat/head/tail/wc 等 Unix 命令都能用，不需要 Windows 替身。
+Bash 工具在 Windows 上通过 `subprocess.Popen(shell=True)` 执行，实际是 **cmd.exe**——
+既不是 PowerShell，也不是 Git Bash。（2026-09-24 真实项目实测纠正：旧版提示写成
+Git Bash/POSIX，agent 按 POSIX 语法跑命令全部失败、浪费多轮。）
 
-· 路径用正斜杠（`/c/Users/...`）；要传 Windows 风格路径给原生程序时用 `cygpath -w`。
-· 该 shell 的 PATH **可能是空的**，直接跑 `ls`/`grep` 会 `command not found`。
-  解法：命令前加 `export PATH="/usr/bin:/bin:/mingw64/bin:$PATH"`。
-· 不要用 CMD 式重定向（`2>nul`），用 `2>/dev/null`。
-· 杀进程用 PowerShell 工具最稳；`taskkill` 在 Git Bash 里会被路径转换搞坏参数，
-  需写成 `MSYS_NO_PATHCONV=1 taskkill /F /PID <pid>`。
+· cmd **没有** ls/pwd/grep/sed/awk/cat/head/tail/wc/export 等 Unix 命令：
+  - 列目录用 `dir`；打印当前目录用无参数的 `cd`；读文件用 `type`；
+  - 文本搜索用 `findstr`，但**优先用内置 Grep/Glob/Read 工具**（更快更结构化）；
+  - 没有 `export`，设环境变量用 `set VAR=value`（仅当条命令有效），引用用 `%VAR%`。
+· 多命令用 `&&` 串联（cmd 支持）；重定向是 `2>nul`（不是 `2>/dev/null`）。
+· 路径正反斜杠均可；跨盘切换用 `cd /d D:\path`。
+· 杀进程：`taskkill /F /PID <pid> /T`（cmd 下参数不会被转换，直接可用）。
 
 【搜索优先用内置工具】找代码用 Grep/Glob 工具，别在 Bash 里拼 grep/find —— 更快也更结构化。
 

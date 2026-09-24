@@ -82,7 +82,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Bash",
-            "description": "运行 shell 命令（Git Bash / POSIX shell）：编译、测试、跑脚本、查文件等。长时间运行的命令（npm run dev / python server.py）设 background=true 后台跑。cwd 可指定工作目录（需在白名单内）。",
+            "description": "运行 shell 命令（Windows 上实际是 cmd.exe，不是 Git Bash/POSIX）：编译、测试、跑脚本、查文件等。长时间运行的命令（npm run dev / python server.py）设 background=true 后台跑。cwd 可指定工作目录（需在白名单内）。",
             "parameters": {
                 "type": "object",
                 "properties": {

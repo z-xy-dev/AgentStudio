@@ -2207,9 +2207,28 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     #   这个标志同时传给 get_session_overhead，保证"预算判据的 system 开销"
     #   与"模型真正看到的 system"同口径（项目铁律：口径必须一致）。
     _inject_handoff = len(history or []) <= 1
+    # 冷建索引进度提示（2026-09-24）：Django 7091 文件冷建 8.7 分钟，期间用户
+    # 只看到"任务下发中"，误以为卡死（真实用户反馈过"是不是卡了"）。
+    # get_stats() 在索引缺失时会同步触发构建——正好用一次调用实现"告知→构建→告知"。
+    _idx_was_missing = False
+    try:
+        from . import codeindex as _ci
+        _st = _ci.get_stats(project_dir, config=config)
+        _idx_was_missing = not bool(_st.get("built"))
+        if _idx_was_missing:
+            emit({"type": "notice",
+                  "text": "⏳ 首次在此项目运行：正在构建代码索引（大项目可能需要几分钟，"
+                          "期间没有其他输出属正常现象）…"})
+    except Exception:
+        _idx_was_missing = False
     system = {"role": "system",
               "content": context.build_system_prompt(project_dir, config,
                                                      inject_handoff=_inject_handoff)}
+    if _idx_was_missing:
+        try:
+            emit({"type": "notice", "text": "✅ 代码索引构建完成，继续任务。"})
+        except Exception:
+            pass
     user_msg = _user_message(new_user.get("content", ""), new_user.get("images"))
 
     # ── Auto-Context: automatically retrieve relevant code from the codebase ──
