@@ -120,7 +120,12 @@ AgentStudio（unattended 模式，成本上限 ¥5）下发真实修改任务，
 - **批量上限 10**：实测 25/64 条 400、10 条可用 → `RemoteBackend` 支持 `batch_size`，DashScope 端点自动设 10。修复时曾漏改切片窗口（`texts[i:i+BATCH_SIZE]` 未跟 range 同步），实测抓出后统一为 `self.batch_size`。
 - **代理陷阱**：宿主 `HTTP(S)_PROXY` 曾让探测走本地代理失败 → `session.trust_env=False`（上一轮已修，本轮重建受益）。
 
-## 验证
+## 验证（实测结果）
 
-- 服务重启后用 `POST /api/codebase/search`（中文查询）触发全量重建，结果见 `D:\realtest\vec_rebuild3.log` / `vec_rebuild3_result.json`。
-- 相关提交：`7ba7234`（批次弹性）、`bfe5eff`（ignore .agentstudio）。
+- 全量重建：**1575.6s（26.3 分钟）成功**，向量库 **30207/30207 满编**（pkl 63MB→340MB）；对比上一轮 862s 编完却因最后一批超时全量作废——多花的 12 分钟是 120s 超时 + 重试兜底的真实代价，换回"零成果作废"。
+- 热查询 **1.0s**（重建期间首个请求 1580s，属冷建；第二次查询即热）。
+- 中文语义质量（对照上轮"top1 全垃圾"）：
+  - 查询「版本五元组转字典」→ #3 `django/utils/version.py`（正是五元组转字典的实现文件），另有对应测试文件；
+  - 查询「中间件如何注册处理请求」→ #1 `tests/middleware/test_security.py`、#2 `tests/middleware/tests.py`、#4 `docs/topics/http/middleware.txt`、#5 `django/contrib/messages/middleware.py`，前八名全部 middleware 相关。
+- 日志实锤：`[semantic] 已编码 30207 chunks（27298K chars，向量库 30207/30207）`。
+- 相关提交：`7ba7234`（批次弹性）、`bfe5eff`（ignore .agentstudio）、`0315641`（本报告）。
