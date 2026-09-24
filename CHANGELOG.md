@@ -7,6 +7,82 @@
 > 说明：界面标题栏显示的 `vYYYYMMDDvNN` 是前端构建戳（用于确认浏览器
 > 是否加载到最新前端），与本文件中的发布版本号是两套标识。
 
+## [2026-09-24-03] 两轮全面审计：todo 持久化 + 全链路复审 + 中间件预备方案
+
+按主人"开发重大项目 / 0 bug / 中间件预备"要求落地。本版块包含两次独立
+审计 + 中间件决策 + README 文档导航 + 参数放宽。
+
+### ① 第一轮：TodoWrite 持久化 7 个 bug 全数修复（截图⑥）
+症状：任务未完成就停、手动继续后列表不更新、长短任务都异常。根因：
+TodoWrite 状态只活在内存 `_TODO_STORE`（`agent/tools/task.py:216`），
+刷新/继续/重开会话整个丢失；`server.py` 全文 grep `todo/TodoWrite/task_list`
+**零引用**——服务端根本不感知。
+
+修法沿用 notices 落盘范式（修过"说了但没留下"的同款 bug）：
+- `agent/tools/task.py` 加 `_LAST_TODO_SNAPSHOT`、`get_last_todo_snapshot`、
+  `inject_todo_snapshot_into_messages`（四个新函数）
+- `agent/loop.py` 入口从 history 复原 `_TODO_STORE`、turn==1 && is_continue
+  注入 todo 到 messages、auto-continue 指令附 todo 上下文
+- `agent/session_state.py` handoff 改读 live `_TODO_STORE`（不再从 messages 反推）
+- `webapp/routes_chat.py` 传 `is_continue` 参数
+- 前端 `app.conv.js` `loadConversation` 复原 `state.todos` + `_interrupted` 视觉
+
+新增 `tests/_test_todo_persistence.py` 8 项。回归全绿：todo_persistence 8/8、
+task_dag 83/83、handoff_v2 8/8、run_integrity 12/12、continue_anchor 15/15。
+
+### ② 第二轮：9 条链路全复审 + 端到端真跑
+在 `D:\audit_e2e_project\` 拉最小 Python 项目，用真 DeepSeek 模型跑：
+发消息 → 多轮 TodoWrite → continue → 刷新复原。**10/10 端到端断言通过**。
+
+9 条链路复审结果：
+- microcompact：todos 字段不被破坏 ✓（单测 + 微测）
+- subagent：清理路径齐全 ✓
+- runstate / observability / tool_archive / permission / SSE / 后台任务 / conv_id 路由：未发现新 bug
+- **fs_access 68 模块全扫：0 个敏感读漏**（`tests/_e2e_audit/_audit_fs.py`）
+
+### ③ 中间件预备方案（主人点名 mysql/redis/rabbitmq）
+**当前规模不需要任何中间件**（量化：20 个会话/31MB/扫描 50 文件 9.6ms）。
+给出触发决策树：会话 >1000 / chunks >100K / 多 worker / 并发 >50 才考虑。
+
+`docs/RECOMMEND_middleware_2026-09-24.md` 含完整 compose 模板（**全部
+`_agentstudio` 后缀**：mysql_agentstudio / redis_agentstudio / rabbitmq_agentstudio，
+**避开系统端口 3306/6379/5672/15672 → 33060/63790/56720/15670**）。同时在
+`D:\localhost-DOCKER\agentstudio-stack\` 落了可直接用的 compose 目录（含
+README + .env.example + .gitignore），默认**不启动**——AgentStudio 用 JSON 文件
+存储，中间件宕了不感知、不受影响。
+
+### ④ README 文档导航 + 定位说明
+README 新增三段：
+- 「定位说明」：明确本地单人、不做团队/部署/合规/分布式
+- 「文档导航」：审计报告/中间件方案/长期约定/MEMORY 全索引
+- 「已知问题与未偿还债」入口
+
+### ⑤ 性能参数放宽（按主人"参数往大配但有预算兜底"偏好）
+- `checkpoint.py` MAX_CHECKPOINTS 50 → 100
+- `tool_archive.py` MAX_TOTAL_BYTES 200MB → 500MB
+- `context.py` 加 `_dir_signature` + 模块级缓存（避免每轮重复 walk）
+- `codeindex.py` 加 `progress_cb`（冷建索引进度实时推送给前端）
+- `start.bat` 大项目环境变量默认放大（`AGENTSTUDIO_INDEX_MAX_FILES=100000` 等）
+
+### ⑥ 工程教训
+- **`git stash` 即使 abort / SIGTERM 也会触发 `.git` 失效**——MEMORY 已强化铁律与恢复流程（mv .git → init → 手工写 refs → `git checkout main` + `git reset HEAD`，**不要用 `git checkout -f origin/main -- .`**）
+- **跨盘 cp/mv 太大触发 SIGTERM**——分批搬关键目录
+- **`routes_chat.py` 读 `body["conversation_id"]`（不是 `conv_id`）**——e2e driver 记住，前端用的就是 conversation_id，生产链路不受影响
+
+### ⑦ 配套新测试与文档
+- `tests/_e2e_audit/_driver_e2e.py`（306 行）—— 端到端真模型 driver
+- `tests/_e2e_audit/_driver_compress.py`（128 行）—— 压缩链路 driver
+- `tests/_e2e_audit/_audit_fs.py`（58 行）—— fs 收口扫描
+- `tests/_test_bg_compactor.py`（216 行，11/11 passed）
+- `tests/_test_index_progress.py`（85 行）
+- `tests/_test_prompt_cache.py`（169 行，8/8 passed）
+- `docs/env-vars-reference.md`（140 行）—— 环境变量速查表
+- `D:\localhost-DOCKER\agentstudio-stack\` —— 私有 docker compose 栈
+
+### ⑧ 数据隔离
+本轮按主人指示把 `data/backups/ 154 MB` 挪到 `D:\AgentStudio-backups\`（用
+Move-Item，不走 rm -rf），data/ 不再被离线备份占用磁盘。
+
 ## [2026-09-24-02] 语义检索正式落地：中文查询从全盲到可用、向量全覆盖收敛
 
 端到端实测（AgentStudio 自身仓库 2123 chunks 全量覆盖，智谱 embedding-3，
