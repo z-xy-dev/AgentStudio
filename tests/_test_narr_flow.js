@@ -227,9 +227,12 @@ out.push('\n[H] 表格中途插工具：被切开的表格在渲染前拼回一�
   const html = buildNarrationFlow(msg);
   const flowCount = (html.match(/flow-text/g) || []).length;
   const iTool = html.indexOf('[tool:t1]');
-  const iTail = html.indexOf('msg-content');
+  // ★ 2026-09-24 修复：现在 buildNarrationFlow 中间段也带 msg-content 类（修表格
+  //   无边框 bug），所以 indexOf 找的是最早出现的位置（中间段，在工具前），
+  //   用 lastIndexOf 找**最末尾**的 msg-content 才是叙述流尾巴。
+  const iTail = html.lastIndexOf('msg-content');
   ok('H4 表格拼合后只剩 1 段叙述块（原来会被劈成 2 段）', flowCount === 1, 'count=' + flowCount);
-  ok('H5 工具卡片仍在拼合表格之后', iTool > 0 && iTail > iTool, `tool=${iTool} tail=${iTail}`);
+  ok('H5 叙述流尾段在拼合表格之后', iTool > 0 && iTail > iTool, `tool=${iTool} tail=${iTail}`);
 }
 
 // ==================== H2. 完整表格 + 新表格不误拼 ====================

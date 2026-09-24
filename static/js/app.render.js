@@ -33,7 +33,10 @@ function buildRow(msg) {
       bubble.appendChild(tag);
     }
     const content = document.createElement('div');
-    content.className = 'bubble-content';
+    // ★ 2026-09-24 修复：user 消息也走 renderMarkdown，里面的代码块 / 表格 /
+    //   列表 / 标题需要 .msg-content 这层祖先才能命中 CSS（之前只有 .bubble-content
+    //   时 .msg-content .md-* 一条都不生效，导致 user 消息的 markdown 元素全没样式）。
+    content.className = 'bubble-content msg-content';
     bubble.appendChild(content);
     content.innerHTML = renderMarkdown(msg.content || '') + renderImages(msg.images || msg._images || []);
     if (msg._ts) {

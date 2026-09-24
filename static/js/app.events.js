@@ -918,7 +918,7 @@ function buildNarrationFlow(msg) {
     // ③ 渲染：被吸收成空串的片段不再单独渲染
     for (let i = 0; i < breaks.length; i += 1) {
       const seg = segs[i];
-      if (seg.trim()) h += '<div class="flow-text">' + renderMarkdown(seg, msg) + '</div>';
+      if (seg.trim()) h += '<div class="flow-text msg-content">' + renderMarkdown(seg, msg) + '</div>';
       const tids = breaks[i].tids || [];
       for (let j = 0; j < tids.length; j += 1) {
         const t = byId.get(String(tids[j]));
