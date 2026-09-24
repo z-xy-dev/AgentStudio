@@ -2118,8 +2118,8 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                         break
             # ★ todo 落盘（与 notices 独立判定：有 todo 就挂，跟有没有 notice 无关）
             try:
-                from . import tools as _toolmod_for_stash
-                snap_getter = getattr(_toolmod_for_stash, "get_last_todo_snapshot", None)
+                from .tools import task as _task_mod_for_stash
+                snap_getter = getattr(_task_mod_for_stash, "get_last_todo_snapshot", None)
                 if snap_getter:
                     snap = snap_getter()
                     if snap and snap.get("todos"):
@@ -3549,8 +3549,8 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                         #   现象同源。把 todo 快照作为附件追加在续写指令里。
                         _todo_block = ""
                         try:
-                            from . import tools as _toolmod_for_auto_cont
-                            _bts = _toolmod_for_auto_cont._TODO_STORE or []
+                            from .tools import task as _task_mod_for_auto_cont
+                            _bts = _task_mod_for_auto_cont._TODO_STORE or []
                             if _bts:
                                 _lines = ["【当前任务列表（自动续写时一并带出）】"]
                                 for _t in _bts:
