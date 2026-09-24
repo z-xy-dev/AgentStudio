@@ -175,3 +175,52 @@ AgentStudio（unattended 模式，成本上限 ¥5）下发真实修改任务，
   恢复后自动回来（进程重启即重试）；期间检索自动降级 BM25 不中断。
   需要主人去阿里云百炼控制台确认账户状态。
 - 提交：`e43aff8`。
+
+---
+
+# 性能优化轮：三项 ROI 落地（2026-09-24 下午）
+
+## 先破案再动手：655ms 的真凶不是 BM25
+
+cProfile 实测（Django 30k chunks）：BM25 postings 驱动打分本体只要 **7ms**
+（上轮已优化）。带向量路径实测 **~770ms/查询且与查询内容无关**（拼错词同价）
+——常数开销，真凶是 `_semantic_scores` **每次查询把 N×1024 的 Python 浮点
+列表重新 np.asarray**（3 万 chunks = 3000 万次浮点装箱）。
+
+## ① 向量矩阵缓存（769ms → 11.5ms，67 倍）
+
+- `CodeIndex` 增加 `_vec_mat/_vec_mat_ids/_vec_version`，`_bump_vec_version()`
+  在全部 6 处 `_vectors` 变更点（load/全量/增量删除/编码写入/dim 变更清空/
+  无后端清空）失效缓存；首次查询付一次性打包成本，后续全走缓存。
+- 正确性抽查：英文 hybrid、中文纯语义 top 与优化前逐项一致。
+- 10 万文件级（300k chunks）的矩阵重建成本按比例放大 ~10 倍，此缓存就是
+  655ms 日用无感化的主修复。
+
+## ③ PageRank 局部重排（万节点图 97ms → 3ms，32 倍）
+
+- 数学依据：rank 影响沿反向边每轮传播一跳，t 轮迭代后 t 跳外文件 rank 不变。
+  增量构建传 `dirty=变动文件集`，受影响集 = dirty 沿 reverse_deps 的
+  ≤iterations 跳闭包；闭包外文件冻结暖启动值（恰为它们 t 轮后的值）。
+- 冷启动无冻结值 → 自动回退全图；`_update_dependency_graph` 传入
+  `dirty=changed|removed`，全量构建不受影响。
+- 测试 5/0（`tests/_test_pagerank_partial.py`）：top 排序一致、闭包外
+  rank 逐字冻结、新文件 dirty 安全、冷启动等价全图、漂移有界。
+
+## ② 多仓库索引管理面（企业级多 repo 并开的缺口）
+
+- `GET /api/codebase/repos`：枚举已知项目（默认项目 + 进程内索引缓存 +
+  最近 30 个会话的 project_dir），逐仓读 KB 级 meta 给出台账：文件数/
+  chunked/向量数/体积/构建时间/截断标记——**不反序列化大 pickle**；
+  meta 保存时补记 `vectors_count`/`emb_backend`。
+- `POST /api/codebase/repos/delete`：删单仓索引（`_trash` 可恢复）+ 清
+  进程内缓存，下次检索自动重建。不提供同步重建——重建可达半小时，
+  不该挂在 HTTP 请求里，删索引是唯一诚实的"强制重建"入口。
+- 前端：用量弹窗新增「🗂 索引管理」入口 → 独立弹窗（`app.idxmgr.js`，
+  模仿 usage modal 风格；删索引带 confirm；遮罩/ESC 关闭已接入）。
+
+## 回归与提交
+
+- 全部相关回归 131/0（scale 21 + incr 18 + capacity 39 + hub 9 + pagerank 5
+  + batch 8 + usage 21 + ledger 10）。
+- 服务已重启，`GET /api/codebase/repos` 实测列出 3 仓库（AgentStudio /
+  interview-assistant / Django 324.5MB·4219 文件）。

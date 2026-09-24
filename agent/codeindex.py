@@ -616,6 +616,20 @@ class CodeIndex:
         self._emb_dim = 0
         self._emb_backend = ""
 
+        # 向量矩阵缓存（2026-09-24 性能实测）：_semantic_scores 每查询把
+        # N×1024 的 Python 浮点列表重建 numpy 矩阵，3 万 chunks 实测 ~750ms/
+        # 查询——占搜索耗时的 99%（BM25 打分本体只要 7ms）。缓存打包矩阵，
+        # 用版本号失效：任何 _vectors 变更点 _bump_vec_version()。
+        self._vec_mat = None          # np.ndarray (n, dim) float32
+        self._vec_mat_ids = None      # 与矩阵行序一致的 doc_id 列表
+        self._vec_version = 0
+
+    def _bump_vec_version(self):
+        """_vectors 任何变更后调用：作废打包矩阵缓存。"""
+        self._vec_version += 1
+        self._vec_mat = None
+        self._vec_mat_ids = None
+
         # 预期无 chunk 的文件数（空文件/不可读/切不出块的文件——它们被记了
         # 指纹但天然没有 chunk，不是残缺）。2026-09-24 实测：Django 有 622 个
         # 这类文件（大量空 __init__.py），旧账实核对把"chunked_files < 指纹数"
@@ -855,7 +869,7 @@ class CodeIndex:
             for dep in deps:
                 self._file_reverse_deps[dep].add(rel)
 
-    def _compute_file_importance(self, damping=0.85, iterations=20):
+    def _compute_file_importance(self, damping=0.85, iterations=20, dirty=None):
         """Compute PageRank-style importance score for each file.
 
         Files that are imported by many other files get higher importance.
@@ -866,6 +880,13 @@ class CodeIndex:
         收敛速度不影响结果；稀疏图上 200/10 万文件增量 2-3 轮即收敛。
         收敛阈 1e-5：rank 最终会 min-max 归一化到 0-1，1e-5 的原始差在归一化
         后完全不可见，却能把轮数砍半以上。
+
+        局部重排（2026-09-24）：传 dirty=变动文件集合时，只迭代"受影响子图"
+        ——rank 的影响沿反向边每轮传播一跳，t 轮迭代后 t 跳外的文件 rank 不变，
+        所以受影响集 = dirty 沿 reverse_deps 的 ≤iterations 跳闭包。闭包外文件
+        rank 冻结为暖启动值（数学上就是它们 t 轮后的值）；闭包内的文件照常
+        迭代，src 在闭包外时用冻结 rank 计贡献。无暖启动（冷启动）时忽略
+        dirty 走全图——冻结值不存在，局部化无意义。
         """
         all_files = set(self._file_deps.keys()) | set(self._file_reverse_deps.keys())
         if not all_files:
@@ -878,21 +899,43 @@ class CodeIndex:
             rank = {f: warm.get(f, 1.0 / n) for f in all_files}
         else:
             rank = {f: 1.0 / n for f in all_files}
+            dirty = None  # 冷启动没有冻结值可用，回退全图
 
+        # 受影响子图：dirty 沿反向依赖的 ≤iterations 跳闭包
+        if dirty:
+            affected = set(dirty) & all_files
+            frontier = set(affected)
+            for _ in range(iterations):
+                nxt = set()
+                for f in frontier:
+                    nxt |= self._file_reverse_deps.get(f, set())
+                nxt -= affected
+                nxt &= all_files
+                if not nxt:
+                    break
+                affected |= nxt
+                frontier = nxt
+            if not affected:
+                return
+        else:
+            affected = all_files
+
+        rev = self._file_reverse_deps
+        deps = self._file_deps
         for _ in range(iterations):
             new_rank = {}
-            for f in all_files:
+            for f in affected:
                 # Base rank from damping factor
                 rank_sum = (1 - damping) / n
                 # Add contributions from files that link TO this file (reverse deps)
-                for src in self._file_reverse_deps.get(f, set()):
-                    out_degree = len(self._file_deps.get(src, set()))
+                for src in rev.get(f, set()):
+                    out_degree = len(deps.get(src, set()))
                     if out_degree > 0:
                         rank_sum += damping * rank[src] / out_degree
                 new_rank[f] = rank_sum
-            # Check convergence
-            max_diff = max(abs(new_rank[f] - rank[f]) for f in all_files)
-            rank = new_rank
+            # Check convergence（只看受影响子图；冻结区不变，差值恒 0）
+            max_diff = max(abs(new_rank[f] - rank[f]) for f in affected)
+            rank.update(new_rank)
             if max_diff < 1e-5:
                 break
 
@@ -1028,7 +1071,8 @@ class CodeIndex:
         for did in dead:
             doc = self._docs.pop(did, None)
             # 向量必须跟着 doc 一起删，否则会留下指向不存在 chunk 的孤儿向量
-            self._vectors.pop(did, None)
+            if self._vectors.pop(did, None) is not None:
+                self._bump_vec_version()
             if not doc:
                 continue
             for term in doc.get("term_tf", {}):
@@ -1165,6 +1209,7 @@ class CodeIndex:
                 self._vectors = {}
                 self._emb_dim = 0
                 self._emb_backend = ""
+                self._bump_vec_version()
             return 0
 
         budget = int((cfg.get("agent") or {}).get("embedding_max_chunks",
@@ -1221,6 +1266,7 @@ class CodeIndex:
                 break
         if dim and self._emb_dim and dim != self._emb_dim:
             self._vectors = {}
+            self._bump_vec_version()
         if dim:
             self._emb_dim = dim
 
@@ -1232,6 +1278,7 @@ class CodeIndex:
             n += 1
         self._emb_backend = backend.name
         if n:
+            self._bump_vec_version()
             print("[semantic] 已编码 %d chunks（%.0fK chars，向量库 %d/%d）"
                   % (n, n_chars / 1000.0, len(self._vectors),
                      max(len(self._docs), 1)), flush=True)
@@ -1250,15 +1297,24 @@ class CodeIndex:
             return ""
 
     def _semantic_scores(self, qvec, top_n=50):
-        """返回按余弦相似度排序的 [(doc_id, score)]。"""
+        """返回按余弦相似度排序的 [(doc_id, score)]。
+
+        打包矩阵走缓存（_vec_version 失效）：旧实现每查询把 N×1024 的
+        Python 浮点列表重新 np.asarray，3 万 chunks 实测 ~750ms/查询——
+        这才是搜索延迟的大头（BM25 打分本体只要 7ms），不是全语料打分。
+        """
         if not qvec or not self._vectors:
             return []
-        ids = list(self._vectors.keys())
         try:
             import numpy as np
-            mat = np.asarray([self._vectors[i] for i in ids], dtype=np.float32)
+            if self._vec_mat is None or self._vec_mat_ids is None:
+                ids = list(self._vectors.keys())
+                self._vec_mat = np.asarray(
+                    [self._vectors[i] for i in ids], dtype=np.float32)
+                self._vec_mat_ids = ids
+            ids = self._vec_mat_ids
             q = np.asarray(qvec, dtype=np.float32)
-            sims = mat @ q
+            sims = self._vec_mat @ q
             top_n = min(top_n, len(ids))
             order = np.argpartition(-sims, top_n - 1)[:top_n]
             order = order[np.argsort(-sims[order])]
@@ -1332,7 +1388,10 @@ class CodeIndex:
         for src, deps in self._file_deps.items():
             for dep in deps:
                 self._file_reverse_deps[dep].add(src)
-        self._compute_file_importance()
+        # 局部重排：只有变动文件（及其反向依赖闭包）的 rank 会变，
+        # 闭包外文件冻结暖启动值——10 万文件级增量的 PageRank 从全图 O(n)
+        # 降到子图 O(affected)，实测省下增量耗时的大头。
+        self._compute_file_importance(dirty=set(changed) | set(removed))
 
     def _try_incremental(self):
         """尝试增量重建。成功返回 True；条件不满足返回 False（调用方会转全量）。
@@ -1474,6 +1533,7 @@ class CodeIndex:
         # Phase 2: 切块分批 → 批量分词（大库自动走进程池）→ 写索引
         pending = []
         self._vectors = {}
+        self._bump_vec_version()
         batch = []
         for rel, content in file_contents.items():
             chunks = _split_into_chunks(content)
@@ -1975,6 +2035,9 @@ class CodeIndex:
                 # 预期无 chunk 文件数（空/不可读）。健康判定：
                 # chunked_files + no_content_files >= num_files 即账实相符。
                 "no_content_files": self._no_content_files,
+                # 多仓库管理面台账展示用（读 meta 即可，不必反序列化大 pickle）
+                "vectors_count": len(self._vectors),
+                "emb_backend": self._emb_backend,
             }
             with open(meta_tmp, "w", encoding="utf-8") as f:
                 json.dump(meta, f, ensure_ascii=False)
@@ -2046,6 +2109,7 @@ class CodeIndex:
                 self._vectors = {}
                 self._emb_dim = 0
                 self._emb_backend = ''
+            self._bump_vec_version()
             # 容量台账：旧索引没有这几个字段，按"未截断"兜底（安全侧：宁可少报）
             self._files_total = int(data.get('files_total') or 0)
             self._files_dropped = int(data.get('files_dropped') or 0)

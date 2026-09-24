@@ -1028,7 +1028,25 @@
     </div>
     <div class="modal-foot">
       <span id="usageHint" class="usage-hint">实时刷新中…</span>
+      <button id="btnOpenIdxMgr" class="btn-ghost">🗂 索引管理</button>
       <button id="btnUsageRefresh" class="btn-ghost">刷新</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 索引管理（多仓库台账） ============ -->
+<div id="idxModal" class="modal" hidden>
+  <div class="modal-box usage-box">
+    <div class="modal-head">
+      <span>🗂 代码索引管理</span>
+      <button class="modal-close" data-close="idxModal">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="idxBody" class="usage-body"></div>
+    </div>
+    <div class="modal-foot">
+      <span id="idxHint" class="usage-hint">读取各仓库 meta（KB 级），不碰大 pickle</span>
+      <button id="btnIdxRefresh" class="btn-ghost">刷新</button>
     </div>
   </div>
 </div>
@@ -1444,6 +1462,7 @@
      改前端后必须升 ?v= 强制刷新；APP_VER 在 app.bootstrap.js 内同步。-->
 <script src="/static/js/app.core.js?v=20260919v1"></script>
 <script src="/static/js/app.usage.js?v=20260919v1"></script>
+<script src="/static/js/app.idxmgr.js?v=20260924v1"></script>
 <script src="/static/js/app.editor.js?v=20260919v1"></script>
 <script src="/static/js/app.diff.js?v=20260919v1"></script>
 <script src="/static/js/app.filetree.js?v=20260919v1"></script>

@@ -1591,6 +1591,10 @@ body.panel-resizing iframe { pointer-events: none; }
 .ub-na { color: var(--muted); font-size: 12px; }
 .ub-link { display: inline-block; margin-left: 8px; font-size: 12px; font-weight: 600; color: var(--primary); text-decoration: none; }
 .ub-link:hover { text-decoration: underline; }
+/* 索引管理（app.idxmgr.js）：删索引按钮——做成醒目但不刺眼的红字链接 */
+.ub-del-idx { color: #c0392b; background: none; border: none; cursor: pointer; }
+.ub-del-idx:hover { text-decoration: underline; }
+.ub-del-idx:disabled { color: var(--muted); cursor: default; text-decoration: none; }
 .ub-est { font-size: 12px; color: #b06a00; margin-top: 3px; font-variant-numeric: tabular-nums; }
 .ub-tok { font-size: 12px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
 .ub-thr-col { font-size: 12px; }

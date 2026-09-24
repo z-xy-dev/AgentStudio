@@ -90,6 +90,107 @@ def api_embedding_usage_reset():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
+# ============== 多仓库索引管理面（2026-09-24） ==============
+
+def _candidate_project_dirs():
+    """收集"已知项目"目录：默认项目 + 进程内已索引 + 最近会话用过的 project_dir。
+
+    会话文件可能上千个，只按 mtime 取最近 30 个（多 repo 并开的用户
+    近期会话就是最好的项目清单来源）。
+    """
+    dirs = set()
+
+    def add(d):
+        if d and isinstance(d, str) and os.path.isdir(d):
+            dirs.add(os.path.abspath(d))
+
+    try:
+        add((S.config.get("server") or {}).get("default_project_dir"))
+    except Exception:
+        pass
+    try:
+        from agent.codeindex import _INDEX_CACHE
+        for key in list(_INDEX_CACHE.keys()):
+            add(key[0])
+    except Exception:
+        pass
+    try:
+        conv_dir = os.path.join(BASE_DIR, "data", "conversations")
+        if os.path.isdir(conv_dir):
+            recent = sorted(
+                (os.path.join(conv_dir, f) for f in os.listdir(conv_dir) if f.endswith(".json")),
+                key=os.path.getmtime, reverse=True)[:30]
+            for fp in recent:
+                try:
+                    with open(fp, "r", encoding="utf-8") as f:
+                        add((json.load(f) or {}).get("project_dir"))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return sorted(dirs)
+
+
+@bp.route("/api/codebase/repos", methods=["GET"])
+def api_codebase_repos():
+    """多仓库索引台账：每个已知项目的索引规模/健康/体积（读 KB 级 meta，不碰大 pickle）。"""
+    import time as _t
+    out = []
+    for d in _candidate_project_dirs():
+        idir = os.path.join(d, ".agentstudio", "index")
+        pkl = os.path.join(idir, "code_index.pkl")
+        meta_p = os.path.join(idir, "code_index.meta.json")
+        ent = {"project_dir": d, "indexed": os.path.isfile(pkl)}
+        if ent["indexed"]:
+            try:
+                st = os.stat(pkl)
+                ent["pkl_mb"] = round(st.st_size / 1048576, 1)
+                ent["built_at"] = int(st.st_mtime)
+            except Exception:
+                pass
+            try:
+                with open(meta_p, "r", encoding="utf-8") as f:
+                    m = json.load(f)
+                ent["num_files"] = len(m.get("fingerprints") or {})
+                ent["chunked_files"] = m.get("chunked_files")
+                ent["chunks_truncated"] = m.get("chunks_truncated")
+                ent["no_content_files"] = m.get("no_content_files")
+                ent["vectors_count"] = m.get("vectors_count")
+                ent["emb_backend"] = m.get("emb_backend")
+            except Exception:
+                pass
+        out.append(ent)
+    return jsonify({"repos": out, "ts": int(_t.time())})
+
+
+@bp.route("/api/codebase/repos/delete", methods=["POST"])
+def api_codebase_repos_delete():
+    """删除指定项目的索引文件（移入 .trash，可恢复）并清进程内缓存。
+
+    下次对该项目检索会自动全量重建。这是管理面上的"强制重建"入口——
+    删了索引比提供同步重建更诚实：重建耗时可达半小时，不该挂在请求里。
+    """
+    data = request.get_json(silent=True) or {}
+    project_dir = _safe_project_dir(data.get("project_dir") or "")
+    if not project_dir:
+        return jsonify({"error": "invalid project_dir"}), 400
+    idir = os.path.join(project_dir, ".agentstudio", "index")
+    removed = []
+    for name in ("code_index.pkl", "code_index.meta.json",
+                 "code_index.pkl.tmp", "code_index.meta.json.tmp"):
+        p = os.path.join(idir, name)
+        if os.path.isfile(p) and _trash(p):
+            removed.append(name)
+    # 清进程内缓存（含向量矩阵），下次 get_index 全新实例
+    try:
+        from agent.codeindex import _INDEX_CACHE
+        for key in [k for k in _INDEX_CACHE if os.path.abspath(k[0]) == project_dir]:
+            _INDEX_CACHE.pop(key, None)
+    except Exception:
+        pass
+    return jsonify({"ok": True, "removed": removed, "project_dir": project_dir})
+
 @bp.route("/api/codebase/stats", methods=["GET"])
 def api_codebase_stats():
     """Get codebase index statistics."""

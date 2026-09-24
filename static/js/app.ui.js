@@ -1477,7 +1477,7 @@ function bind() {
     });
   });
   // 点遮罩关闭
-  ['settingsModal', 'dirModal', 'usageModal', 'planModal'].forEach((id) => {
+  ['settingsModal', 'dirModal', 'usageModal', 'planModal', 'idxModal'].forEach((id) => {
     $('#' + id).addEventListener('click', (e) => { if (e.target.id === id) { if (id === 'usageModal') closeUsageModal(); else closeModal(id); } });
   });
   // ESC 关闭最上层弹窗；权限/计划弹窗按 ESC 视为拒绝，避免 agent 轮次卡死
