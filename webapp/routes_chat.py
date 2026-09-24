@@ -709,9 +709,10 @@ def chat_agent():
         conv["last_model_id"] = turn_model
         conv["messages"] = history + produced
         conv["updated_at"] = time.time()
-        # save_conversation 若抛异常，worker 会在发 stream_end 之前死掉，
-        # 而 gen() 里的 `q.get()` 没有 timeout，会永久阻塞 → 前端转圈卡死、
-        # 线程也泄漏。这里兜底保证 stream_end 一定送达。
+        # save_conversation 若抛异常，worker 会在发 stream_end 之前死掉。
+        # （gen() 的 q.get 现已加 timeout=15 + keepalive，不会永久阻塞；
+        #  但 stream_end 仍必须兜底送达，否则前端收不到结束标记。）
+        # 这里兜底保证 stream_end 一定送达。
         try:
             save_conversation(conv)
             q.put({"type": "saved", "conversation_id": conv["id"]})
