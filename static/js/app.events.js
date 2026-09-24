@@ -961,7 +961,7 @@ function buildNarrationFlow(msg) {
     } else if (t.name === 'SubAgent') {
       // ★ 子 Agent 跑中卡片（2026-09-24 主人反馈）：可能跑十几分钟，必须显示"还在跑"
       h += renderRunningSubagentCard(t);
-    } else if (shouldShowRunningTool(t)) {
+    } else if (typeof shouldShowRunningTool === 'function' && shouldShowRunningTool(t)) {
       // ★ 普通工具跑过阈值也要显示（2026-09-25 主人反馈"还是以为停了"）：
       //   实测 AI 用 `ping -n 150` 当睡眠等后台日志，一睡 2.5 分钟。
       //   期间轮次不推进 → 后端心跳不发（12 轮才一次且只在轮次边界）→
