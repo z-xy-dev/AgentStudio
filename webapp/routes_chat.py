@@ -746,9 +746,18 @@ def chat_agent():
 
     def gen():
         # SSE 流式生成器：异常时发送 error 事件后优雅退出，避免连接异常断开
+        # ★ 心跳 keepalive（2026-09-25 主人"任务没结束前端这边就结束了"）：
+        #   模型调用/子 Agent 长时间无输出时，q.get() 会永久阻塞，SSE 连接
+        #   因长期空闲被浏览器/代理/网关断开，前端误以为任务结束。
+        #   每 15 秒 yield 一条 SSE comment（: keepalive），浏览器只收字节、
+        #   不触发 onmessage，但能维持连接。
         try:
             while True:
-                ev = q.get()
+                try:
+                    ev = q.get(timeout=15)
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+                    continue
                 yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                 if ev.get("type") == "stream_end":
                     break
