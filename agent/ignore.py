@@ -11,7 +11,12 @@ BUILTIN = [
 
 DEFAULT_DIR_RULES = {".git", "node_modules", "__pycache__", ".venv", "venv",
                      "env", "vendor", "dist", "build", ".next", ".nuxt",
-                     "target", "out"}
+                     "target", "out",
+                     # 工具自产目录：handoff.md / staging diff / checkpoints 等
+                     # 混进倒排表会污染检索（2026-09-24 Django 实测：.agentstudio/
+                     # handoff.md 排到 "complete version dict" 第 2 名）。注入类文件
+                     # （compaction.md / decisions.json）走各自专有路径，不经索引。
+                     ".agentstudio"}
 
 # ══════════════════════════════════════════════════════════════════
 # ★ 敏感文件必须**同时**不进检索索引（2026-09-23）
