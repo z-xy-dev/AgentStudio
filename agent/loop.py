@@ -2674,6 +2674,19 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     produced.append({"role": "assistant", "content": _bsum})
                 _emit_done(_bsum)
                 return _stash_notices(produced)
+
+        # ── embedding 预算提醒（旁路，不打断任务）──
+        # embedding 供应商余额远端查不到（DashScope 404 实测），预算走本地
+        # 台账（embeddings.encode 记账 + 跨阈值提醒一次）。有提醒就吭声，
+        # 绝不静默烧钱——对齐 balance_watch 的"跨阈值提醒一次"语义。
+        try:
+            from agent import embeddings as _emb_mod
+            _emb_alert = _emb_mod.pop_pending_alert()
+            if _emb_alert:
+                _log("embedding 预算提醒：" + _emb_alert[:80])
+                emit({"type": "notice", "text": _emb_alert})
+        except Exception:
+            pass
         if stream_aborted:
             # 立即释放底层 HTTP 连接，避免后端继续空跑
             try:

@@ -615,6 +615,13 @@ class CodeIndex:
         self._vectors = {}
         self._emb_dim = 0
         self._emb_backend = ""
+
+        # 预期无 chunk 的文件数（空文件/不可读/切不出块的文件——它们被记了
+        # 指纹但天然没有 chunk，不是残缺）。2026-09-24 实测：Django 有 622 个
+        # 这类文件（大量空 __init__.py），旧账实核对把"chunked_files < 指纹数"
+        # 一律当意外残缺 → 每次重启后首次检索都全量重建+全量重编码
+        # （26 分钟 + ~¥9.5 API 费，烧真钱）。构建时记下这个数，核对时计入健康账。
+        self._no_content_files = None
     def _should_index(self, filepath):
         ext = os.path.splitext(filepath)[1].lower()
         return ext in INDEXABLE_EXT
@@ -958,7 +965,34 @@ class CodeIndex:
         self._chunkless_files = {r for r in self._file_mtimes if r not in paths}
         if not self._chunkless_files:
             return True
-        return bool(self._chunks_truncated)
+        # no_content_files 优先取进程内值；旧 pickle 没存这个字段时回退 meta
+        # 边车（meta 和 pickle 同批写盘，账目一致）。
+        no_content = self._no_content_files
+        if no_content is None:
+            no_content = (self._read_meta() or {}).get("no_content_files")
+        return self._ledger_healthy(
+            chunked=len(paths),
+            total=len(self._file_mtimes),
+            no_content=no_content,
+            truncated=bool(self._chunks_truncated))
+
+    @staticmethod
+    def _ledger_healthy(chunked, total, no_content, truncated):
+        """账实核对的权威判据（is_index_fresh / _try_incremental /
+        _check_ledger_consistency 三处共用，绝不各抄一份）。
+
+        健康 = chunked + 预期无chunk文件数 >= total，或属于"预算内已知截断"。
+        no_content=None 表示旧索引没记这个数 → legacy 保守分支：沿用旧行为
+        （chunked < total 且未标截断 → 视为残缺；代价是老索引多付一次重建，
+        重建保存后带字段，从此走精确判据）。
+        """
+        if truncated:
+            return True
+        if chunked >= total:
+            return True
+        if no_content is None:
+            return False  # legacy：无法区分天然无 chunk 与截断，保守当残缺
+        return chunked + max(0, int(no_content)) >= total
 
     # ──────────────────────────────────────────────
     # 增量重建
@@ -1260,10 +1294,8 @@ class CodeIndex:
             return self._sem_query_cache[key]
         try:
             from . import embeddings as _emb
-            backend = _emb.get_backend(self._config)
-            if backend is None:
-                return None
-            vecs = backend.encode([query])
+            # 走模块级包装层（内含 get_backend 缓存 + 用量记账），不直接摸 backend
+            vecs = _emb.encode([query], self._config)
             if not vecs or not vecs[0]:
                 return None
             qvec = _emb._normalize(vecs[0])
@@ -1317,6 +1349,7 @@ class CodeIndex:
         meta = self._read_meta()
         meta_chunked_files = None
         meta_truncated = None
+        meta_no_content = None
         if meta is not None:
             raw = meta.get("fingerprints") or {}
             saved_mtimes = {}
@@ -1326,6 +1359,7 @@ class CodeIndex:
                     saved_mtimes[rel] = fp
             meta_chunked_files = meta.get("chunked_files")
             meta_truncated = meta.get("chunks_truncated")
+            meta_no_content = meta.get("no_content_files")
         else:
             try:
                 with open(idx_path, "rb") as f:
@@ -1339,14 +1373,12 @@ class CodeIndex:
 
         # ★ 账实核对（2026-09-24 探针实测出的残缺场景）：撞过 chunks 上限的
         # 索引会"记指纹、不建 chunk"——指纹全部新鲜，但 73% 的文件在检索里
-        # 是睁眼瞎，且纯指纹比对永远发现不了。两种情况区分：
-        #   - meta 标记了预算截断 → 已知最大努力，不自愈（否则预算不够的
-        #     项目每次 build 都白付一次全量重建）
-        #   - 未标记截断却账实不符 → 意外残缺，转全量自愈
-        # 旧格式 meta 无字段：不在此判（load 后账实核对兜住，见下）。
+        # 是睁眼瞎，且纯指纹比对永远发现不了。判据见 _ledger_healthy（共用）。
         if (meta_chunked_files is not None
-                and meta_chunked_files < len(saved_mtimes)
-                and not meta_truncated):
+                and not self._ledger_healthy(
+                    chunked=meta_chunked_files, total=len(saved_mtimes),
+                    no_content=meta_no_content,
+                    truncated=bool(meta_truncated))):
             return False
 
         current_mtimes = self._fp_cache or self._collect_file_fingerprints()
@@ -1432,6 +1464,9 @@ class CodeIndex:
                     file_contents[rel] = content
             except Exception:
                 continue
+        # 指纹了但读不到内容/纯空白的文件：天然无 chunk，记进健康账
+        # （否则账实核对会把它们当"意外残缺"触发永久重建循环）
+        self._no_content_files = max(0, len(self._file_mtimes) - len(file_contents))
 
         # Build dependency graph from imports
         self._build_dependency_graph(file_contents)
@@ -1846,11 +1881,13 @@ class CodeIndex:
                     return False
             # ★ 账实核对：指纹新鲜 ≠ 库里有货。"记指纹、不建 chunk"型残缺
             # 纯指纹比对永远发现不了（2026-09-24 实测 73% 文件盲区）。
-            # 区分：预算内已知截断（chunks_truncated=True，台账已吭声）视为
-            # 最大努力放行；未标记截断却账实不符 = 意外残缺，按过期处理自愈。
+            # 判据见 _ledger_healthy（权威实现，共用）：no_content_files
+            # 记录的是空/不可读文件的天然无 chunk，不算残缺。
             chunked = meta.get("chunked_files")
-            if (chunked is not None and chunked < len(saved)
-                    and not meta.get("chunks_truncated")):
+            if chunked is not None and not self._ledger_healthy(
+                    chunked=chunked, total=len(saved),
+                    no_content=meta.get("no_content_files"),
+                    truncated=bool(meta.get("chunks_truncated"))):
                 return False
             return True
 
@@ -1913,6 +1950,9 @@ class CodeIndex:
                 # 旧 v3 pickle 里的 file_mtimes 还是纯 float mtime；load 时按
                 # legacy 路径整读 pickle 做比对，写盘后下次就升级为 (mtime,size) + meta。
                 'version': 4,
+                # 预期无 chunk 的文件数（空/不可读文件）。账实核对用它区分
+                # "天然无 chunk"与"预算截断/意外残缺"，缺字段按 legacy 保守处理。
+                'no_content_files': self._no_content_files,
             }
             with open(tmp_path, 'wb') as f:
                 pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -1932,6 +1972,9 @@ class CodeIndex:
                 # （台账已吭声，视为最大努力，不自愈——否则预算不够的项目每次
                 # build 都白付一次全量重建）；False 却账实不符 = 意外残缺，自愈。
                 "chunks_truncated": bool(self._chunks_truncated),
+                # 预期无 chunk 文件数（空/不可读）。健康判定：
+                # chunked_files + no_content_files >= num_files 即账实相符。
+                "no_content_files": self._no_content_files,
             }
             with open(meta_tmp, "w", encoding="utf-8") as f:
                 json.dump(meta, f, ensure_ascii=False)
@@ -2014,6 +2057,8 @@ class CodeIndex:
                 self._chunks_truncated = True
             self._built = True
             self._persisted = True
+            # 预期无 chunk 文件数（旧 pickle 缺字段 = None → 账实核对走 legacy 保守分支）
+            self._no_content_files = data.get('no_content_files', None)
             return True
         except Exception:
             return False

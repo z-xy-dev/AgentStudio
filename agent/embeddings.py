@@ -23,6 +23,9 @@ except Exception:  # pragma: no cover - requests 是硬依赖，理论上一定�
 
 _log = logging.getLogger("agent.embeddings")
 
+# 用量台账（记账是旁路逻辑，失败绝不打断编码）
+from agent import embedding_ledger as _ledger
+
 # 单个文本送进 embedding 前的最大字符数。embedding 模型上下文通常只有 512~8k
 # token，整块代码塞进去既慢又会被截断，这里做保守裁剪。
 MAX_CHARS = int(os.environ.get("AGENTSTUDIO_EMB_MAX_CHARS", "1500"))
@@ -36,6 +39,12 @@ _TIMEOUT = (10, 120)
 # 一批 ReadTimeout 让所有成果作废——重试 + 保留已成功批次是硬需求。
 _BATCH_RETRIES = 3
 _RETRY_BACKOFF = 2
+
+# 连续整批失败熔断阈值：连续这么多个批（各自重试耗尽）全失败，判定供应商
+# 不可用（账号风控/欠费/网络中断），本会话拉黑。2026-09-24 实测：DashScope
+# 400 Access denied 后每个查询都被重试拖 20 多秒，且重建空转几千批白烧时间。
+# 下次进程重启 / 增量构建会自动重试（_dead 只在进程内生效）。
+_MAX_CONSECUTIVE_FAILS = 5
 
 
 class EmbeddingBackend:
@@ -105,9 +114,15 @@ class RemoteBackend(EmbeddingBackend):
         self.proxy = proxy or ""
         self.dim = 0
         self._dead = False  # 失败一次就拉黑，避免后续每轮都卡超时
+        self._consec_fails = 0  # 连续整批失败计数（跨批次累计，成功即清零）
         # 各端点批量上限不同：DashScope(text-embedding-v*) 单请求最多 10 条
         # （64/25 实测 400 Bad Request，10 实测 OK），其余默认 BATCH_SIZE。
         self.batch_size = int(batch_size or BATCH_SIZE)
+        # 本批 encode 捕获到的 usage.total_tokens 累计（供外层记账）。
+        # 远端余额查不到（DashScope balance 端点 404 实测），预算提醒
+        # 只能走本地台账，计量源头就在这里。
+        self._usage_lock = threading.Lock()
+        self._usage_pending = 0
         # keep-alive 会话：裸 requests.post 每次重做 TLS 握手（实测单查询
         # 1.2s 里大头是握手），Session 复用连接后 ~0.4s
         self._session = _rq.Session() if _rq else None
@@ -156,7 +171,16 @@ class RemoteBackend(EmbeddingBackend):
                         _log.warning("embedding 请求失败 HTTP %s: %s", r.status_code, r.text[:200])
                         time.sleep(_RETRY_BACKOFF * (attempt + 1))
                         continue
-                    data = (r.json() or {}).get("data") or []
+                    data = (r.json() or {})
+                    _u = (data.get("usage") or {}).get("total_tokens")
+                    try:
+                        _u = int(_u or 0)
+                    except Exception:
+                        _u = 0
+                    if _u > 0:
+                        with self._usage_lock:
+                            self._usage_pending += _u
+                    data = data.get("data") or []
                     # 部分端点不保证按 index 顺序返回，显式按 index 归位
                     by_idx = {}
                     for item in data:
@@ -177,7 +201,14 @@ class RemoteBackend(EmbeddingBackend):
                 _log.warning("embedding 批次最终失败，跳过 %d 条（%d/%d）",
                              len(batch), i + len(batch), len(texts))
                 out.extend([[]] * len(batch))
+                self._consec_fails += 1
+                if self._consec_fails >= _MAX_CONSECUTIVE_FAILS:
+                    _log.warning("embedding 连续 %d 批全失败，判定供应商不可用，"
+                                 "本会话禁用向量检索（重启或下次构建自动重试）",
+                                 self._consec_fails)
+                    self._dead = True
                 continue
+            self._consec_fails = 0
             out.extend(batch_vecs)
         return out or None
 
@@ -236,7 +267,10 @@ def get_backend(config=None, refresh=False):
           repr(str((config.get("main") or {}).get("base_url")))
 
     with _BACKEND_LOCK:
-        if not refresh and _BACKEND is not None and _BACKEND_KEY == key:
+        # ★ 负缓存：_BACKEND 为 None（探测失败，如供应商风控 400）也要记住
+        # key，否则每个查询都重新探测一轮（重试 3 次 ≈ 20 多秒延迟）。
+        # 配置变更走 reset_backend() 或 key 变化自然失效。
+        if not refresh and _BACKEND_KEY == key:
             return _BACKEND
         _BACKEND = _build_backend(config)
         _BACKEND_KEY = key
@@ -303,4 +337,19 @@ def encode(texts, config=None):
     vecs = b.encode(list(texts))
     if vecs:
         _log.debug("embedding 编码 %d 条，耗时 %.2fs", len(vecs), time.time() - t0)
+    # 用量记账（旁路）：把本批捕获的真实 usage.total_tokens 记进台账，
+    # 并做预算阈值检查（跨阈值提醒入暂存槽，agent 循环 / 搜索响应取走展示）。
+    try:
+        pending = getattr(b, "_usage_pending", 0)
+        if pending:
+            with getattr(b, "_usage_lock", threading.Lock()):
+                b._usage_pending = 0
+            _ledger.record(pending, config)
+    except Exception:
+        pass
     return vecs
+
+
+def pop_pending_alert():
+    """取走 embedding 预算提醒（有则展示一条 notice），无则 None。"""
+    return _ledger.pop_pending_alert()

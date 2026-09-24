@@ -53,9 +53,40 @@ def api_codebase_search():
         return jsonify({"error": "query required"}), 400
     try:
         from agent.codeindex import search_codebase, get_stats
+        import agent.embeddings as _emb
         results = search_codebase(project_dir, query, top_k=top_k, config=S.config)
         stats = get_stats(project_dir, config=S.config)
-        return jsonify({"results": results, "stats": stats})
+        resp = {"results": results, "stats": stats}
+        # embedding 预算提醒（旁路）：检索面板触发向量重建时也可能跨阈值，
+        # 走这条路径的任务不经过 agent 循环，提醒随响应带给前端展示。
+        try:
+            _alert = _emb.pop_pending_alert()
+            if _alert:
+                resp["embedding_alert"] = _alert
+        except Exception:
+            pass
+        return jsonify(resp)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@bp.route("/api/embedding/usage", methods=["GET"])
+def api_embedding_usage():
+    """embedding 用量台账（本地账：远端余额查不到，见 embedding_ledger）。"""
+    try:
+        from agent import embedding_ledger
+        return jsonify(embedding_ledger.get_stats(S.config))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@bp.route("/api/embedding/usage/reset", methods=["POST"])
+def api_embedding_usage_reset():
+    """清空当月 embedding 用量并重新武装预算提醒。"""
+    try:
+        from agent import embedding_ledger
+        embedding_ledger.reset()
+        return jsonify({"ok": True, "stats": embedding_ledger.get_stats(S.config)})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
