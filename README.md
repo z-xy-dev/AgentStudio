@@ -17,6 +17,26 @@
 
 ---
 
+## 定位说明
+
+> **本项目是本地单人开发工具，用于辅助开发企业级大型项目，不面向团队协作/多用户/云端部署。**
+>
+> 以下能力是**有意不做**的（本地单人场景不需要）：
+> - 团队协作、多用户账号、RBAC 权限
+> - CI/CD 流水线、Docker 容器化部署
+> - 审计日志、合规导出、操作追溯
+> - 分布式状态、消息队列、数据库层
+> - PWA、离线缓存、移动端适配
+>
+> 这些不是缺陷，而是**设计取舍**。本项目的能力投入到：
+> Agent 循环、工具系统、编辑安全（Checkpoint + Staging）、
+> 代码索引、长任务管理、错误自愈、状态恢复——
+> 这些才是本地开发大型项目真正需要的基础设施。
+>
+> 评估本项目时请以此定位为基准，不要拿团队协作产品的标准衡量个人工具。
+
+---
+
 ## 功能特性
 
 | 领域 | 能力 |
@@ -253,6 +273,29 @@ python builtin_skills/disk-space-doctor/tests/run_all.py
   改 `static/` 下的文件刷新即生效，少一整条构建链的故障面。
 - **数据全在本机**：会话、索引、检查点、密钥都留在本地目录，
   服务默认只绑 `127.0.0.1`。
+
+---
+
+## 文档导航
+
+| 文档 | 用途 |
+|---|---|
+| [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
+| [docs/audit_2026-09-24_todo-persistence.md](docs/audit_2026-09-24_todo-persistence.md) | **审计报告①**：7 个 todo 持久化 bug + 修复 |
+| [docs/audit_2026-09-24_round2.md](docs/audit_2026-09-24_round2.md) | **审计报告②**：9 条链路复审 + 端到端真跑 |
+| [docs/RECOMMEND_middleware_2026-09-24.md](docs/RECOMMEND_middleware_2026-09-24.md) | **中间件方案**：mysql/redis/rabbitmq 触发决策树 + compose 模板 |
+| [docs/enterprise-scale-probe.md](docs/enterprise-scale-probe.md) | 大规模仓库索引探测（50K+ 文件） |
+| [docs/env-vars-reference.md](docs/env-vars-reference.md) | 环境变量参考手册（性能/预算旋钮） |
+| [docs/real-project-validation-django.md](docs/real-project-validation-django.md) | 大型 Django 项目实战验证 |
+| [docs/longtask_token_optimization_analysis.md](docs/longtask_token_optimization_analysis.md) | 长任务 token 优化分析 |
+| [docs/industry-research-long-task-bottlenecks.md](docs/industry-research-long-task-bottlenecks.md) | 长任务瓶颈行业调研 |
+| [.workbuddy/memory/MEMORY.md](.workbuddy/memory/MEMORY.md) | **项目长期约定（铁律）**——必读 |
+| [.workbuddy/memory/2026-09-24.md](.workbuddy/memory/2026-09-24.md) | 当日工作日志 |
+
+## 已知问题与未偿还债
+
+见 `.workbuddy/memory/MEMORY.md` 末尾"留给下轮的债"段，以及
+每份审计报告的"留给下轮的债"段。
 
 ---
 

@@ -67,7 +67,7 @@ def _file_hash(path):
 class CheckpointManager:
     """Checkpoint 管理器"""
 
-    MAX_CHECKPOINTS = 50  # 每会话最多保留的 checkpoint 数量
+    MAX_CHECKPOINTS = 100  # 每会话最多保留的 checkpoint 数量
 
     def __init__(self, project_dir, conv_id):
         self.project_dir = os.path.abspath(project_dir)

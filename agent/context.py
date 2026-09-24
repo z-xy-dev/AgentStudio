@@ -1,6 +1,7 @@
 """System prompt + project context builder."""
 import os
 import datetime
+import hashlib
 
 from .ignore import load_ignore
 from . import memory
@@ -188,6 +189,119 @@ def load_project_rules(project_dir):
     return "\n\n".join(parts)
 
 
+def _dir_signature(path, depth=2):
+    """快速目录签名：扫描 depth 层，返回 (name, mtime) 元组列表的哈希。
+
+    比 project_tree 的完整 walk 快得多（不排序、不拼接字符串），
+    用于判断 tree 是否需要重新计算。
+    """
+    if not path or not os.path.isdir(path):
+        return ""
+    try:
+        parts = []
+        stack = [(path, 0)]
+        while stack:
+            d, cur_depth = stack.pop()
+            if cur_depth > depth:
+                continue
+            try:
+                entries = os.listdir(d)
+            except Exception:
+                continue
+            for name in entries:
+                full = os.path.join(d, name)
+                try:
+                    mtime = int(os.path.getmtime(full))
+                except Exception:
+                    mtime = 0
+                parts.append(f"{name}:{mtime}")
+                if cur_depth < depth and os.path.isdir(full):
+                    stack.append((full, cur_depth + 1))
+        return hashlib.md5("|".join(sorted(parts)).encode("utf-8")).hexdigest()
+    except Exception:
+        return ""
+
+
+# 模块级缓存：避免同一 project_dir 每轮重复计算 tree/memory/decisions。
+# key = (project_dir, component_name), value = (signature, cached_string)
+_prompt_cache = {}
+
+
+def _cached_tree(project_dir, max_depth=2, max_entries=80):
+    """带签名的 tree 缓存：目录结构没变就不重新 walk。"""
+    sig = _dir_signature(project_dir, depth=max_depth)
+    cache_key = (str(project_dir), "tree")
+    cached = _prompt_cache.get(cache_key)
+    if cached and cached[0] == sig:
+        return cached[1]
+    tree = project_tree(project_dir, max_depth, max_entries)
+    _prompt_cache[cache_key] = (sig, tree)
+    return tree
+
+
+def _cached_memory_prompt(project_dir):
+    """带文件 mtime 签名的 memory 缓存：记忆文件没变就不重算。"""
+    sig = _files_mtime_sig(project_dir,
+                           [".agentstudio", "memory.md"],
+                           [".agentstudio", "memory.json"])
+    cache_key = (str(project_dir), "memory")
+    cached = _prompt_cache.get(cache_key)
+    if cached and cached[0] == sig:
+        return cached[1]
+    val = memory.build_memory_prompt(project_dir)
+    _prompt_cache[cache_key] = (sig, val)
+    return val
+
+
+def _cached_decisions_prompt(project_dir):
+    """带文件 mtime 签名的 decisions 缓存。"""
+    sig = _files_mtime_sig(project_dir, [".agentstudio", "decisions.json"])
+    cache_key = (str(project_dir), "decisions")
+    cached = _prompt_cache.get(cache_key)
+    if cached and cached[0] == sig:
+        return cached[1]
+    try:
+        val = memory.build_decisions_prompt(project_dir)
+    except Exception:
+        val = ""
+    _prompt_cache[cache_key] = (sig, val)
+    return val
+
+
+def _files_mtime_sig(project_dir, *rel_parts):
+    """对一组相对路径文件/目录生成 mtime 签名。
+
+    传入目录时递归扫描其下所有文件——Windows 上修改文件内容
+    不一定更新父目录 mtime，必须检查文件本身。
+    """
+    if not project_dir:
+        return ""
+    paths = []
+    for parts in rel_parts:
+        full = os.path.join(project_dir, *parts) if isinstance(parts, (list, tuple)) else os.path.join(project_dir, parts)
+        if not os.path.exists(full):
+            continue
+        if os.path.isfile(full):
+            try:
+                paths.append(f"{full}:{os.path.getmtime(full):.6f}")
+            except Exception:
+                pass
+        elif os.path.isdir(full):
+            try:
+                for root, dirs, files in os.walk(full):
+                    for fname in files:
+                        fp = os.path.join(root, fname)
+                        try:
+                            paths.append(f"{fp}:{os.path.getmtime(fp):.6f}")
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+    if not paths:
+        return ""
+    return hashlib.md5("|".join(sorted(paths)).encode("utf-8")).hexdigest()
+
+
 def project_tree(project_dir, max_depth=2, max_entries=80):
     is_ignored = load_ignore(project_dir)
     lines = []
@@ -311,7 +425,7 @@ def build_system_prompt(project_dir, config, inject_handoff=False):
     if is_lightweight_model(config):
         return _build_local_model_prompt(project_dir, config, today)
 
-    tree = project_tree(project_dir)
+    tree = _cached_tree(project_dir)
     has_vision = bool((config.get("vision") or {}).get("api_key"))
     has_search = bool((config.get("search") or {}).get("api_key"))
     has_image = bool((config.get("image") or {}).get("api_key"))
@@ -340,13 +454,10 @@ def build_system_prompt(project_dir, config, inject_handoff=False):
         caps.append("图片理解（分析用户发送的图片）")
     caps.append("Memory（项目知识记忆系统）")
 
-    memory_prompt = memory.build_memory_prompt(project_dir)
+    memory_prompt = _cached_memory_prompt(project_dir)
     # 已生效的决策单独注入：它是"不重复讨论已定方案"的唯一依据，
     # 也是长项目里新会话最缺的一块（错误经验解决"别再踩坑"，决策解决"为什么这么定"）
-    try:
-        decisions_prompt = memory.build_decisions_prompt(project_dir)
-    except Exception:
-        decisions_prompt = ""
+    decisions_prompt = _cached_decisions_prompt(project_dir)
     rules_prompt = load_project_rules(project_dir)
 
     # ★ 2026-09-23 省 token 优化 #6：记忆/决策注入裁剪。
@@ -636,15 +747,13 @@ Git Bash/POSIX，agent 按 POSIX 语法跑命令全部失败、浪费多轮。�
 {agents_prompt if agents_prompt else '（当前没有可用的子 Agent 角色定义。）'}
 
 ══════════════════════════════════════════════
-【项目结构概览】
+【以下为易变内容（随项目/记忆更新而变化，置于末尾以保持上方固定提示的缓存前缀稳定）】
 ══════════════════════════════════════════════
+
+【项目结构概览】
 {tree if tree else '（空目录）'}
 
 {repo_map_prompt}
-
-══════════════════════════════════════════════
-【已注入的项目记忆（置于末尾：本区块随记忆/决策更新而变化，放在最后可避免污染上方固定提示的缓存前缀）】
-══════════════════════════════════════════════
 
 {memory_prompt}
 {decisions_prompt}

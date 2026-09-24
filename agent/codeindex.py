@@ -952,18 +952,21 @@ class CodeIndex:
             else:
                 self._file_importance = {f: 0.5 for f in rank}
 
-    def build(self, force=False):
+    def build(self, force=False, progress_cb=None):
         """Build / refresh the index, with persistent cache + incremental update.
 
         force=True 时强制全量重建。否则：
           1) 索引仍新鲜 → 直接加载；
           2) 只有少量文件变动 → 增量重建（只重索引变动的文件）；
           3) 变动过大 → 全量重建。
+
+        progress_cb：可选回调，签名 ``cb(msg: str) -> None``，用于向前端
+        推送冷建索引的实时进度（walk→读取→分词→向量化四阶段）。
         """
         with self._build_lock:
-            self._build_impl(force=force)
+            self._build_impl(force=force, progress_cb=progress_cb)
 
-    def _build_impl(self, force=False):
+    def _build_impl(self, force=False, progress_cb=None):
         self._fp_cache = None  # 指纹快照只在单次 build 内有效
         if not force and self.is_index_fresh():
             if self.load_from_disk():
@@ -978,7 +981,7 @@ class CodeIndex:
         if not force and self._try_incremental():
             return
 
-        self._full_build()
+        self._full_build(progress_cb=progress_cb)
 
     def _backfill_vectors(self):
         """向量覆盖不足预算时补齐（纯补齐模式，不重建索引）。"""
@@ -1180,7 +1183,7 @@ class CodeIndex:
     # 语义向量（可选层，失败自动回退 BM25）
     # ──────────────────────────────────────────────
 
-    def _build_vectors(self, pending=None, force=False):
+    def _build_vectors(self, pending=None, force=False, progress_cb=None):
         """把 pending 里的 (doc_id, text) 批量编码成向量并写入索引。
 
         pending 可为 None/空（纯补齐模式）：fresh 短路路径上向量覆盖不足
@@ -1249,6 +1252,11 @@ class CodeIndex:
 
         texts = [t for _, t in final]
         n_chars = sum(len(t) for t in texts)
+        if progress_cb:
+            try:
+                progress_cb(f"向量化：{len(final)} chunks（{n_chars//1000}K chars）编码中…")
+            except Exception:
+                pass
         try:
             vecs = backend.encode(texts)
         except Exception:
@@ -1491,8 +1499,14 @@ class CodeIndex:
         self.save_to_disk()
         return True
 
-    def _full_build(self):
+    def _full_build(self, progress_cb=None):
         """从零全量重建（原 build 的逻辑）。"""
+        def _prog(msg):
+            if progress_cb:
+                try:
+                    progress_cb(msg)
+                except Exception:
+                    pass
         t0 = time.time()
         self._docs = {}
         self._inverted = defaultdict(dict)
@@ -1511,6 +1525,7 @@ class CodeIndex:
         self._chunkless_files = set()
 
         files = self._walk_files()
+        _prog(f"walk 完成：{len(files)} 个文件，开始读取…")
 
         # Phase 1: collect file-level imports to build the dependency graph
         file_contents = {}  # rel -> content
@@ -1526,6 +1541,7 @@ class CodeIndex:
         # 指纹了但读不到内容/纯空白的文件：天然无 chunk，记进健康账
         # （否则账实核对会把它们当"意外残缺"触发永久重建循环）
         self._no_content_files = max(0, len(self._file_mtimes) - len(file_contents))
+        _prog(f"读取完成：{len(file_contents)} 个有内容，开始分词索引…")
 
         # Build dependency graph from imports
         self._build_dependency_graph(file_contents)
@@ -1535,6 +1551,8 @@ class CodeIndex:
         self._vectors = {}
         self._bump_vec_version()
         batch = []
+        n_done = 0
+        n_total = len(file_contents)
         for rel, content in file_contents.items():
             chunks = _split_into_chunks(content)
             start_line = 1
@@ -1544,8 +1562,12 @@ class CodeIndex:
             if len(batch) >= _PARALLEL_BATCH:
                 self._flush_chunk_batch(batch, pending=pending)
                 batch = []
+            n_done += 1
+            if n_done % 200 == 0:
+                _prog(f"分词进度：{n_done}/{n_total} 文件…")
         if batch:
             self._flush_chunk_batch(batch, pending=pending)
+        _prog(f"分词完成：{self._next_doc_id} chunks，计算文件重要度…")
         if self._next_doc_id >= self.max_chunks:
             self._chunks_truncated = True
 
@@ -1557,9 +1579,12 @@ class CodeIndex:
         self._compute_file_importance()
 
         # 语义向量最后编：补齐排序要用刚算好的文件重要度
-        nvec = self._build_vectors(pending, force=True)
+        nvec = self._build_vectors(pending, force=True, progress_cb=progress_cb)
         if nvec:
             self._build_time = time.time() - t0
+
+        _prog(f"索引构建完成：{self._next_doc_id} chunks，{nvec} 向量，"
+              f"耗时 {self._build_time:.1f}s")
 
         # Auto-save to disk for next time
         self.save_to_disk()

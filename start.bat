@@ -72,6 +72,14 @@ for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":8999" ^| findstr "LI
 
 ping -n 2 127.0.0.1 >nul
 
+REM ------------------------------------------------------------
+REM Large-project indexing limits (50K+ files / 500K+ lines)
+REM ------------------------------------------------------------
+set "AGENTSTUDIO_INDEX_MAX_FILES=100000"
+set "AGENTSTUDIO_INDEX_MAX_CHUNKS=300000"
+set "AGENTSTUDIO_INDEX_SCAN_LIMIT=500000"
+set "AGENTSTUDIO_EMB_MAX_CHUNKS=80000"
+
 echo Starting Agent Studio...
 start "Agent Studio Server" "%PYTHON_PATH%" run_with_log.py
 ping -n 5 127.0.0.1 >nul
