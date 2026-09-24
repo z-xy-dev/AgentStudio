@@ -85,6 +85,9 @@ d = gitpanel.git_diff(tmp, "a.txt")
 check("diff 输出包含改动", "hello changed" in d["out"], d["out"][:80])
 d = gitpanel.git_diff(tmp, "a.txt", staged=True)
 check("staged diff 为空（未暂存改动）", d["ok"] and d["out"].strip() == "", d["out"][:80])
+# 空 path = 整个仓库（2026-09-24 修复：旧实现拼 `git diff -- ` 空 pathspec，git 报 128）
+d = gitpanel.git_diff(tmp, "")
+check("空 path 返回整仓 diff 不报错", d["ok"] and "hello changed" in d["out"], d)
 rm = gitpanel.git_remotes(tmp)
 check("remotes 为空列表不报错", rm["ok"] and rm["remotes"] == [], rm)
 
@@ -197,7 +200,7 @@ p2 = gitpanel.build_commit_message_prompt(big)
 check("长 diff 被截断到限长", len(gitpanel.build_commit_message_prompt(big)) < len(big), len(p2))
 
 print("== 16. 源码断言：AI 生成与大预览面板 ==")
-_srv = io.open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
+_srv = "".join(io.open(p, encoding="utf-8").read().replace("@bp.route", "@app.route") for p in ([os.path.join(ROOT, "server.py")] + sorted(__import__("glob").glob(os.path.join(ROOT, "webapp", "*.py")))))
 check("server.py 有 /api/git/ai-message 路由", "/api/git/ai-message" in _srv)
 _idx = io.open(os.path.join(ROOT, "index.html"), encoding="utf-8").read()
 check("index.html 有大预览弹窗", 'id="gitDiffModal"' in _idx and 'id="gdBody"' in _idx)

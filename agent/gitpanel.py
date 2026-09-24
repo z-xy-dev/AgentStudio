@@ -183,7 +183,11 @@ def git_diff(project_dir, path, staged=False, untracked=False):
     if untracked:
         return _untracked_diff(project_dir, path)
     args = ["diff", "--cached"] if staged else ["diff"]
-    return run_git(project_dir, args + ["--", path])
+    # path 为空 = 整个仓库；不能拼 `git diff -- `（空 pathspec 会被 git 直接拒绝，
+    # 报 "empty string is not a valid pathspec"，exit 128——2026-09-24 实测）。
+    if path:
+        args += ["--", path]
+    return run_git(project_dir, args)
 
 
 def _untracked_diff(project_dir, path, max_lines=400):

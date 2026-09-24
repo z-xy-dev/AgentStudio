@@ -36,6 +36,12 @@ _EMB_BUDGET_DEFAULT = int(os.environ.get("AGENTSTUDIO_EMB_MAX_CHUNKS", "20000"))
 # 语义查询向量缓存条数（相同查询不重复打 API）
 _SEM_QUERY_CACHE_MAX = 64
 
+# 语义检索的最小有效块长度（去空白后的字符数）。短于此的 chunk 不参与向量检索：
+# 13 字节的 fixture（如内容只有 "django/django"）的嵌入向量会漂向嵌入空间中心
+# （hubness 现象），跟任何查询的余弦都偏高——2026-09-24 Django 实测能以 0.55
+# 压过真代码块的 0.44，把垃圾文件顶到 top1。建向量与查询两处共用同一判据。
+_SEM_MIN_CHARS = 32
+
 # ──────────────────────────────────────────────
 # Configuration
 # ──────────────────────────────────────────────
@@ -1153,8 +1159,12 @@ class CodeIndex:
         for did, text in todo:
             if not text and did in self._docs:
                 text = self._read_doc_text(self._docs[did])
-            if text:
-                final.append((did, text))
+            if not text:
+                continue
+            # 过短块不进向量库（hubness 污染，见 _SEM_MIN_CHARS 注释）
+            if len("".join(text.split())) < _SEM_MIN_CHARS:
+                continue
+            final.append((did, text))
         if not final:
             return 0
 
@@ -1639,12 +1649,36 @@ class CodeIndex:
             })
         return results
 
+    def _filter_short_chunks(self, sem_scores, keep):
+        """过滤内容过短的语义候选（hubness 污染，见 _SEM_MIN_CHARS 注释）。
+
+        已建索引里可能残留短块向量（门槛上线前建的），查询侧再挡一道就
+        不用为了一次修复重建全库。逐个读盘核对内容，直到凑满 keep 个或
+        候选取尽；文件已删/读失败的候选一并剔除。
+        """
+        out = []
+        for did, s in sem_scores:
+            doc = self._docs.get(did)
+            if doc is None:
+                continue
+            text = self._read_doc_text(doc)
+            if len("".join(text.split())) < _SEM_MIN_CHARS:
+                continue
+            out.append((did, s))
+            if len(out) >= keep:
+                break
+        return out
+
     def _semantic_only_results(self, query, top_k):
         """纯语义检索结果（BM25 无 token 可用时）：整句编码 → 余弦 top-k。"""
         qvec = self._semantic_query(query)
         if not qvec:
             return []
-        sem_scores = self._semantic_scores(qvec, top_n=max(50, top_k * 5))
+        # 多取 3 倍候选再过滤，防止短块垃圾在 top-n 窗口里挤掉真结果
+        sem_scores = self._semantic_scores(qvec, top_n=max(50, top_k * 5) * 3)
+        if not sem_scores:
+            return []
+        sem_scores = self._filter_short_chunks(sem_scores, max(50, top_k * 5))
         if not sem_scores:
             return []
         max_s = sem_scores[0][1] if sem_scores[0][1] > 0 else 1

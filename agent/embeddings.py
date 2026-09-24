@@ -103,6 +103,13 @@ class RemoteBackend(EmbeddingBackend):
         # keep-alive 会话：裸 requests.post 每次重做 TLS 握手（实测单查询
         # 1.2s 里大头是握手），Session 复用连接后 ~0.4s
         self._session = _rq.Session() if _rq else None
+        # ★ 不信任环境代理变量：requests 的 trust_env 会把 HTTP(S)_PROXY 拿来
+        # 用（proxies=None 时回退到会话级代理），宿主 shell 若带代理 env，
+        # 打国内 embedding 端点（智谱等）会全部失败且极难复现——2026-09-24
+        # 实锤：server 从带代理的 shell 启动 → 探测全部走 127.0.0.1:56539 →
+        # 后端 None → 索引重建时向量全丢。要走代理必须在 config 里显式配。
+        if self._session is not None:
+            self._session.trust_env = False
 
     def _endpoint(self):
         if self.base_url.endswith("/embeddings"):
