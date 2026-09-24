@@ -2567,6 +2567,10 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     # 用户会误以为"它没在执行"。这里记录最近工具动作，供轮次边界提醒用。
     _last_tool_action = ""
     _todo_nudge_count = 0
+    # ★ 收尾拦截：模型说"做完了"但任务列表还有未完成时，先给它一次自纠机会
+    #   （2026-09-25 主人"保证执行完所有任务才能停止"）。只给一次——
+    #   否则模型若反复空转就会卡在这里出不来。第二次要停就放行，但通知用户。
+    _todo_wrapup_nudged = False
 
     while turn < max_turns:
         turn += 1
@@ -3603,6 +3607,41 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                           f"\n\n[已自动续写 {auto_continue_count} 次，达上限后停止。"
                           f"请发「继续」让 AI 接着写，或拆任务到新会话。]"})
                     # 不再 continue，自然落到收尾
+                # ★ 收尾拦截（2026-09-25 主人"保证执行完所有任务才能停止"）：
+                #   模型准备收尾了，但任务列表还挂着未完成项。
+                #   旧行为 = 直接结束 + 提示用户"发『继续』" —— 把继续的负担丢给用户，
+                #   主人反馈的"没完成任务就停了"就是这里。
+                #   现在先给模型一次自纠机会：要么接着做完，要么把确实不必做的
+                #   标成 completed/cancelled 再说总结。**只给一次**（下面有兜底），
+                #   否则模型若反复输出总结就永远出不来。
+                if turn_finish_reason != "length" and not _todo_wrapup_nudged:
+                    _wrap_pending = []
+                    try:
+                        _ws = getattr(toolmod, '_TODO_STORE', []) or []
+                        _wrap_pending = [t for t in _ws
+                                         if isinstance(t, dict)
+                                         and t.get("status") in ("in_progress", "pending")]
+                    except Exception:
+                        _wrap_pending = []
+                    if _wrap_pending:
+                        _todo_wrapup_nudged = True
+                        _wp_lines = "\n".join(
+                            "  - [ ] " + ((_t.get("content") or "").strip()[:80])
+                            for _t in _wrap_pending[:8])
+                        _log(f"收尾拦截：还有 {len(_wrap_pending)} 项未完成，要求模型处理后再收尾")
+                        # ★ 出错必须吭声：让用户知道 AI 被要求接着做，而不是又卡住了
+                        emit({"type": "notice", "text":
+                              f"⏳ 回复本要收尾，但任务列表还有 {len(_wrap_pending)} 项未完成，"
+                              f"已要求 AI 处理完再收尾。"})
+                        messages.append({"role": "user", "content":
+                            "【系统提醒】你准备收尾了，但任务列表里还有 "
+                            + str(len(_wrap_pending)) + " 项未完成：\n" + _wp_lines + "\n"
+                            "请二选一，**不要用文字解释代替行动**：\n"
+                            "  ① 确实还没做完 → 立刻继续调用工具把它做完，做完再收尾；\n"
+                            "  ② 其实已完成或不再需要 → 调用 TaskUpdate 把它标成 completed"
+                            "（或说明为何取消），然后给出最终总结。\n"
+                            "不要在没有实际行动的情况下重复一遍已有的总结。"})
+                        continue
                 # ★ 模型返回文字≠任务全做完：不自动标记完成，而是提醒用户哪些没完成。
                 #   旧逻辑把 in_progress/pending 一律标 completed，导致回归测试还没跑完
                 #   就显示 ✓（2026-09-24 截图反馈）。现在保留真实状态，让用户自己判断。
