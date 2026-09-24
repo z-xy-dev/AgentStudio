@@ -3438,6 +3438,11 @@ def run_agent(new_user, history, project_dir, config, emit,
     run_id = uuid.uuid4().hex[:12]
     user_text = (new_user or {}).get("content", "")
     trace = harness.TraceRecorder(conv_id, config, user_text=user_text, run_id=run_id)
+    # 实时观测（2026-09-23）：登记运行中状态 + tap 住 emit 流拿"工具正在执行"
+    # 事件。旁路逻辑，观测层故障不影响本次 run（observability 内部全兜底）。
+    from . import observability as _obs
+    _obs.register(conv_id, trace, turn_id=turn_id)
+    emit = _obs.wrap_emit(conv_id, emit)
     # handoff 落盘用的消息容器：优先复用 produced_out（异常时调用方仍拿得到的
     # 那份），否则自己兜一份。异常分支里 produced 可能未绑定，必须提前备好。
     _handoff_msgs = produced_out if produced_out is not None else []

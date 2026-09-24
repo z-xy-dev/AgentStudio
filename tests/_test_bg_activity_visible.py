@@ -34,7 +34,7 @@ def check(desc, cond, detail=None):
         _FAILS.append(desc)
 
 
-srv = open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
+srv = "".join(open(p, encoding="utf-8").read().replace("@bp.route", "@app.route") for p in ([os.path.join(ROOT, "server.py")] + sorted(__import__("glob").glob(os.path.join(ROOT, "webapp", "*.py")))))
 js = open(os.path.join(ROOT, "static", "js", "app.events.js"), encoding="utf-8").read()
 
 print("== 1. server.py bemit 实时转发 ==")

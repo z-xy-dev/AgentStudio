@@ -30,7 +30,7 @@ const appjs = getAppSource();
 const BRIDGE = path.join(ROOT, 'agent', 'wechat_bridge.py');
 const bridgePy = fs.existsSync(BRIDGE) ? fs.readFileSync(BRIDGE, 'utf8') : '';
 const SERVER_PY = path.join(ROOT, 'server.py');
-const serverPy = fs.existsSync(SERVER_PY) ? fs.readFileSync(SERVER_PY, 'utf8') : '';
+const serverPy = (fs.existsSync(SERVER_PY) ? fs.readFileSync(SERVER_PY, 'utf8') : '') + fs.readdirSync(path.join(ROOT, 'webapp')).filter(f => f.endsWith('.py')).map(f => fs.readFileSync(path.join(ROOT, 'webapp', f), 'utf8')).join('').replace(/@bp.route/g, '@app.route');
 
 let pass = 0, fail = 0;
 const failures = [];

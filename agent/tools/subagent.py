@@ -14,6 +14,7 @@ import difflib
 from collections import OrderedDict
 
 from .. import providers
+from .. import substate
 from ..ignore import load_ignore
 from .helpers import (
     _tool_log,
@@ -195,7 +196,8 @@ def _compact_sub_messages(messages, budget, overhead):
 
 
 def _subagent(project_dir, task, focus_files=None, mode="standard", extra_context="",
-              config=None, emit=None, abort_check=None, agent=""):
+              config=None, emit=None, abort_check=None, agent="",
+              conv_id="", turn_id=""):
     """SubAgent tool: delegate a sub-task to an independent child agent.
 
     The sub-agent runs a mini agent loop with its own context and tool access.
@@ -245,6 +247,24 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     # 不碰主 Agent 的列表（否则主列表被整个冲掉，见 task._store_for 的注释）。
     # 并行跑多个 SubAgent 时各自 scope 不同，也不会互相踩。
     scope = "sub_%s" % uuid.uuid4().hex[:10]
+
+    # ★ 子 Agent 运行态落盘（substate，2026-09-23）：主 Agent 的 turn 级
+    #   runstate 看不到子 Agent 内部进度（子工具事件不发主 UI）。这里启动时
+    #   登记检查点、每轮边界轻量更新（substate 内部 3 秒节流），服务崩溃后
+    #   主任务 resume 时能看到"这个子任务做到第几轮、最后在干什么、结论片段"，
+    #   续跑时从断点接着做而不是从零重跑。没有 conv_id/turn_id（测试直调等
+    #   场景）就跳过，行为与旧版完全一致。
+    _persist = bool(conv_id and turn_id)
+    if _persist:
+        try:
+            substate.start(conv_id, turn_id, scope, task, mode,
+                           agent_def["name"] if agent_def else "", mc["max_turns"])
+        except Exception:
+            _persist = False  # 落盘失败绝不影响子任务本身
+    try:
+        from .task import _SUB_TODO_STORES
+    except Exception:
+        _SUB_TODO_STORES = {}
 
     if emit:
         file_info = f"，关注 {len(focus_files)} 个文件" if focus_files else ""
@@ -377,11 +397,13 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
     turn = 0
     max_turns = mc["max_turns"]
     final_output = ""
+    _sub_status = substate.STATUS_DONE  # 收尾状态：done/aborted/error
 
     try:
         while turn < max_turns:
             if abort_check and abort_check():
                 final_output = "[子 Agent 被中断]"
+                _sub_status = substate.STATUS_ABORTED
                 break
 
             turn += 1
@@ -416,11 +438,13 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
             if tool_calls:
                 # Execute tool calls
                 tool_results = []
+                last_tool_names = []
                 for tc in tool_calls:
                     # providers 的 calls 形状: {id, function:{name, arguments:JSON串}}
                     fn = tc.get("function") or {}
                     tc_id = tc.get("id", "") or f"call_{uuid.uuid4().hex[:8]}"
                     tc_name = fn.get("name", "")
+                    last_tool_names.append(tc_name)
                     try:
                         tc_args = json.loads(fn.get("arguments") or "{}")
                     except Exception:
@@ -484,9 +508,29 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
                 # Add tool results
                 messages.extend(tool_results)
 
+                # ★ 每轮边界更新子任务检查点（substate 内部 3 秒节流，非每轮写盘）
+                if _persist:
+                    try:
+                        _todos = [dict(t) for t in (_SUB_TODO_STORES.get(scope) or [])]
+                    except Exception:
+                        _todos = []
+                    try:
+                        substate.update(scope, conv_id, turn_id, turn=turn,
+                                        last_action=", ".join(last_tool_names),
+                                        conclusion=assistant_content,
+                                        todos=_todos)
+                    except Exception:
+                        pass
+
             elif assistant_content:
                 # Final answer from sub-agent
                 final_output = assistant_content
+                if _persist:
+                    try:
+                        substate.update(scope, conv_id, turn_id, turn=turn,
+                                        conclusion=final_output, force=True)
+                    except Exception:
+                        pass
                 break
 
             else:
@@ -498,6 +542,15 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
 
     except Exception as e:
         final_output = f"[子 Agent 错误] {type(e).__name__}: {e}"
+        _sub_status = substate.STATUS_ERROR
+
+    # ★ 子任务收尾：显式 finish（done/aborted/error），防止被启动扫描误判成
+    #   interrupted；崩溃场景收不到这里，检查点留 running → scan_interrupted 兜底。
+    if _persist:
+        try:
+            substate.finish(scope, conv_id, turn_id, _sub_status)
+        except Exception:
+            pass
 
     # ★ 上下文压缩必须**回告**（2026-09-23）。压缩是静默改变的上下文状态：
     #   子 Agent 的做法/结论如果建立在"被老化的输出"上，主 Agent 必须知道，

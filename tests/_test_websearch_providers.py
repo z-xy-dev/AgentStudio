@@ -77,7 +77,7 @@ check("错误分支不抛出而是返回字符串", isinstance(res2, str) and re
 
 print("== 6. 额度展示（用量面板）==")
 import io as _io
-srv = _io.open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
+srv = "".join(_io.open(p, encoding="utf-8").read().replace("@bp.route", "@app.route") for p in ([os.path.join(ROOT, "server.py")] + sorted(__import__("glob").glob(os.path.join(ROOT, "webapp", "*.py")))))
 from _appsrc import get_app_source
 js = get_app_source()
 css = _io.open(os.path.join(ROOT, "static", "css", "app.css"), encoding="utf-8").read()

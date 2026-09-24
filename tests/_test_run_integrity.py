@@ -129,7 +129,7 @@ finally:
 print("== D. 源码留痕 ==")
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 loop_src = open(os.path.join(root, "agent", "loop.py"), encoding="utf-8").read()
-srv_src = open(os.path.join(root, "server.py"), encoding="utf-8").read()
+srv_src = "".join(open(p, encoding="utf-8").read().replace("@bp.route", "@app.route") for p in ([os.path.join(root, "server.py")] + sorted(__import__("glob").glob(os.path.join(root, "webapp", "*.py")))))
 prov_src = open(os.path.join(root, "agent", "providers.py"), encoding="utf-8").read()
 check("error 分支保留 partial", "_err_partial = \"\".join(text_buf)" in loop_src)
 check("produced_out 容器透传", "produced_out=produced_out" in loop_src

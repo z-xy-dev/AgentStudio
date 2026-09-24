@@ -145,8 +145,10 @@ console.log('[7] 后端仍下发 peak_windows（真源不失效）');
   check('harness 定义了 _PEAK_WINDOWS_BJ', /_PEAK_WINDOWS_BJ\s*=\s*\(\(9,\s*12\),\s*\(14,\s*18\)\)/.test(H));
   check('harness 暴露 peak_windows_bj()', /def peak_windows_bj\(/.test(H));
   check('_peak_now 复用同一常量', /return any\(a <= h < b for a, b in _PEAK_WINDOWS_BJ\)/.test(H));
-  // server.py 要在 /api/balance 里下发
-  const S = fs.readFileSync(path.join(__dirname, '..', 'server.py'), 'utf8');
+  // server.py 要在 /api/balance 里下发（2026-09-23 拆分后实现位于 webapp/routes_config.py）
+  const S = fs.readFileSync(path.join(__dirname, '..', 'server.py'), 'utf8')
+    + fs.readdirSync(path.join(__dirname, '..', 'webapp')).filter(f => f.endsWith('.py'))
+        .map(f => fs.readFileSync(path.join(__dirname, '..', 'webapp', f), 'utf8')).join('');
   check('server 在 /api/balance 下发 peak_windows', /"peak_windows": pw/.test(S));
   check('前端 fetchBalances 消费 peak_windows', /d\.peak_windows/.test(src));
 }

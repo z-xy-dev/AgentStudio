@@ -139,7 +139,7 @@ check("conv_id 里的穿越被挡", ".." not in os.path.basename(os.path.dirname
 check("turn_id 里的分隔符被挡", os.path.basename(p).count(os.sep) == 0, p)
 
 print("\n== I. server.py 接线 ==")
-srv = open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
+srv = "".join(open(p, encoding="utf-8").read().replace("@bp.route", "@app.route") for p in ([os.path.join(ROOT, "server.py")] + sorted(__import__("glob").glob(os.path.join(ROOT, "webapp", "*.py")))))
 check("import runstate", "import agent.runstate as runstate" in srv)
 check("chat_agent 里 start", "runstate.start(conv[" in srv)
 check("emit 里更新进度", "runstate.update(turn_id" in srv)

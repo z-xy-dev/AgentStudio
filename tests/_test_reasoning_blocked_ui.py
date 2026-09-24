@@ -47,7 +47,7 @@ P._REASONING_BLOCKED.clear()
 
 print()
 print("== 2. /api/config 真的把 blocked 标记下发（前端据此画 ⚠️）==")
-srv = io.open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
+srv = "".join(io.open(p, encoding="utf-8").read().replace("@bp.route", "@app.route") for p in ([os.path.join(ROOT, "server.py")] + sorted(__import__("glob").glob(os.path.join(ROOT, "webapp", "*.py")))))
 check("get_config 里读了 is_reasoning_blocked", "is_reasoning_blocked" in srv)
 check("给命中的槽位打 reasoning_blocked 标记",
       'm["reasoning_blocked"] = True' in srv)

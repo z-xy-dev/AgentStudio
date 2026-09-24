@@ -36,7 +36,19 @@ def check(name, cond, extra=""):
 
 
 def read(p):
-    with io.open(os.path.join(ROOT, p), "r", encoding="utf-8") as f:
+    fp = os.path.join(ROOT, p)
+    if p == "server.py":
+        # 2026-09-23 blueprint 拆分：服务端源码分布在 server.py + webapp/*.py，
+        # 合并读取并把 @bp.route 归一化回 @app.route（机械改名，断言语义不变）。
+        import glob as _glob
+        parts = []
+        with io.open(fp, "r", encoding="utf-8") as f:
+            parts.append(f.read())
+        for q in sorted(_glob.glob(os.path.join(ROOT, "webapp", "*.py"))):
+            with io.open(q, "r", encoding="utf-8") as f:
+                parts.append(f.read())
+        return "\n".join(parts).replace("@bp.route", "@app.route")
+    with io.open(fp, "r", encoding="utf-8") as f:
         return f.read()
 
 

@@ -24,7 +24,7 @@ def check(name, cond, extra=""):
 from _appsrc import get_app_source
 app_src = get_app_source()
 pnl_src = io.open(os.path.join(ROOT, "static", "js", "panels.js"), encoding="utf-8").read()
-srv_src = io.open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
+srv_src = "".join(io.open(p, encoding="utf-8").read().replace("@bp.route", "@app.route") for p in ([os.path.join(ROOT, "server.py")] + sorted(__import__("glob").glob(os.path.join(ROOT, "webapp", "*.py")))))
 
 print("== 1. 后端接口存在 ==")
 check("server.py 有 /api/slash-commands 路由", "/api/slash-commands" in srv_src)

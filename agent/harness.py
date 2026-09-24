@@ -20,6 +20,15 @@ import time
 import uuid
 import threading
 
+# 实时观测层（2026-09-23）：TraceRecorder 记录每一步时同步喂给 observability，
+# 让 /api/runs/live 能在任务运行中看到进度与卡住告警。单向依赖（harness ->
+# observability，observability 不反向 import harness），观测层任何异常都不影响轨迹。
+from . import observability as _obs
+
+# 运行中增量落盘的最小间隔（秒）：长任务每一步都全量重写 JSON 会是 O(n²)，
+# 节流到 2 秒一次 —— 崩溃时最多丢最近 2 秒的步骤，换来 trace 中途不丢。
+_INCREMENTAL_PERSIST_SECS = 2.0
+
 # Base directory for persisted traces; set at startup via set_trace_dir().
 _TRACE_DIR = None
 _LOCK = threading.Lock()
@@ -316,8 +325,36 @@ class TraceRecorder:
         }
         self.status = "running"
         self.duration = None
+        # 增量落盘节流（见 _persist_throttled）
+        self._last_persist = 0.0
 
     # ── recording API ────────────────────────────────────────────────
+    def _after_step(self, node):
+        """每记一步的公共收尾：喂观测层 + 节流增量落盘。
+
+        观测层是旁路，任何异常都不能影响 run 本身（与 persist 同一哲学）。
+        """
+        try:
+            _obs.touch_step(self.conv_id, node)
+        except Exception:
+            pass
+        self._persist_throttled()
+
+    def _persist_throttled(self):
+        """运行中增量落盘：距上次落盘超过阈值才真正重写文件。
+
+        价值：长任务跑到几十分钟时进程崩溃/被杀，此前 trace 完全丢失
+        （finish 永远执行不到），现在最多丢 _INCREMENTAL_PERSIST_SECS 内的步骤。
+        """
+        now = time.time()
+        if now - self._last_persist < _INCREMENTAL_PERSIST_SECS:
+            return
+        self._last_persist = now
+        try:
+            self.persist()
+        except Exception:
+            pass
+
     def record_model_call(self, model_id, prompt_tokens, completion_tokens,
                           latency, finish_reason=None, cache_hit_tokens=0):
         price = resolve_pricing(self.config, model_id)
@@ -342,6 +379,7 @@ class TraceRecorder:
         self.totals["cache_hit_tokens"] = self.totals.get("cache_hit_tokens", 0) + node["cache_hit_tokens"]
         # 换算成人民币再累加，否则 USD 模型与 CNY 模型的花费会被当成同一个数相加
         self.totals["cost"] += to_cny(cost, node["currency"], self.config)
+        self._after_step(node)
 
     def record_tool_call(self, name, status, duration=None, error=None):
         node = {
@@ -357,6 +395,7 @@ class TraceRecorder:
         self.totals["tool_calls"] += 1
         if status == "error" or error:
             self.totals["errors"] += 1
+        self._after_step(node)
 
     def record_budget_action(self, action, detail=None, saved_tokens=0):
         node = {"kind": "budget", "action": action}
@@ -384,6 +423,11 @@ class TraceRecorder:
         self.duration = round(time.time() - self.start, 2)
         self.totals["cost"] = round(self.totals["cost"], 6)
         self.persist()
+        # 从实时观测层注销（按 recorder 身份，防误删同会话的新 run）
+        try:
+            _obs.unregister(self)
+        except Exception:
+            pass
 
     def to_dict(self):
         return {

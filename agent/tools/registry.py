@@ -859,6 +859,8 @@ def execute(name, args, ctx):
             config=ctx.get("config"),
             emit=ctx.get("emit"),
             abort_check=ctx.get("abort_check"),
+            conv_id=ctx.get("conv_id", ""),
+            turn_id=ctx.get("turn_id", ""),
         ), []
 
     if name == "Skill":

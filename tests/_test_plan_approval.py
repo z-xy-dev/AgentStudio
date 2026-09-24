@@ -30,7 +30,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-_SERVER_SRC = open(os.path.join(_ROOT, "server.py"), encoding="utf-8").read()
+_SERVER_SRC = "".join(open(p, encoding="utf-8").read().replace("@bp.route", "@app.route") for p in ([os.path.join(_ROOT, "server.py")] + sorted(__import__("glob").glob(os.path.join(_ROOT, "webapp", "*.py")))))
 _TASK_SRC = open(os.path.join(_ROOT, "agent", "tools", "task.py"), encoding="utf-8").read()
 _EVENTS_SRC = open(os.path.join(_ROOT, "static", "js", "app.events.js"), encoding="utf-8").read()
 _PLAN_SRC = open(os.path.join(_ROOT, "static", "js", "app.plan.js"), encoding="utf-8").read()

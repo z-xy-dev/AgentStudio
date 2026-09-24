@@ -55,7 +55,10 @@ def check(name, cond, extra=""):
 LOOP_PATH = os.path.join(ROOT, "agent", "loop.py")
 SERVER_PATH = os.path.join(ROOT, "server.py")
 LOOP_SRC = io.open(LOOP_PATH, encoding="utf-8").read()
-SERVER_SRC = io.open(SERVER_PATH, encoding="utf-8").read()
+SERVER_SRC = io.open(SERVER_PATH, encoding="utf-8").read() + "".join(
+    io.open(p, encoding="utf-8").read()
+    for p in sorted(__import__("glob").glob(os.path.join(ROOT, "webapp", "*.py")))
+).replace("@bp.route", "@app.route")
 RENDER_SRC = io.open(os.path.join(ROOT, "static", "js", "app.render.js"), encoding="utf-8").read()
 EVENTS_SRC = io.open(os.path.join(ROOT, "static", "js", "app.events.js"), encoding="utf-8").read()
 UI_SRC = io.open(os.path.join(ROOT, "static", "js", "app.ui.js"), encoding="utf-8").read()
