@@ -153,6 +153,59 @@ def _finalize_bash_text(text, project_dir):
     except Exception:
         return text
 
+# ── 睡眠式等待闸（2026-09-25 根治）────────────────────────────────────────
+#   实测（主人反馈"没完成任务就停了"）：AI 拿 `ping -n 200 127.0.0.1 >nul`
+#   当 sleep 等后台日志，一睡 3 分 21 秒。两个硬伤：
+#     ① 界面静止 3 分钟——轮次不推进 → 后端心跳不发（只在 turn%12 边界发）
+#        → 用户无法区分"在等"和"死了"；
+#     ② 睡醒还得再调一次命令看结果，白烧一整轮（这次睡完退出码还是 1）。
+#   本质上它在"轮询等待"，而这有正当做法，所以≥30 秒的睡眠一律拒绝执行，
+#   并把正确做法直接回给模型（提示词会被忽略，闸不会）。
+#
+#   ★ 只认真正的睡眠惯用法，两个刻意的边界：
+#     - `timeout N cmd` 是"限时运行命令"，不是睡眠，**绝不拦**（否则误伤）；
+#     - `ping -n 3` 是测连通性，靠阈值放行 —— 不猜不确定之事。
+SLEEP_GUARD_MIN_SEC = int(os.environ.get("AGENTSTUDIO_SLEEP_GUARD_MIN_SEC", "30"))
+
+_SLEEP_WAIT_PATTERNS = (
+    re.compile(r"ping\s+-\w*\s*n\s+(\d+)", re.I),
+    re.compile(r"(?:^|[&|;\s])sleep\s+(\d+)", re.I),
+    re.compile(r"Start-Sleep\s+(?:-Seconds\s+|-s\s+)?(\d+)", re.I),
+)
+
+def sleep_wait_in_command(command):
+    """命令里"凑合睡眠等待"的秒数；不是睡眠（或低于阈值）返回 0。"""
+    try:
+        s = str(command or "")
+        for pat in _SLEEP_WAIT_PATTERNS:
+            m = pat.search(s)
+            if not m:
+                continue
+            try:
+                n = int(m.group(1))
+            except Exception:
+                continue
+            if n >= SLEEP_GUARD_MIN_SEC:
+                return n
+    except Exception:
+        return 0
+    return 0
+
+def _sleep_wait_guard_message(sec, command):
+    """被拒绝时回给模型的话：说清为什么不行 + 给两条能立刻用的替代做法。"""
+    return (
+        f"【这条命令被拒绝执行：不要用睡眠来等待】\n"
+        f"命令里的 `ping -n` / `sleep` 是在凑合等待约 {sec} 秒。两个硬伤：\n"
+        f"  1. 界面会静止 {sec} 秒 —— 期间轮次不推进、没有任何进度输出，"
+        f"用户无法区分「在等」和「挂了」；\n"
+        f"  2. 睡醒后你还得再调一次命令看结果，白烧一整轮。\n"
+        f"正确做法（选一条）：\n"
+        f"  A. 前台直接跑完整的那条命令，把 timeout 调到足够大（如 timeout=600）；"
+        f"命令一结束你就直接拿到输出，不需要等、也不需要轮询。\n"
+        f"  B. 用 background=true 后台跑，输出会落到日志文件，之后用 Read 读日志看结果。\n"
+        f"被拒绝的命令：{str(command or '')[:120]}"
+    )
+
 # ★ 后台任务默认超时（2026-09-19 根治）：prod-build 测试在子进程不退出时，
 #   watcher 永远等不到 proc.wait() 返回，整个任务冻在 "running"。硬封顶
 #   600s，超时即 taskkill 整棵进程树 + 落盘标记，agent 下次 poll 看到

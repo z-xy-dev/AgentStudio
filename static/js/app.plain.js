@@ -284,7 +284,9 @@ const PLAIN_WAIT_RULES = [
   [/ping\s+-\w*\s*n\s+(\d+)/i, 1],
   [/(?:^|[&|;\s])sleep\s+(\d+)/i, 1],
   [/Start-Sleep\s+(?:-Seconds\s+|-s\s+)?(\d+)/i, 1],
-  [/(?:^|[&|;]\s*)timeout\s+(?:\/t\s+)?(\d+)/i, 1],
+  // ★ 只认 Windows 的 `timeout /t N`（纯等待）。
+  //   Linux 的 `timeout N cmd` 是"限时运行命令"，不是睡眠 —— 判成等待会误导。
+  [/(?:^|[&|;]\s*)timeout\s+\/t\s+(\d+)/i, 1],
 ];
 
 function plainWaitIntent(s) {

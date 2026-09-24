@@ -639,6 +639,9 @@ def build_system_prompt(project_dir, config, inject_handoff=False):
 3. 修改代码前先读取目标文件，确保 old_string 精确匹配（含缩进和空白）。
 4. 执行可能破坏环境的命令（rm -rf、git push --force 等）前，说明影响并等待确认。
 5. 启动服务器等长时间命令用 Bash 的 background=true 参数，不要用 start powershell。
+   ★严禁用 `ping -n N` / `sleep N` / `Start-Sleep` 凑合等待（这类命令会被直接拒绝执行）：
+   界面会静止 N 秒且让用户以为任务挂了，睡醒还得再调一次命令看结果，白烧一整轮。
+   需要花时间就前台跑完整命令并把 timeout 调大（如 600），或 background=true 跑完后用 Read 读日志。
 6. 用户要求"画图/生成图片/配图/海报"时调用 ImageGen 工具。
 7. 用户发送图片时用视觉能力分析并回应。
 8. 【重要】无论执行了多少工具操作，最终必须用中文生成一段文字总结，说明你做了什么、发现了什么结果。绝对不能只执行工具就直接结束。

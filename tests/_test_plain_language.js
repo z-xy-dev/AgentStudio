@@ -157,6 +157,11 @@ out.push('\n[9] 等待类命令 → 「等待 N 秒」');
   ok('状态行带 ⏳', /⏳/.test(P.plainStatusLine('Bash', { command: 'ping -n 150 127.0.0.1' })));
 
   // 不能误伤正常命令
+  // ★ 不误伤：Linux 的 `timeout N cmd` 是"限时运行命令"，不是睡眠
+  ok('timeout 600 cmd 不被判成等待',
+    !/等待/.test((P.plainToolAction('Bash', { command: 'timeout 600 bash run.sh' }) || {}).text || ''));
+  ok('Windows 的 timeout /t 10 仍是等待',
+    /等待 10 秒/.test((P.plainToolAction('Bash', { command: 'timeout /t 10' }) || {}).text || ''));
   ok('正常命令不被误判为等待',
     (P.plainToolAction('Bash', { command: 'python _run_all_tests.py' }) || {}).icon !== '⏳');
   ok('等待命令仍保留真实命令（sub 不丢）', /ping/.test(w1.sub || ''), JSON.stringify(w1));

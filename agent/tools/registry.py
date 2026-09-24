@@ -29,6 +29,8 @@ from .codebase import (
 from .exec_cmd import (
     _bash,
     _bash_background,
+    sleep_wait_in_command,
+    _sleep_wait_guard_message,
 )
 
 from .fs import (
@@ -82,13 +84,16 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Bash",
-            "description": "运行 shell 命令（Windows 上实际是 cmd.exe，不是 Git Bash/POSIX）：编译、测试、跑脚本、查文件等。长时间运行的命令（npm run dev / python server.py）设 background=true 后台跑。cwd 可指定工作目录（需在白名单内）。",
+            "description": "运行 shell 命令（Windows 上实际是 cmd.exe，不是 Git Bash/POSIX）：编译、测试、跑脚本、查文件等。"
+                          "★禁止用 `ping -n N`/`sleep N`/`Start-Sleep` 凑合等待——这类命令会被直接拒绝执行；"
+                          "需要花时间的命令请前台跑并把 timeout 调大（如 600），或用 background=true 后台跑后读日志。"
+                          "长时间运行的命令（npm run dev / python server.py）设 background=true 后台跑。cwd 可指定工作目录（需在白名单内）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "要执行的 shell 命令"},
-                    "timeout": {"type": "integer", "description": "超时秒数，默认 30。慢命令（如 npm install）建议 120。", "default": 30},
-                    "background": {"type": "boolean", "description": "true=后台运行并立即返回，用于启动服务器等常驻命令。", "default": False},
+                    "timeout": {"type": "integer", "description": "超时秒数，默认 30。慢命令（如 npm install）建议 120；要跑几分钟的完整任务直接调到 600——不要用 sleep 去等，前台一次跑完最省轮次。", "default": 30},
+                    "background": {"type": "boolean", "description": "true=后台运行并立即返回，用于启动服务器等常驻命令；也用于跑长任务（输出落盘到日志文件，之后用 Read 读日志看结果）。", "default": False},
                     "cwd": {"type": "string", "description": "工作目录（相对或绝对路径，需在白名单内）。不填用项目目录。"}
                 },
                 "required": ["command"],
@@ -770,6 +775,12 @@ def execute(name, args, ctx):
     tool_id = ctx.get("tool_id", "")
     if name == "Bash":
         cmd = args.get("command", "")
+        # ★ 睡眠式等待闸（2026-09-25 根治）：`ping -n 200` 当 sleep 会让界面静止
+        #   数分钟且白烧一轮。放在 background 分支之前，两条执行路径都覆盖。
+        #   拒绝而非执行：提示词会被忽略，闸不会；且回给模型两条正确做法。
+        _sleep_sec = sleep_wait_in_command(cmd)
+        if _sleep_sec:
+            return _sleep_wait_guard_message(_sleep_sec, cmd), []
         timeout = args.get("timeout", 30)
         background = args.get("background", False)
         cwd_arg = args.get("cwd", "")
