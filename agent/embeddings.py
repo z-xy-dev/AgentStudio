@@ -30,7 +30,12 @@ MAX_CHARS = int(os.environ.get("AGENTSTUDIO_EMB_MAX_CHARS", "1500"))
 # 每批最多送多少条。太大容易触发 413 / 超时，太小则请求数暴涨。
 BATCH_SIZE = int(os.environ.get("AGENTSTUDIO_EMB_BATCH", "32"))
 
-_TIMEOUT = (10, 60)
+_TIMEOUT = (10, 120)
+
+# 单批失败重试次数与退避基数（秒）。2026-09-24 实测：全量重建 14 分钟后
+# 一批 ReadTimeout 让所有成果作废——重试 + 保留已成功批次是硬需求。
+_BATCH_RETRIES = 3
+_RETRY_BACKOFF = 2
 
 
 class EmbeddingBackend:
@@ -93,13 +98,16 @@ class RemoteBackend(EmbeddingBackend):
 
     name = "remote"
 
-    def __init__(self, base_url, api_key, model, proxy=None):
+    def __init__(self, base_url, api_key, model, proxy=None, batch_size=None):
         self.base_url = (base_url or "").rstrip("/")
         self.api_key = api_key or ""
         self.model = model or ""
         self.proxy = proxy or ""
         self.dim = 0
         self._dead = False  # 失败一次就拉黑，避免后续每轮都卡超时
+        # 各端点批量上限不同：DashScope(text-embedding-v*) 单请求最多 10 条
+        # （64/25 实测 400 Bad Request，10 实测 OK），其余默认 BATCH_SIZE。
+        self.batch_size = int(batch_size or BATCH_SIZE)
         # keep-alive 会话：裸 requests.post 每次重做 TLS 握手（实测单查询
         # 1.2s 里大头是握手），Session 复用连接后 ~0.4s
         self._session = _rq.Session() if _rq else None
@@ -117,46 +125,60 @@ class RemoteBackend(EmbeddingBackend):
         return self.base_url + "/embeddings"
 
     def encode(self, texts):
+        """批量编码。单批失败**重试后只丢该批**（占位对齐，调用方跳过空向量），
+        绝不因一批超时把已成功的几千批全部作废——2026-09-24 实测：DashScope
+        全量重建 14 分钟，最后一批 ReadTimeout 让 30207 块颗粒无收。"""
         if self._dead or not self._session or not (self.base_url and self.api_key and self.model):
             return None
 
         out = []
-        for i in range(0, len(texts), BATCH_SIZE):
-            batch = [t[:MAX_CHARS] for t in texts[i:i + BATCH_SIZE]]
-            try:
-                r = self._session.post(
-                    self._endpoint(),
-                    headers={
-                        "Authorization": "Bearer " + self.api_key,
-                        "Content-Type": "application/json",
-                    },
-                    json={"model": self.model, "input": batch},
-                    timeout=_TIMEOUT,
-                    proxies=({"http": self.proxy, "https": self.proxy} if self.proxy else None),
-                )
-                # 端点不存在 / 鉴权失败 → 永久拉黑，别再浪费时间
-                if r.status_code in (401, 403, 404, 405):
-                    _log.info("embedding 端点不可用（HTTP %s），本次会话禁用向量检索", r.status_code)
-                    self._dead = True
-                    return None
-                if r.status_code != 200:
-                    _log.warning("embedding 请求失败 HTTP %s: %s", r.status_code, r.text[:200])
-                    return None
-                data = (r.json() or {}).get("data") or []
-                # 部分端点不保证按 index 顺序返回，显式按 index 归位
-                by_idx = {}
-                for item in data:
-                    try:
-                        by_idx[int(item.get("index", len(by_idx)))] = item.get("embedding") or []
-                    except Exception:
+        for i in range(0, len(texts), self.batch_size):
+            batch = [t[:MAX_CHARS] for t in texts[i:i + self.batch_size]]
+            batch_vecs = None
+            for attempt in range(_BATCH_RETRIES):
+                try:
+                    r = self._session.post(
+                        self._endpoint(),
+                        headers={
+                            "Authorization": "Bearer " + self.api_key,
+                            "Content-Type": "application/json",
+                        },
+                        json={"model": self.model, "input": batch},
+                        timeout=_TIMEOUT,
+                        proxies=({"http": self.proxy, "https": self.proxy} if self.proxy else None),
+                    )
+                    # 端点不存在 / 鉴权失败 → 永久拉黑，别再浪费时间
+                    if r.status_code in (401, 403, 404, 405):
+                        _log.info("embedding 端点不可用（HTTP %s），本次会话禁用向量检索", r.status_code)
+                        self._dead = True
+                        return None
+                    if r.status_code != 200:
+                        _log.warning("embedding 请求失败 HTTP %s: %s", r.status_code, r.text[:200])
+                        time.sleep(_RETRY_BACKOFF * (attempt + 1))
                         continue
-                for k in range(len(batch)):
-                    out.append(_normalize(by_idx.get(k) or []))
-                if out and not self.dim:
-                    self.dim = len(out[-1])
-            except Exception as e:
-                _log.warning("embedding 请求异常: %s", type(e).__name__)
-                return None
+                    data = (r.json() or {}).get("data") or []
+                    # 部分端点不保证按 index 顺序返回，显式按 index 归位
+                    by_idx = {}
+                    for item in data:
+                        try:
+                            by_idx[int(item.get("index", len(by_idx)))] = item.get("embedding") or []
+                        except Exception:
+                            continue
+                    batch_vecs = [_normalize(by_idx.get(k) or []) for k in range(len(batch))]
+                    if batch_vecs and not self.dim:
+                        self.dim = len(batch_vecs[-1])
+                    break
+                except Exception as e:
+                    _log.warning("embedding 请求异常(第%d次): %s", attempt + 1, type(e).__name__)
+                    time.sleep(_RETRY_BACKOFF * (attempt + 1))
+            if batch_vecs is None:
+                # 重试耗尽：这批放弃，其余批次成果保留（占位空向量对齐，
+                # _build_vectors 对空向量有跳过分支）
+                _log.warning("embedding 批次最终失败，跳过 %d 条（%d/%d）",
+                             len(batch), i + len(batch), len(texts))
+                out.extend([[]] * len(batch))
+                continue
+            out.extend(batch_vecs)
         return out or None
 
 
@@ -255,6 +277,7 @@ def _build_backend(config):
             api_key=c.get("api_key", ""),
             model=c.get("embedding_model") or default_model,
             proxy=c.get("proxy") or "",
+            batch_size=(10 if "dashscope" in (c.get("base_url") or "").lower() else None),
         )
         probe = b.encode(["probe"])
         if probe and probe[0]:

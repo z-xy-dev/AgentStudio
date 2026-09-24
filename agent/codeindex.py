@@ -1177,8 +1177,14 @@ class CodeIndex:
         if not vecs or len(vecs) != len(final):
             return 0
 
-        # 维度变了（换后端 / 换模型）→ 旧向量全部作废，否则点积维度对不上
-        dim = len(vecs[0]) if vecs and vecs[0] else 0
+        # 维度变了（换后端 / 换模型）→ 旧向量全部作废，否则点积维度对不上。
+        # dim 取第一个非空向量（部分批次失败时 encode 会返回空占位，vecs[0]
+        # 可能是 []）——2026-09-24 配合 encode 的"单批失败只丢该批"。
+        dim = 0
+        for v in vecs:
+            if v:
+                dim = len(v)
+                break
         if dim and self._emb_dim and dim != self._emb_dim:
             self._vectors = {}
         if dim:
