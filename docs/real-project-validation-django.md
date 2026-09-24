@@ -67,3 +67,36 @@ AgentStudio（unattended 模式，成本上限 ¥5）下发真实修改任务，
 - 任务3日志：`D:\realtest\django_run_log.txt`
 - 驱动脚本：`D:\realtest\driver_django_test.py`
 - 实际改动保留在 `D:\realtest\django`（未回滚，可 `git diff` 查看）
+
+---
+
+# 附加轮：全接口打压与修复（2026-09-24 上午）
+
+## API 接口面探测（33 项 smoke test）
+
+- 31/33 正常；2 个 400 为正确参数校验。
+- 确认的设计内行为：`fs/list` 只允许 home+默认项目根浏览；`file/read` 的 path 为项目相对路径。
+- **修复的真实 bug：`gitpanel.git_diff(path="")` 拼出 `git diff -- `（git 128 报错）**，空 path 现在返回整仓 diff，含回归测试。
+
+## Agent 任务压测（Django 仓库，逐级加压）
+
+| 任务 | 内容 | 耗时 | 成本 | 独立验证 |
+|---|---|---|---|---|
+| A（medium） | 给 strip_duplicate_spaces 补真实单测 + 跑 runtests | 210s | ~¥0.05 | **25/25 tests OK**（我自己复跑） |
+| B（hard） | slugify 新增 allow_dots 参数（默认行为零变化约束）+ 补测 + 跑 runtests | 213s | ~¥0.05 | **26/26 tests OK**；diff 极简、默认行为不变、组合参数正确（我复跑+功能实测） |
+| C（hard，并发） | AgentStudio 自身 24 个工具只读盘点（与 B **并发**运行） | ~210s | ~¥0.04 | 工具数/注册表位置/分类全部属实（我对照 registry 抽查） |
+
+并发运行（B+C 同时）未出现串话/锁死；C 的 SSE 驱动被宿主收割后服务端任务照常完成（runstate 正确落盘）。
+
+## 第二轮发现并修复
+
+1. **语义检索 hubness 污染**：13 字节 fixture（"django/django"）余弦 0.55 压过真代码 0.44，中文纯语义 top1 全是垃圾。修复 = 过短块（<32 有效字符）不进向量库 + 查询侧过滤；新增 `tests/_test_semantic_hub_filter.py`（9/0）。
+2. **RemoteBackend trust_env**：宿主 shell 的 HTTP(S)_PROXY 让 embedding 探测全部走本地代理失败 → 索引重建向量全丢（08:44 实锤）。修复 session.trust_env=False，代理只认 config 显式配置。
+3. **`.agentstudio/` 混进检索**（handoff.md 排到第 2 名）：加入 DEFAULT_DIR_RULES，实测污染清零。
+4. **Bash 提示与实态不符**：shell=True 实为 cmd.exe，系统提示/工具描述却写 Git Bash——每个任务浪费多轮试错。已按实测重写；修复后最终验证任务 23 秒完成、零试错。
+5. **冷建索引无进度**：新增「正在构建索引/构建完成」notice 对（get_stats 触发构建前后），回归全过。
+
+## 遗留事项（需要主人）
+
+- **智谱 embedding 余额耗尽（HTTP 429）**：30207 chunks 全量编码把资源包烧完。向量检索（纯中文语义查询）当前降级为 BM25；充值后下一次增量构建会自动补齐向量。或考虑换 embedding provider。
+- 建议给 embedding 余额加监控提醒（balance_watch 目前只盯 LLM 余额）。
