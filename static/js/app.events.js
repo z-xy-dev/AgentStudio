@@ -541,8 +541,13 @@ function handleEvent(ev) {
         m._stopped = true;
         setStatus('⏳ 执行轮次已用尽，可发送「继续」继续', 'stopped');
       } else {
-        // ★ 先更新底部状态栏，再渲染气泡（防止 renderActive 抛异常导致状态栏不更新）
-        setStatus('✅ 已回答完成', 'done');
+        // ★ 检查是否有未完成的任务：有则提示用户，不显示"已回答完成"
+        const incomplete = (state.todos || []).filter(t => t.status !== 'completed');
+        if (incomplete.length > 0) {
+          setStatus(`⚠️ 回答完成，但有 ${incomplete.length} 项任务未完成`, 'done');
+        } else {
+          setStatus('✅ 已回答完成', 'done');
+        }
       }
       if (m) {
         m._phase = awaitingPlan ? 'awaiting_plan'
@@ -1155,10 +1160,14 @@ function renderInlineTodos(todos) {
   h += '</div>';
   h += '<div class="inline-todos-list">';
   for (const t of todos) {
+    // ★ 2026-09-24 审核修复：_interrupted 视觉区分"被中断"与"未做"。
+    //   后端在 max_turns 撞顶时给未完成任务打 _interrupted: True，
+    //   这里给它一个橙色"⚠中断"标识，用户能一眼分清"待办"与"中断遗留"。
+    const interruptedTag = t._interrupted ? ' <span class="inline-todo-interrupted" title="本轮被中断，未完成">⚠中断</span>' : '';
     h += `<div class="inline-todo-item inline-todo-${t.status || 'pending'}">
       <span class="inline-todo-status">${statusHtml[t.status] || statusHtml.pending}</span>
       <span class="inline-todo-priority">${priorityIcon[t.priority] || '🟡'}</span>
-      <span class="inline-todo-content ${t.status === 'completed' ? 'inline-todo-done' : ''}">${escapeHtml(t.content || '')}</span>
+      <span class="inline-todo-content ${t.status === 'completed' ? 'inline-todo-done' : ''}">${escapeHtml(t.content || '')}</span>${interruptedTag}
     </div>`;
   }
   h += '</div></div>';

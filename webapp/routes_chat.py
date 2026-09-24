@@ -653,11 +653,15 @@ def chat_agent():
                     {"role": "assistant", "content": f"已为您生成图片：{img_prompt}", "images": turn_images, "timestamp": _ts},
                 ]
             else:
+                # ★ 2026-09-24 审核修复：把 is_continue 传给 run_agent，
+                #   让 _run_agent_inner 在第一轮把上轮 todo 状态注入 messages。
+                #   否则手动「继续」=模型啥都看不到、"请继续刚才的回答"只是空话。
                 produced = agent_loop.run_agent(new_user, history, project_dir, runtime,
                                                emit, permission_callback, abort_check,
                                                conv_id=conv["id"], plan_callback=plan_callback,
                                                balance_watch=balance_watch,
-                                               inject_poll=inject_poll, turn_id=turn_id)
+                                               inject_poll=inject_poll, turn_id=turn_id,
+                                               is_continue=is_continue)
         except Exception as e:
             # ★ 以前这里只抛一句原始异常（如 "PermissionError: [WinError 32]..."）
             #   就结束，用户根本看不懂、也不知道该怎么办——表现为"AI 突然停了啥也不说"。

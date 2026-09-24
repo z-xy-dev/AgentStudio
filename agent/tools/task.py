@@ -197,6 +197,17 @@ def _todo_write(todos, emit, ctx=None):
     analysis = _todo_ready(todos)
     norm = analysis["todos"]
     store[:] = norm  # sync to store so TaskUpdate can modify individual items
+    # ★ 落盘用：把当前 store 副本单独挂到全局（最后一份 _todo_write / _task_update
+    #   的快照），run_agent 收尾时由 _stash_todos 挂到最后一条 assistant 消息上
+    #   随盘存 —— 修了「任务列表只是内存变量、刷新/继续就丢」的核心缺陷。
+    try:
+        _is_sub = bool(ctx and ctx.get("subagent"))
+        _scope = ("sub:" + str(ctx.get("todo_scope") or "")) if _is_sub else "main"
+        _LAST_TODO_SNAPSHOT["todos"] = list(norm)
+        _LAST_TODO_SNAPSHOT["ts"] = time.time()
+        _LAST_TODO_SNAPSHOT["scope"] = _scope
+    except Exception:
+        pass
     if emit:
         emit({"type": "todo_update", "todos": norm})
     completed = sum(1 for t in norm if t.get("status") == "completed")
@@ -217,12 +228,94 @@ _TODO_STORE = []
 # 子 Agent 的独立任务板：scope -> list。_subagent 每次派发生成唯一 scope，
 # 结束时清掉，避免长会话里越积越多。
 _SUB_TODO_STORES = {}
+# ★ 2026-09-24 审核修复：跨 turn 持久化 todo 状态用。
+#   _todo_write / _task_update 时把"当前 store 快照"写到这里，
+#   run_agent 收尾时由 _stash_todos 挂到最后一条 assistant 消息上随盘存。
+#   修了「任务列表只是内存变量、刷新/继续就丢」的核心缺陷。
+_LAST_TODO_SNAPSHOT = {"todos": [], "ts": 0.0, "scope": ""}
 
 
 def drop_sub_store(scope):
     """子 Agent 结束/中断后释放它的任务板。"""
     if scope:
         _SUB_TODO_STORES.pop(str(scope), None)
+
+
+def get_last_todo_snapshot():
+    """读取"最近一次 TodoWrite/TaskUpdate 时的 store 快照"（并清掉，
+    避免被下一次 run_agent 误用为"上次任务列表"）。
+
+    用途：run_agent 收尾时挂到最后一条 assistant 消息上随盘存。
+    返回 dict，结构 {"todos": [...], "ts": float, "scope": "main"|"sub:..."}.
+    没有就返回 None（不是空 dict —— 调用方据此区分"没建过 todo 列表"与
+    "建过但全清空了"）。
+    """
+    try:
+        snap = dict(_LAST_TODO_SNAPSHOT)
+        # 用完即清：下一次 run_agent 不该被这次的快照污染
+        _LAST_TODO_SNAPSHOT["todos"] = []
+        _LAST_TODO_SNAPSHOT["ts"] = 0.0
+        _LAST_TODO_SNAPSHOT["scope"] = ""
+        if not snap.get("todos"):
+            return None
+        return snap
+    except Exception:
+        return None
+
+
+def reset_todo_store():
+    """测试 / 重置用：清空主任务板与所有子任务板，避免上一个 run 残留污染下一轮。
+
+    注意：仅在 _run_agent_inner 入口或测试中调用——日常业务不要碰，否则会把
+    中间状态搞丢。
+    """
+    try:
+        _TODO_STORE.clear()
+        _SUB_TODO_STORES.clear()
+        _LAST_TODO_SNAPSHOT["todos"] = []
+        _LAST_TODO_SNAPSHOT["ts"] = 0.0
+        _LAST_TODO_SNAPSHOT["scope"] = ""
+    except Exception:
+        pass
+
+
+def inject_todo_snapshot_into_messages(messages, scope="main"):
+    """把上次会话的 todo 快照注入新一轮 messages，让模型一上来就看到
+    「上轮做了什么、还差什么」，而不是从对话里猜。
+
+    scope="main" 注入主 Agent 的快照；scope="sub:xxx" 注入子 Agent 的。
+    主 Agent 入口总是用 "main"（子 Agent 自己会被 inject_poll_todos 调）。
+    """
+    try:
+        snap = get_last_todo_snapshot()
+        if not snap:
+            return False
+        todos = snap.get("todos") or []
+        if not todos:
+            return False
+        # 紧凑格式：每行一项，重点是 status + content + 依赖
+        lines = ["【上轮任务列表（已自动恢复，请基于此继续）】"]
+        for t in todos:
+            st = t.get("status") or "pending"
+            icon = {"completed": "✓", "in_progress": "▶", "pending": "○"}.get(st, "·")
+            content = (t.get("content") or "").strip()[:80]
+            tid = t.get("id") or ""
+            deps = t.get("depends_on") or []
+            dep_str = f" [依赖 {','.join(deps)}]" if deps else ""
+            inter = " [中断]" if t.get("_interrupted") else ""
+            lines.append(f"  {icon} [{tid}] {content}{dep_str}{inter}")
+        completed = sum(1 for t in todos if t.get("status") == "completed")
+        pending = [t for t in todos if t.get("status") in ("pending", "in_progress")]
+        pending_str = "、".join((t.get("content") or "?")[:24] for t in pending[:5])
+        if pending:
+            pending_str += f" 等 {len(pending)} 项" if len(pending) > 5 else ""
+            lines.append(f"\n当前进度：{completed}/{len(todos)} 完成，待办：{pending_str}")
+            lines.append("请优先完成上述未完成项；如果你认为它们已不再相关，"
+                         "用 TaskUpdate 把它们标为 completed 或重新规划任务列表。")
+        messages.append({"role": "user", "content": "\n".join(lines)})
+        return True
+    except Exception:
+        return False
 
 
 def _task_update(task_id, status, emit, ctx=None):
@@ -260,6 +353,17 @@ def _task_update(task_id, status, emit, ctx=None):
                      "现在就标 %s 会让下游误以为可以开工。"
                      "如果确实提前做完了，请先把依赖任务补标为 completed。"
                      % (hit["id"], "、".join(unmet), status))
+
+    # ★ 同 _todo_write：把当前 store 写一份到 _LAST_TODO_SNAPSHOT，
+    #   收尾时随最后一条 assistant 落盘。
+    try:
+        _is_sub = bool(ctx and ctx.get("subagent"))
+        _scope = ("sub:" + str(ctx.get("todo_scope") or "")) if _is_sub else "main"
+        _LAST_TODO_SNAPSHOT["todos"] = list(store)
+        _LAST_TODO_SNAPSHOT["ts"] = time.time()
+        _LAST_TODO_SNAPSHOT["scope"] = _scope
+    except Exception:
+        pass
 
     if emit:
         emit({"type": "todo_update", "todos": list(store)})

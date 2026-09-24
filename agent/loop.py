@@ -6,6 +6,8 @@ import sys
 import uuid
 import subprocess
 import time
+import threading
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import tools as toolmod
@@ -1224,10 +1226,118 @@ def drop_old_tool_outputs(messages, keep_recent=8, protected_ids=None):
     return saved
 
 
+class BackgroundCompactor:
+    """后台预压缩：在上下文接近预算上限时提前启动 LLM 摘要，消除同步阻塞。
+
+    对标 WorkBuddy 异步后台压缩 + Claude Code 50% 前置触发。
+    当上下文用量达到预算的 pre_compress_ratio（默认 75%）时，
+    在后台线程里跑 _compress_history，等真正撞到 100% 时结果通常已就绪。
+
+    线程安全：_lock 保护 _result 读写。
+    daemon=True：进程退出时自动回收，不阻塞。
+    """
+
+    def __init__(self):
+        self._thread = None
+        self._result = None      # (summary, compressed_count, msg_fingerprints, keep_at_start)
+        self._lock = threading.Lock()
+        self._compressing = False
+
+    def _fingerprint(self, msg):
+        """对单条消息生成稳定指纹（用于兼容性校验）。"""
+        try:
+            raw = json.dumps(msg, sort_keys=True, ensure_ascii=False, default=str)
+            return hashlib.md5(raw.encode("utf-8")).hexdigest()
+        except Exception:
+            return ""
+
+    def try_start(self, messages, compress_fn, prov_cfg, emit, abort_check,
+                  project_dir, conv_id, overhead, budget,
+                  keep_recent=8, pre_ratio=0.75):
+        """当上下文进入预压缩区间时启动后台压缩。
+
+        只在 [pre_ratio × budget, budget) 区间、且无后台任务在跑时启动。
+        压缩对象 = 与 enforce_context_budget 第3级相同的 old = body[:-keep]。
+        """
+        if self._compressing or (self._thread and self._thread.is_alive()):
+            return False
+
+        current = _context_tokens(messages, overhead)
+        trigger = int(budget * pre_ratio)
+        if current < trigger or current >= budget:
+            return False  # 不在预压缩区间
+
+        head = messages[0] if messages and messages[0].get("role") == "system" else None
+        body = messages[1:] if head else list(messages)
+        keep = min(keep_recent, max(4, len(body) // 4))
+        if len(body) <= keep + 2:
+            return False  # 消息太少，不值得压缩
+
+        old = [dict(m) for m in body[:-keep]]
+        fingerprints = [self._fingerprint(m) for m in old]
+
+        _log(f"[预压缩] 启动后台压缩：{len(old)} 条消息，"
+             f"当前 {current} / 预算 {budget}（触发线 {trigger}）")
+
+        def _bg():
+            self._compressing = True
+            try:
+                _silent_emit = lambda e: None  # 后台压缩不向前端推 notice
+                summary = compress_fn(
+                    old, prov_cfg, 4096, _silent_emit, abort_check,
+                    project_dir=project_dir, conv_id=conv_id)
+                with self._lock:
+                    if summary:
+                        self._result = (summary, len(old), fingerprints, keep)
+                        _log(f"[预压缩] 后台完成：摘要 {len(summary)} 字符")
+                    else:
+                        self._result = None
+                        _log("[预压缩] 后台完成但摘要为空")
+            except Exception as e:
+                with self._lock:
+                    self._result = None
+                    _log(f"[预压缩] 后台异常: {e}")
+            finally:
+                self._compressing = False
+
+        self._thread = threading.Thread(target=_bg, daemon=True)
+        self._thread.start()
+        return True
+
+    def try_get_result(self, old_messages):
+        """检查预压缩结果是否可用且与当前消息兼容。
+
+        兼容判据：old_messages 的前 N 条指纹与预压缩时一致（消息未被修改）。
+        兼容时返回 (summary, compressed_count)；
+        否则返回 None（调用方回退到同步压缩）。
+        """
+        with self._lock:
+            if not self._result:
+                return None
+            summary, compressed_count, fingerprints, _keep = self._result
+            # 消费后清空（一次性使用）
+            self._result = None
+
+        if len(old_messages) < compressed_count:
+            return None  # 消息变少了，不兼容
+
+        current_fps = [self._fingerprint(m) for m in old_messages[:compressed_count]]
+        if current_fps != fingerprints:
+            return None  # 消息被修改过，摘要可能过时
+
+        _log(f"[预压缩] 命中：复用后台摘要，覆盖 {compressed_count} 条消息")
+        return summary, compressed_count
+
+    @property
+    def is_running(self):
+        return self._compressing or (self._thread and self._thread.is_alive())
+
+
 def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                            compress_fn=None, abort_check=None, active_files=None,
                            overhead=0, budget=None, config=None,
-                           compress_project_dir="", compress_conv_id=""):
+                           compress_project_dir="", compress_conv_id="",
+                           bg_compactor=None):
     """按预算逐级压缩上下文。返回 (最终估算token数, 采取的动作描述)。
 
     active_files: 当前正在编辑/阅读的文件。与这些文件相关的工具输出会被
@@ -1354,15 +1464,36 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
             body = messages[1:] if head else list(messages)
             if len(body) > keep + 2:
                 old = body[:-keep]
-                # 把 project_dir / conv_id 一并传下去 —— 压缩前要归档完整原文，
-                # 否则第 3 级压缩（最容易丢信息、也最不可逆的那一级）没有归档。
-                # 老签名不接受这两个参数时退回直接调用，避免破坏测试桩。
-                try:
-                    summary = compress_fn(old, prov_cfg, 4096, emit, abort_check,
-                                          project_dir=compress_project_dir,
-                                          conv_id=compress_conv_id)
-                except TypeError:
-                    summary = compress_fn(old, prov_cfg, 4096, emit, abort_check)
+
+                # ★ 异步预压缩优先（2026-09-24，对标 WorkBuddy/Claude Code）：
+                #   如果后台预压缩结果已就绪且消息指纹兼容，直接复用——
+                #   不阻塞主循环等 LLM 返回。
+                #   不兼容（消息被修改/新增超过预压缩覆盖范围）时回退同步。
+                _bg_summary = None
+                _bg_compressed_count = 0
+                _remaining_old = []  # 预压缩后新增的消息（保留为原样）
+                if bg_compactor:
+                    _bg = bg_compactor.try_get_result(old)
+                    if _bg:
+                        _bg_summary, _bg_compressed_count = _bg
+
+                if _bg_summary and _bg_compressed_count > 0:
+                    # 预压缩覆盖了 old[:_bg_compressed_count]，
+                    # old[_bg_compressed_count:] 是预压缩后新增的——保留为原样。
+                    _remaining_old = old[_bg_compressed_count:]
+                    summary = _bg_summary
+                    _log(f"[预算] 第3级使用后台预压缩结果（覆盖 {_bg_compressed_count} 条，"
+                         f"新增 {_remaining_old and len(_remaining_old) or 0} 条保留）")
+                else:
+                    # 把 project_dir / conv_id 一并传下去 —— 压缩前要归档完整原文，
+                    # 否则第 3 级压缩（最容易丢信息、也最不可逆的那一级）没有归档。
+                    # 老签名不接受这两个参数时退回直接调用，避免破坏测试桩。
+                    try:
+                        summary = compress_fn(old, prov_cfg, 4096, emit, abort_check,
+                                              project_dir=compress_project_dir,
+                                              conv_id=compress_conv_id)
+                    except TypeError:
+                        summary = compress_fn(old, prov_cfg, 4096, emit, abort_check)
                 if summary:
                     # ★ 压缩后重读（与主压缩路径同等待遇，2026-09-23 补收口）：
                     #   本级是"最容易丢信息也最不可逆"的一级，且长任务跑爆预算时
@@ -1383,7 +1514,7 @@ def enforce_context_budget(messages, agent_cfg, emit, prov_cfg=None,
                             "[前序对话摘要]\n（注意：更早的对话已被压缩，细节你看不到了。"
                             "若下一步动作依赖某文件的当前内容，**先读一遍再改**。）\n"
                             + (_reread + "\n\n" if _reread else "") + summary}
-                    ] + body[-keep:]
+                    ] + _remaining_old + body[-keep:]
                     messages[:] = new_msgs
                     now = _context_tokens(messages, overhead)
                     _log(f"[预算] 第3级 LLM 摘要压缩 → 当前 {now}")
@@ -1777,7 +1908,7 @@ def _sanitize(messages, provider_is_vision):
 def _run_agent_inner(new_user, history, project_dir, config, emit,
                      permission_callback, abort_check=None, conv_id="", plan_callback=None,
                      trace=None, balance_watch=None, inject_poll=None,
-                     produced_out=None, turn_id=""):
+                     produced_out=None, turn_id="", is_continue=False):
     """Run one conversation turn.
 
     new_user: {"content": str, "images": [{"type","data","name"}]}
@@ -1805,6 +1936,25 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     agent_cfg = config.get("agent", {})
     # 用户定义的生命周期 Hooks（post_edit / on_done），由 config.hooks 提供
     hooks_cfg = config.get("hooks", {}) or {}
+    # ★ 2026-09-24 审核修复：恢复 todo 状态（修「任务列表只是内存变量、
+    #   刷新/继续就丢」的核心缺陷）。
+    #   从 history 最后一条带 todos 字段的 assistant 消息里读回主 Agent 的任务板，
+    #   写到 toolmod._TODO_STORE。
+    #   这样本轮一进来模型就有真实上下文，而不是从消息流里猜"上轮做了什么"。
+    try:
+        from .tools import task as _task_mod_for_restore
+        _main_store = getattr(_task_mod_for_restore, "_TODO_STORE", None)
+        if _main_store is not None:
+            _main_store.clear()
+            for _hm in reversed(history or []):
+                if (isinstance(_hm, dict) and _hm.get("role") == "assistant"
+                        and isinstance(_hm.get("todos"), list) and _hm.get("todos")):
+                    for _t in _hm["todos"]:
+                        if isinstance(_t, dict):
+                            _main_store.append(_t)
+                    break
+    except Exception:
+        pass
     max_turns = int(agent_cfg.get("max_turns", 50))
     max_tokens = int(agent_cfg.get("max_tokens", 8192))
     perm_mode = agent_cfg.get("permission_mode", "ask")
@@ -1947,20 +2097,41 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         挂最后一条 assistant 是因为：前端渲染时本来就按消息渲染气泡，
           挂在承载本轮结论的那条上，重新打开对话就能连结论带提示一起看到。
           没有任何 notice 时**不写字段**（避免给所有历史消息加噪音）。
+        ★ 2026-09-24 审核修复：同时挂 todo 状态（修"任务列表只是内存变量、
+          刷新/继续就丢"的核心缺陷）。两个 stash 是同一类问题的两面，
+          共享最后一条 assistant 的"承载位"。
         """
         try:
             if not _turn_notices:
+                _did_notice = False
+            else:
+                _did_notice = True
+                for m in reversed(produced or []):
+                    if isinstance(m, dict) and m.get("role") == "assistant":
+                        # 去重：同一句重复发（如多轮都撞成本上限）只留一份
+                        seen, uniq = set(), []
+                        for t in _turn_notices:
+                            if t not in seen:
+                                seen.add(t)
+                                uniq.append(t)
+                        m["notices"] = uniq
+                        break
+            # ★ todo 落盘（与 notices 独立判定：有 todo 就挂，跟有没有 notice 无关）
+            try:
+                from . import tools as _toolmod_for_stash
+                snap_getter = getattr(_toolmod_for_stash, "get_last_todo_snapshot", None)
+                if snap_getter:
+                    snap = snap_getter()
+                    if snap and snap.get("todos"):
+                        for m in reversed(produced or []):
+                            if isinstance(m, dict) and m.get("role") == "assistant":
+                                if not m.get("todos"):
+                                    m["todos"] = snap["todos"]
+                                break
+            except Exception as e:
+                _log(f"[todo 落盘] 失败（不影响主流程）: {e}")
+            if not _did_notice:
                 return produced
-            for m in reversed(produced or []):
-                if isinstance(m, dict) and m.get("role") == "assistant":
-                    # 去重：同一句重复发（如多轮都撞成本上限）只留一份
-                    seen, uniq = set(), []
-                    for t in _turn_notices:
-                        if t not in seen:
-                            seen.add(t)
-                            uniq.append(t)
-                    m["notices"] = uniq
-                    break
         except Exception as e:
             _log(f"[notice 落盘] 失败（不影响主流程）: {e}")
         return produced
@@ -2207,28 +2378,30 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     #   这个标志同时传给 get_session_overhead，保证"预算判据的 system 开销"
     #   与"模型真正看到的 system"同口径（项目铁律：口径必须一致）。
     _inject_handoff = len(history or []) <= 1
-    # 冷建索引进度提示（2026-09-24）：Django 7091 文件冷建 8.7 分钟，期间用户
+    # 冷建索引进度流式化（2026-09-24）：Django 7091 文件冷建 8.7 分钟，期间用户
     # 只看到"任务下发中"，误以为卡死（真实用户反馈过"是不是卡了"）。
-    # get_stats() 在索引缺失时会同步触发构建——正好用一次调用实现"告知→构建→告知"。
+    # 直接调 build() + progress_cb：walk→读取→分词→向量化四阶段实时推 SSE。
     _idx_was_missing = False
     try:
         from . import codeindex as _ci
-        _st = _ci.get_stats(project_dir, config=config)
-        _idx_was_missing = not bool(_st.get("built"))
+        _idx = _ci.get_index(project_dir, config=config)
+        _idx_was_missing = not _idx._built
         if _idx_was_missing:
             emit({"type": "notice",
                   "text": "⏳ 首次在此项目运行：正在构建代码索引（大项目可能需要几分钟，"
-                          "期间没有其他输出属正常现象）…"})
+                      "期间没有其他输出属正常现象）…"})
+            def _index_progress(msg):
+                try:
+                    emit({"type": "notice", "text": "  📊 " + msg})
+                except Exception:
+                    pass
+            _idx.build(progress_cb=_index_progress)
+            emit({"type": "notice", "text": "✅ 代码索引构建完成，继续任务。"})
     except Exception:
         _idx_was_missing = False
     system = {"role": "system",
               "content": context.build_system_prompt(project_dir, config,
                                                      inject_handoff=_inject_handoff)}
-    if _idx_was_missing:
-        try:
-            emit({"type": "notice", "text": "✅ 代码索引构建完成，继续任务。"})
-        except Exception:
-            pass
     user_msg = _user_message(new_user.get("content", ""), new_user.get("images"))
 
     # ── Auto-Context: automatically retrieve relevant code from the codebase ──
@@ -2377,6 +2550,10 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     #   （实测：Read offset=1/50/80/120 四次，精确计数最多只到 1 → 一次都不触发）。
     #   本防线把签名降维成"工具家族 + 主目标"，抹掉分页类噪声，连续 5 次提醒、8 次截断。
     _churn = churn_guard.ChurnGuard()
+    # ★ 后台预压缩器（2026-09-24，对标 WorkBuddy 异步后台压缩）：
+    #   上下文达 75% 预算时后台启动 LLM 摘要，撞到 100% 时直接复用结果。
+    _bg_compactor = BackgroundCompactor()
+    _pre_compress_ratio = float(agent_cfg.get("pre_compress_ratio") or 0.75)
     turn = 0
     # ── 长任务进度可见性状态（2026-09-19 用户"怎么不执行"反馈）──
     # 模型连跑 100+ 轮工具却从不调 TaskUpdate 时，任务面板 0/9 纹丝不动，
@@ -2386,6 +2563,23 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
 
     while turn < max_turns:
         turn += 1
+        # ★ 2026-09-24 审核修复：续写/手动继续时，把上轮的 todo 状态作为 user 消息
+        #   注入 messages 流。只在第一轮注入（否则每次循环都加一遍会污染上下文）。
+        #   修「长任务自动续写时 todo 状态不传模型」与「is_continue 把消息压成
+        #   "请继续"」两个 bug 的合流点 —— todo 上下文是模型接续动作的真正依据。
+        if turn == 1 and is_continue:
+            try:
+                from .tools import task as _task_mod_for_continue
+                _injector = getattr(_task_mod_for_continue, "inject_todo_snapshot_into_messages", None)
+                _injected = False
+                if _injector:
+                    _injected = _injector(messages, scope="main")
+                if _injected:
+                    _log("已注入上轮 todo 状态到 messages（continue 模式）")
+                    emit({"type": "notice", "text":
+                          "🔁 已恢复上轮任务列表到上下文，继续推进未完成项。"})
+            except Exception as _ci_e:
+                _log(f"[continue 注入 todo] 失败（不影响主流程）: {_ci_e}")
         # ★ 软截止期（soft deadline）：剩余轮次 ≤3 时注入"立即总结"指令，强制模型收敛到
         #   最终回答，而不是无限探索直到撞硬上限、以没有任何总结告终。业界标准做法。
         #   长任务模式：只要还能续轮就不提前强制总结，把总结推迟到真正接近硬上限时才触发，
@@ -3286,10 +3480,21 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 active_files=list(_active_files) + list(_turn_edited_files),
                 overhead=_overhead,
                 budget=_budget,          # 已按模型窗口比例算好，直接用，别重算
+                bg_compactor=_bg_compactor,
             )
             if trace and _bact:
                 _saved = _before_tok - _final_tok
                 trace.record_budget_action(_bact, saved_tokens=max(_saved, 0))
+
+            # ★ 预压缩触发（2026-09-24）：当前上下文在 75%~100% 预算区间时，
+            #   后台启动 LLM 摘要——等真正撞到 100% 时结果通常已就绪，零阻塞。
+            if _final_tok < _budget and not _bg_compactor.is_running:
+                _keep_recent_cfg = int(agent_cfg.get("tool_output_keep_recent", 8) or 8)
+                _bg_compactor.try_start(
+                    messages, _compress_history, compact_cfg, emit, abort_check,
+                    project_dir, conv_id, _overhead, _budget,
+                    keep_recent=_keep_recent_cfg, pre_ratio=_pre_compress_ratio)
+
             continue  # next turn to let model use tool results
         else:
             asst = {"role": "assistant", "content": assistant_content}
@@ -3338,26 +3543,48 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                         #   每轮重写又撞 max_tokens，8 次续写全在原地打转（2026-09-19
                         #   截图⑥）。带锚后模型明确从哪个字接着写。
                         _anchor = (assistant_content or "")[-80:].replace("\n", " ")
+                        # ★ 2026-09-24 审核修复：续写指令**也带上 todo 状态**。
+                        #   否则模型在自动续写时只看到"接着写这段文字"，完全不知道
+                        #   任务列表做到哪了；连续几次续写后失忆，与"未完成就停"的
+                        #   现象同源。把 todo 快照作为附件追加在续写指令里。
+                        _todo_block = ""
+                        try:
+                            from . import tools as _toolmod_for_auto_cont
+                            _bts = _toolmod_for_auto_cont._TODO_STORE or []
+                            if _bts:
+                                _lines = ["【当前任务列表（自动续写时一并带出）】"]
+                                for _t in _bts:
+                                    _st = _t.get("status") or "pending"
+                                    _ic = {"completed": "✓", "in_progress": "▶", "pending": "○"}.get(_st, "·")
+                                    _lines.append(f"  {_ic} [{_t.get('id','')}] {( _t.get('content') or '').strip()[:60]}")
+                                _todo_block = "\n" + "\n".join(_lines) + "\n"
+                        except Exception:
+                            _todo_block = ""
                         messages.append({"role": "user", "content":
                                          f"（你的回答因输出长度限制被截断，最后的文字是：「…{_anchor}」。"
                                          "请从这句话的下一个字开始无缝接着写：不要重复任何已写内容，"
                                          "不要重新开头或换一种写法，不要加'好的，我继续'之类的过渡语。"
-                                         "如果内容其实已经写完，就直接给出收尾。）"})
+                                         "如果内容其实已经写完，就直接给出收尾。）"
+                                         + _todo_block})
                         continue
                     emit({"type": "notice", "text": "⚠️ 回答已达到输出长度上限，内容可能被截断。你可以发送「继续」让 AI 接着说。"})
-                # ★ 正常退出时自动完成所有未完成任务：模型返回文字=认为工作做完，
-                #   但 LLM 经常忘记调 TaskUpdate 标记完成。这里兜底同步。
+                # ★ 模型返回文字≠任务全做完：不自动标记完成，而是提醒用户哪些没完成。
+                #   旧逻辑把 in_progress/pending 一律标 completed，导致回归测试还没跑完
+                #   就显示 ✓（2026-09-24 截图反馈）。现在保留真实状态，让用户自己判断。
                 try:
                     store = getattr(toolmod, '_TODO_STORE', [])
                     if store:
-                        changed = False
-                        for t in store:
-                            if t.get("status") in ("in_progress", "pending"):
-                                t["status"] = "completed"
-                                changed = True
-                        if changed:
-                            emit({"type": "todo_update", "todos": list(store)})
-                            _log(f"自动完成 {sum(1 for t in store if t.get('status')=='completed')}/{len(store)} 个任务")
+                        incomplete = [t for t in store
+                                      if t.get("status") in ("in_progress", "pending")]
+                        if incomplete:
+                            names = "、".join(
+                                (t.get("content", "?") or "?")[:24]
+                                for t in incomplete[:5])
+                            suffix = "…" if len(incomplete) > 5 else ""
+                            emit({"type": "notice", "text":
+                                  f"⚠️ 回答已完成，但有 {len(incomplete)} 项任务未完成："
+                                  f"{names}{suffix}。可发送「继续」让 AI 接着做。"})
+                            _log(f"检测到 {len(incomplete)} 项未完成任务，不自动标记完成")
                 except Exception:
                     pass
                 # ── 自动代码审查（对标 Cursor BugBot）：本轮有文件修改时，
@@ -3455,7 +3682,8 @@ def _run_hooks(hooks, project_dir, emit, ctx):
 
 def run_agent(new_user, history, project_dir, config, emit,
               permission_callback, abort_check=None, conv_id="", plan_callback=None,
-              balance_watch=None, inject_poll=None, produced_out=None, turn_id=""):
+              balance_watch=None, inject_poll=None, produced_out=None, turn_id="",
+              is_continue=False):
     """Public entry — wraps the inner loop with a DSH-style run trace.
 
     This is the "Harness" in the DSH formula ``Agent = Model + Harness``:
@@ -3484,6 +3712,7 @@ def run_agent(new_user, history, project_dir, config, emit,
             permission_callback, abort_check=abort_check, conv_id=conv_id,
             plan_callback=plan_callback, trace=trace, balance_watch=balance_watch,
             inject_poll=inject_poll, produced_out=produced_out, turn_id=turn_id,
+            is_continue=is_continue,
         )
         _handoff_msgs = produced
         if trace.status == "running":

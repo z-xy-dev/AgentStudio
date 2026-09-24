@@ -162,10 +162,23 @@ def build_reread_block(project_dir, messages, max_files=REREAD_MAX_FILES,
     return head + "\n".join(parts)
 
 
-def build_handoff_markdown(user_text, messages, status="done"):
-    """从一轮运行的产出消息机械化生成 handoff 正文（不调 LLM、不落盘）。"""
+def build_handoff_markdown(user_text, messages, status="done", project_dir=""):
+    """从一轮运行的产出消息机械化生成四段式 handoff 正文（不调 LLM、不落盘）。
+
+    四段：
+    1. 已完成 —— 按工具类型归类（编辑了哪些文件、跑了什么命令、测试结果）
+    2. 已决策 —— 从 decisions.json 读最近 3 条
+    3. 未解决 —— 优先从 _TODO_STORE 读最新快照；fallback 到消息流反推
+    4. 下一步 —— 最后一条 assistant 消息摘录 + 未完成 todo
+    """
     last_assistant = ""
     tool_call_count = 0
+    edited_files = []      # Write/Edit/MultiEdit 触过的文件
+    commands_run = []      # Bash 命令
+    test_results = []      # RunTests 结果摘要
+    errors = []            # 工具报错
+    pending_todos = []     # 未完成的 todo 项（fallback 用）
+
     for m in (messages or []):
         if not isinstance(m, dict):
             continue
@@ -175,9 +188,43 @@ def build_handoff_markdown(user_text, messages, status="done"):
                 last_assistant = c.strip()
         if m.get("tool_calls"):
             tool_call_count += len(m["tool_calls"])
-    files = extract_touched_files(messages, limit=8)
-    files_lines = "\n".join("- %s" % f for f in files) if files else "-（本轮没有直接读写文件）"
 
+        # 从 tool_calls 提取操作
+        for tc in (m.get("tool_calls") or []):
+            fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+            name = str(fn.get("name") or "")
+            raw = fn.get("arguments")
+            try:
+                args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except Exception:
+                args = {}
+            if name in ("Edit", "Write", "MultiEdit"):
+                p = args.get("path") or args.get("file_path") or ""
+                if p and p not in edited_files:
+                    edited_files.append(p)
+            elif name == "Bash":
+                cmd = str(args.get("command") or "")[:120]
+                if cmd:
+                    commands_run.append(cmd)
+            elif name == "RunTests":
+                pattern = str(args.get("pattern") or "")
+                test_results.append(f"pattern={pattern}" if pattern else "全量")
+            elif name == "TodoWrite":
+                for t in (args.get("todos") or []):
+                    if isinstance(t, dict) and t.get("status") in ("pending", "in_progress"):
+                        pending_todos.append(str(t.get("content") or t.get("id") or "")[:120])
+
+        # 从 tool 结果提取报错
+        if m.get("role") == "tool":
+            c = m.get("content")
+            if isinstance(c, str):
+                cl = c.lower()
+                if any(x in cl for x in ("error", "失败", "exception", "traceback", "❌")):
+                    snippet = c[:200].replace("\n", " ").strip()
+                    if snippet:
+                        errors.append(snippet)
+
+    files = extract_touched_files(messages, limit=8)
     status_label = {
         "done": "正常结束",
         "error": "异常中止",
@@ -185,20 +232,79 @@ def build_handoff_markdown(user_text, messages, status="done"):
         "cost_capped": "成本达上限暂停",
         "balance_low": "余额不足暂停",
     }.get(status, status or "正常结束")
+
+    # ── 1. 已完成 ──
+    done_parts = []
+    if edited_files:
+        done_parts.append("**编辑的文件：**\n" + "\n".join(f"- `{f}`" for f in edited_files[:10]))
+    if commands_run:
+        done_parts.append("**执行的命令：**\n" + "\n".join(f"- `{c}`" for c in commands_run[:8]))
+    if test_results:
+        done_parts.append("**测试：**\n" + "\n".join(f"- {t}" for t in test_results))
+    if files:
+        done_parts.append("**读写过的文件（旧→新）：**\n" + ", ".join(f"`{f}`" for f in files))
+    if not done_parts:
+        done_parts.append("-（本轮没有直接操作文件）")
+
+    # ── 2. 已决策 ──
+    decisions_lines = []
+    try:
+        dec_path = os.path.join(str(project_dir or ""), ".agentstudio", "decisions.json")
+        if os.path.isfile(dec_path):
+            with open(dec_path, "r", encoding="utf-8", errors="replace") as f:
+                decs = json.load(f)
+            for d in (decs.get("decisions") or [])[:3]:
+                title = str(d.get("title") or "")[:100]
+                decision = str(d.get("decision") or "")[:150]
+                decisions_lines.append(f"- **{title}**：{decision}")
+    except Exception:
+        pass
+
+    # ── 3. 未解决 ──
+    # ★ 2026-09-24 审核修复：tool_calls 反推只能拿到 TodoWrite 那一调的值，
+    #   TaskUpdate 改了状态后完全感知不到。新逻辑：**默认信任 _TODO_STORE 快照**，
+    #   只有读不到 store 才退回 tool_calls 反推（健壮性兜底）。
+    pending_todos_live = None
+    try:
+        from .tools import task as _task_mod_for_handoff
+        _live_store = getattr(_task_mod_for_handoff, "_TODO_STORE", []) or []
+        pending_todos_live = [
+            str(t.get("content") or t.get("id") or "")[:120]
+            for t in _live_store
+            if isinstance(t, dict) and t.get("status") in ("pending", "in_progress")
+        ]
+    except Exception:
+        pass
+    if pending_todos_live is not None:
+        pending_todos = pending_todos_live
+    unresolved_parts = []
+    if pending_todos:
+        unresolved_parts.append("**未完成的任务：**\n" + "\n".join(f"- [ ] {t}" for t in pending_todos[:10]))
+    if errors:
+        unresolved_parts.append("**遇到的错误：**\n" + "\n".join(f"- {e}" for e in errors[:5]))
+    if not unresolved_parts:
+        unresolved_parts.append("-（无未解决项）")
+
+    # ── 4. 下一步 ──
     tail = last_assistant
     if len(tail) > _HANDOFF_LAST_TEXT_CAP:
         tail = tail[:_HANDOFF_LAST_TEXT_CAP] + "\n（…原文过长已截断）"
+    next_steps = tail or "（无文本产出）"
 
     return (
         "# 会话交接（自动生成，勿手工编辑格式）\n\n"
-        "- 状态：%s\n\n"
-        "## 最后的请求\n\n%s\n\n"
-        "## 最近读写的文件（旧→新）\n\n%s\n\n"
-        "## 最后进展（最后一轮 AI 回复摘录）\n\n%s\n"
+        "- 状态：%s\n"
+        "- 用户请求：%s\n\n"
+        "## 1. 已完成\n\n%s\n\n"
+        "## 2. 已决策\n\n%s\n\n"
+        "## 3. 未解决\n\n%s\n\n"
+        "## 4. 下一步\n\n%s\n"
         % (status_label,
-           (user_text or "（空）").strip()[:2000],
-           files_lines,
-           tail or "（无文本产出）")
+           (user_text or "（空）").strip()[:500],
+           "\n".join(done_parts),
+           "（见 .agentstudio/decisions.json）" if not decisions_lines else "\n".join(decisions_lines),
+           "\n".join(unresolved_parts),
+           next_steps)
     )
 
 
@@ -228,7 +334,7 @@ def write_handoff(project_dir, user_text, messages, status="done"):
             and isinstance(m.get("content"), str))
         if tool_call_count < 1 and text_total < 400:
             return ""
-        md = build_handoff_markdown(user_text, messages, status=status)
+        md = build_handoff_markdown(user_text, messages, status=status, project_dir=project_dir)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:

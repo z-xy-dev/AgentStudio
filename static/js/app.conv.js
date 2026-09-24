@@ -273,8 +273,24 @@ async function loadConversation(id) {
       if (m.role === 'user' && (m.injected || /^【用户补充】/.test(String(m.content || '')))) {
         m._injected = true;
       }
+      // ★ 2026-09-24 审核修复：复原 todo 状态。后端在最后一条 assistant 上挂
+      //   `todos` 字段（落盘字段，没有下划线避免被序列化层过滤），
+      //   前端渲染读 `_todos`。不做映射的话，刷新/重开会话后任务列表整个丢失，
+      //   用户以为"做到一半就没了"。
+      if (m.role === 'assistant' && Array.isArray(m.todos) && m.todos.length) {
+        m._todos = m.todos.slice();
+      }
       return m;
     });
+    // ★ 把最后一条带 todos 的 assistant 状态复原到 state.todos，触发任务面板渲染
+    for (let _i = state.messages.length - 1; _i >= 0; _i--) {
+      const _mm = state.messages[_i];
+      if (_mm && _mm.role === 'assistant' && Array.isArray(_mm._todos) && _mm._todos.length) {
+        state.todos = _mm._todos;
+        try { renderTodos && renderTodos(); } catch (_) {}
+        break;
+      }
+    }
     // ★ 从落盘的 tool_calls + role:'tool' 结果复原工具卡片与文件卡片，
     //   否则刷新后工具卡片整块消失、原始工具输出还会被渲染成一堆气泡。
     rehydrateToolCards(state.messages);
