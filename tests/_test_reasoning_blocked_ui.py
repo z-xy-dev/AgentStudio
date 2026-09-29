@@ -101,7 +101,11 @@ _msg = _msg_m.group(0) if _msg_m else ""
 check("找到错误文案", bool(_msg))
 check("文案不点名任何具体型号",
       not re.search(r"GLM|DeepSeek|Qwen|Claude|GPT", _msg), _msg[:160])
-check("文案给出可操作指引", "请在模型选择器里换一个非 thinking 档的模型后重试" in _msg)
+# ★ 2026-09-29 文案已升级（reasoning_content 回传已支持，报错原因变为"模型名
+#   未进识别名单"），断言从绑死旧原句改为按语义判"可操作指引"：
+#   必须给出出路（换非 thinking 档）且告诉用户可以重试，不绑死具体措辞。
+check("文案给出可操作指引",
+      ("非 thinking 档" in _msg and "重试" in _msg), _msg[:160])
 
 print()
 print("汇总: %d 通过, %d 失败" % (ok, fail))

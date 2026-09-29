@@ -479,10 +479,16 @@ def run_workflow(project_dir, wf, config, variables=None,
                     break
                 turns += 1
                 response_parts, tool_calls = [], []
+                # ★ 推理模型：工作流步骤也是多轮循环，同样要累积并回传
+                #   reasoning_content（主模型是 DeepSeek-reasoner/GLM-Z1 时，
+                #   第 2 轮不回传必 400）；非推理模型由 providers 自动剥离。
+                _wf_reasoning_parts = []
                 for ev in _prov.chat(prov_cfg, messages, tools=tool_schemas,
                                      max_tokens=2000, temperature=mc["temperature"]):
                     if ev.get("type") == "text":
                         response_parts.append(ev["text"])
+                    elif ev.get("type") == "thinking":
+                        _wf_reasoning_parts.append(ev["text"])
                     elif ev.get("type") == "tool_calls":
                         # ★ providers.chat 的事件键是 calls（与主循环 loop.py 一致），
                         #   不是 tool_calls——读错键会永远拿到空列表，步骤变成"只说话不干活"
@@ -514,13 +520,16 @@ def run_workflow(project_dir, wf, config, variables=None,
                                 result = "[Workflow] 工具 %s 执行异常: %s" % (tc_name, te)
                         tool_results.append({"role": "tool", "tool_call_id": tc_id,
                                              "content": result})
+                    _wf_reasoning = "".join(_wf_reasoning_parts)
                     messages.append({"role": "assistant",
                                      "content": assistant_content or None,
                                      "tool_calls": [
                                          {"id": tc.get("id", "") or "call_" + uuid.uuid4().hex[:8],
                                           "type": "function",
                                           "function": tc.get("function") or {"name": "", "arguments": "{}"}}
-                                         for tc in tool_calls]})
+                                         for tc in tool_calls],
+                                     # 推理模型回传契约；非推理模型发请求时被剥离
+                                     **({"reasoning_content": _wf_reasoning} if _wf_reasoning else {})})
                     messages.extend(tool_results)
                 else:
                     final_output = assistant_content

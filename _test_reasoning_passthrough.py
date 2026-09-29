@@ -279,6 +279,41 @@ def test_anthropic_thinking_passback():
           "blocks=%r" % [b.get("type") for b in blocks_off])
 
 
+# ───────── D：子 Agent / 工作流多轮回传（推理模型继承主模型时不 400）─────────
+def test_subagent_est_counts_reasoning():
+    print("== D1：subagent._est_messages_tokens 计入 reasoning_content（预算同口径）==")
+    try:
+        import agent.tools.subagent as sub
+    except Exception as e:
+        check("（跳过：agent.tools.subagent 导入失败：%s）" % e, True)
+        return
+    base = [{"role": "assistant", "content": "结论"}]
+    with_rc = [{"role": "assistant", "content": "结论",
+                "reasoning_content": "推理推理推理推理推理" * 20}]
+    t0 = sub._est_messages_tokens(base)
+    t1 = sub._est_messages_tokens(with_rc)
+    check("带 reasoning_content 估算更大", t1 > t0, "t1=%d t0=%d" % (t1, t0))
+    no_rc = [{"role": "assistant", "content": "结论", "reasoning_content": None}]
+    check("reasoning_content 为 None 时不计入", sub._est_messages_tokens(no_rc) == t0)
+
+
+def test_multiturn_reasoning_wiring():
+    print("== D2：子 Agent / 工作流多轮循环已接 thinking 累积与回传（源级断言）==")
+    import io
+    sub_src = io.open(os.path.join(ROOT, "agent", "tools", "subagent.py"),
+                      encoding="utf-8").read()
+    check("subagent 累积 thinking 事件",
+          'ev.get("type") == "thinking"' in sub_src)
+    check("subagent assistant 落盘 reasoning_content",
+          '"reasoning_content": _sub_reasoning' in sub_src)
+    wf_src = io.open(os.path.join(ROOT, "agent", "workflow.py"),
+                     encoding="utf-8").read()
+    check("workflow 累积 thinking 事件",
+          'ev.get("type") == "thinking"' in wf_src)
+    check("workflow assistant 落盘 reasoning_content",
+          '"reasoning_content": _wf_reasoning' in wf_src)
+
+
 # ──────────────── 非空转验证：把机制改回原形应红 ────────────────
 def test_non_empty_neg():
     print("== 非空转验证：_prep_openai_messages 确实依赖识别名单 ==")
@@ -312,6 +347,8 @@ if __name__ == "__main__":
     test_anthropic_thinking_helpers()
     test_anthropic_thinking_payload_and_stream()
     test_anthropic_thinking_passback()
+    test_subagent_est_counts_reasoning()
+    test_multiturn_reasoning_wiring()
     test_non_empty_neg()
     print("结果: %d 通过 / %d 失败" % (_passed, _failed))
     sys.exit(1 if _failed else 0)

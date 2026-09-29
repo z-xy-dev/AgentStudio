@@ -68,6 +68,11 @@ def _est_messages_tokens(messages):
         c = m.get("content")
         if isinstance(c, str):
             total += _est_tokens_rough(c)
+        # ★ 推理模型：reasoning_content 每轮实际随请求重发，必须计入预算，
+        #   否则推理模型场景下子 Agent 的压缩触发点会系统性偏晚（与主循环同口径）
+        rc = m.get("reasoning_content")
+        if rc:
+            total += _est_tokens_rough(rc)
         for tc in (m.get("tool_calls") or []):
             fn = (tc or {}).get("function") or {}
             total += _est_tokens_rough(fn.get("arguments"))
@@ -523,6 +528,13 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
             response_parts = []
             tool_calls = []
             finish_reason = None
+            # ★ 推理模型：子 Agent 同样要累积 reasoning_content 并随 assistant
+            #   消息落盘（subagent_cheap_model 缺省继承主模型——主模型是
+            #   DeepSeek-reasoner/GLM-Z1 时，第 2 轮不回传会直接 400）。
+            #   模型不匹配时 providers._prep_openai_messages 会自动剥离，存了无害。
+            #   签名无需关心：子 Agent 不传 thinking_effort，Anthropic thinking
+            #   在此路径永不启用（且 max_tokens=2000 也放不下 budget）。
+            _sub_reasoning_parts = []
 
             for ev in _prov.chat(
                 prov_cfg, messages,
@@ -532,6 +544,8 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
             ):
                 if ev.get("type") == "text":
                     response_parts.append(ev["text"])
+                elif ev.get("type") == "thinking":
+                    _sub_reasoning_parts.append(ev["text"])
                 elif ev.get("type") == "tool_calls":
                     # ★ providers.chat 的事件键是 calls（与主循环一致），不是 tool_calls；
                     #   读错键导致 SubAgent 的子 agent 永远拿不到工具调用、只会空谈
@@ -609,6 +623,7 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
                     })
 
                 # Add assistant message with tool calls（归一化成 API 标准形状）
+                _sub_reasoning = "".join(_sub_reasoning_parts)
                 messages.append({
                     "role": "assistant",
                     "content": assistant_content or None,
@@ -618,6 +633,8 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
                          "function": tc.get("function") or {"name": "", "arguments": "{}"}}
                         for tc in tool_calls
                     ],
+                    # 推理模型回传契约（见上方注释）；非推理模型发请求时被剥离
+                    **({"reasoning_content": _sub_reasoning} if _sub_reasoning else {}),
                 })
                 # Add tool results
                 messages.extend(tool_results)
