@@ -186,6 +186,16 @@ def main():
             except Exception as e:
                 print("  [失败]", name, repr(e)[:100])
 
+        # ---- 微信助手设置页（独立页面，非主界面模态）----
+        print("\n[微信设置页]")
+        try:
+            page.goto(URL.rstrip("/") + "/static/wechat_setup.html",
+                      wait_until="domcontentloaded", timeout=30000)
+            wait_data(page, 4.0)
+            shot(page, "40_wechat_setup", "微信助手接入设置（企业微信）")
+        except Exception as e:
+            print("  [失败] 40_wechat_setup", repr(e)[:100])
+
         browser.close()
     print("\n完成，输出目录:", OUT)
 
