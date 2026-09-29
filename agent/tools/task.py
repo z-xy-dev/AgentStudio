@@ -86,7 +86,31 @@ def _normalize_todos(todos):
 
         item = dict(t)
         item["id"] = tid
-        item["content"] = t.get("content") or ""
+        # ★ 2026-09-29 修：模型常把任务描述写在 `title` 而不是 `content`
+        #   （`Plan` 工具用的就是 title，schema 里也是 title，串到 TodoWrite 太自然了）。
+        #   旧代码只读 content，于是 title 被整个丢掉 —— 前端渲染出**一排空白任务行**
+        #   （有拖拽手柄和状态圆点、没有文字），用户看到的就是"我的任务列表呢"。
+        #   实测会话 bf645de3afda：模型传了 7 个带 title 的任务，content 全是 ""。
+        #   这里做别名兜底，并记 warning 让模型知道输入被规整过。
+        _raw_content = t.get("content")
+        if _raw_content is None or str(_raw_content).strip() == "":
+            _alias = None
+            for _k in ("title", "task", "name", "desc", "description", "text"):
+                _v = t.get(_k)
+                if isinstance(_v, str) and _v.strip():
+                    _alias = (_k, _v.strip())
+                    break
+            if _alias:
+                item["content"] = _alias[1]
+                warnings.append(
+                    "任务 %s 缺少 content，已用其 %s 字段代替（请务必把描述写在 content 里）"
+                    % (tid, _alias[0])
+                )
+            else:
+                item["content"] = ""
+                warnings.append("任务 %s 没有任务描述（content 为空）" % tid)
+        else:
+            item["content"] = str(_raw_content)
         item["status"] = t.get("status") or "pending"
         item["priority"] = t.get("priority") or "medium"
         item["depends_on"] = deps

@@ -113,7 +113,11 @@ function _todoWaitingMap(todos) {
 
 function renderTodos() {
   if (!state.todos || state.todos.length === 0) {
+    // ★ 2026-09-29 修：隐藏面板时必须**同时清空列表**。
+    //   旧代码只 hidden=true 就 return，残留的 innerHTML 留在了 DOM 里；
+    //   一旦面板被重新显示就会露出一批过期的旧任务行。
     el.todoPanel.hidden = true;
+    el.todoList.innerHTML = '';
     return;
   }
   el.todoPanel.hidden = false;
@@ -129,12 +133,17 @@ function renderTodos() {
     const depHtml = waiting
       ? `<span class="todo-dep" title="被阻塞：等待任务 ${escapeHtml(waiting.join('、'))} 完成">⛓${escapeHtml(waiting.join('、'))}</span>`
       : '';
+    // ★ 2026-09-29 修：任务文字只读 content，content 为空时整行渲染成空白
+    //   （有拖拽手柄和状态点、没有文字），用户看到的就是"任务列表没了"。
+    //   模型偶尔把描述写进 title，后端已做别名兜底；这里再兜一层，
+    //   保证展示层永远不会出现"一排空白行"。
+    const text = String(t.content || t.title || t.task || t.name || '').trim();
     return `
     <div class="todo-item todo-${t.status || 'pending'}" draggable="true" data-todo-idx="${i}">
       <span class="todo-drag-handle" title="拖拽排序">⠿</span>
       <span class="todo-status">${statusHtml[t.status] || statusHtml.pending}</span>
       <span class="todo-priority">${priorityIcon[t.priority] || '🟡'}</span>
-      <span class="todo-content ${t.status === 'completed' ? 'todo-done' : ''}">${escapeHtml(t.content || '')}</span>
+      <span class="todo-content ${t.status === 'completed' ? 'todo-done' : ''}">${text ? escapeHtml(text) : '<span class="todo-content-empty">（该任务没有描述）</span>'}</span>
       ${depHtml}
     </div>
   `;

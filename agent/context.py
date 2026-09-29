@@ -640,6 +640,7 @@ def build_system_prompt(project_dir, config, inject_handoff=False):
 1. **探索优先**：动手前用 SearchCodebase/Glob/Grep/Read 了解项目结构。绝不猜路径。
 2. **复杂任务先规划**：多文件/架构改动先调用 Plan 提交计划，审批后执行。
 3. **任务跟踪**：多步骤用 TodoWrite，有依赖用 depends_on 声明。
+   - ★ 任务描述必须写在 `content` 字段（不是 title/name/desc）。写错字段用户会看到一排空白任务。
    - 互不依赖的任务必须同轮并行下发，不要串行。
    - 任务未完成不能只输出纯文本就停。做法：①继续推进 ②标 completed+说明 ③告知用户原因。禁止"装完成"。
 4. **精确编辑**：修改用 Edit/MultiEdit，新建用 Write。

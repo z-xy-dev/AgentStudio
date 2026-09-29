@@ -277,7 +277,8 @@ TOOLS = [
                             "type": "object",
                             "properties": {
                                 "id": {"type": "string", "description": "任务ID"},
-                                "content": {"type": "string", "description": "任务描述"},
+                                "content": {"type": "string", "description": "任务描述（必填，写这一条要做什么）"},
+                                "title": {"type": "string", "description": "任务描述的别名；content 为空时会用它兜底，但请优先用 content"},
                                 "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "状态"},
                                 "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"},
                                 "depends_on": {"type": "array", "items": {"type": "string"}, "description": "依赖的任务ID列表"}

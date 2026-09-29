@@ -1266,10 +1266,13 @@ function renderInlineTodos(todos) {
     //   后端在 max_turns 撞顶时给未完成任务打 _interrupted: True，
     //   这里给它一个橙色"⚠中断"标识，用户能一眼分清"待办"与"中断遗留"。
     const interruptedTag = t._interrupted ? ' <span class="inline-todo-interrupted" title="本轮被中断，未完成">⚠中断</span>' : '';
+    // ★ 2026-09-29 修：与右侧浮动面板同样的兜底 —— content 为空时不能渲染成空白行，
+    //   模型偶尔把描述写进 title，后端已做别名兜底，这里再保证展示层不出空白。
+    const todoText = String(t.content || t.title || t.task || t.name || '').trim();
     h += `<div class="inline-todo-item inline-todo-${t.status || 'pending'}">
       <span class="inline-todo-status">${statusHtml[t.status] || statusHtml.pending}</span>
       <span class="inline-todo-priority">${priorityIcon[t.priority] || '🟡'}</span>
-      <span class="inline-todo-content ${t.status === 'completed' ? 'inline-todo-done' : ''}">${escapeHtml(t.content || '')}</span>${interruptedTag}
+      <span class="inline-todo-content ${t.status === 'completed' ? 'inline-todo-done' : ''}">${todoText ? escapeHtml(todoText) : '<span class="todo-content-empty">（该任务没有描述）</span>'}</span>${interruptedTag}
     </div>`;
   }
   h += '</div></div>';
