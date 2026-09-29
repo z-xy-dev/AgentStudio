@@ -42,6 +42,37 @@ if not defined PYTHON_PATH (
 
 echo Using interpreter: %PYTHON_PATH%
 
+REM ------------------------------------------------------------
+REM Start Ollama if cheap_model uses a local Ollama model.
+REM Ollama starts in the background and stays running after exit.
+REM Skip if Ollama is already running (port 11434 listening).
+REM ------------------------------------------------------------
+set "OLLAMA_NEEDED=0"
+"%PYTHON_PATH%" -c "import json; c=json.load(open('config.json','r',encoding='utf-8')); m=c.get('agent',{}).get('cheap_model',''); print('yes' if 'local' in m.lower() else 'no')" > "%TEMP%\ollama_need.txt" 2>nul
+set /p OLLAMA_CHECK=<"%TEMP%\ollama_need.txt"
+del "%TEMP%\ollama_need.txt" >nul 2>&1
+if "%OLLAMA_CHECK%"=="yes" set "OLLAMA_NEEDED=1"
+
+if "%OLLAMA_NEEDED%"=="1" (
+  REM Check if Ollama is already running
+  netstat -ano | findstr ":11434" | findstr "LISTENING" >nul 2>&1
+  if errorlevel 1 (
+    echo Starting Ollama service...
+    where ollama.exe >nul 2>&1
+    if not errorlevel 1 (
+      start "" /B ollama serve >nul 2>&1
+      REM Wait briefly for Ollama to spin up
+      ping -n 4 127.0.0.1 >nul
+      echo Ollama started.
+    ) else (
+      echo [WARN] Ollama not found on PATH. Local cheap_model may not work.
+      echo        Install Ollama from https://ollama.com or set cheap_model to ""
+    )
+  ) else (
+    echo Ollama is already running.
+  )
+)
+
 REM Final guard: never print "Server started" for a broken interpreter.
 "%PYTHON_PATH%" -c "import flask" >nul 2>&1
 if errorlevel 1 (

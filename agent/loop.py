@@ -130,8 +130,57 @@ def _est_tokens(text):
 #   - agent.max_context_tokens：**显式配置时仍然生效**，并作为**上限**夹住
 #     百分比结果 —— 用户想省钱就把这个调小，不必去碰比例。
 #   - agent.default_context_window：查不到模型窗口时的兜底窗口（默认 200K）。
-DEFAULT_CONTEXT_RATIO = 0.60
+DEFAULT_CONTEXT_RATIO = 0.55
 FALLBACK_CONTEXT_WINDOW = 200000
+
+# ── 上下文模式预设（2026-09-26 新增显式开关）────────────────────────
+# 用户要一个能一键切换的「大项目 / 短任务」开关，而不是每次手改
+# auto_context_top_k 和 context_window_ratio。两个预设直接对应这两组旋钮：
+#   large_project：高预算 + 多代码块，适合大型代码库长任务（0.85 / 8）；
+#   short_task   ：低预算 + 少代码块，省 token（0.55 / 3）。
+#
+# 优先级（从高到低）：
+#   1. 显式单项配置（context_window_ratio / auto_context_top_k）
+#      —— 用户手动调过的单项，优先级最高（= 基于预设再微调）
+#   2. context_profile 预设
+#      —— 一键切换的快捷方式，short_task / large_project
+#   3. 默认预设（short_task）
+#      —— 什么都不配时默认省 token
+CONTEXT_PROFILES = {
+    "large_project": {"context_window_ratio": 0.85, "auto_context_top_k": 8},
+    "short_task":    {"context_window_ratio": 0.55, "auto_context_top_k": 3},
+}
+DEFAULT_CONTEXT_PROFILE = "short_task"
+
+
+def _resolve_context_profile(agent_cfg):
+    """解析上下文模式：返回 (profile_name, preset_dict)。
+
+    始终返回一个有效的预设（至少是默认 short_task），不会返回 None。
+    显式单项配置（context_window_ratio / auto_context_top_k）由调用方
+    在拿到预设后再覆盖，不在本函数里处理。
+    """
+    p = (agent_cfg or {}).get("context_profile")
+    if isinstance(p, str) and p in CONTEXT_PROFILES:
+        return p, dict(CONTEXT_PROFILES[p])
+    # 未配置或非法 → 用默认预设（short_task = 省 token）
+    return DEFAULT_CONTEXT_PROFILE, dict(CONTEXT_PROFILES[DEFAULT_CONTEXT_PROFILE])
+
+
+def _profile_effective(agent_cfg, key, fallback=None):
+    """取某个配置项的有效值：显式配置 > profile 预设 > fallback。
+
+    统一优先级逻辑，避免每个调用点各写一套、行为不一致。
+    """
+    agent_cfg = agent_cfg or {}
+    _prof_name, _prof = _resolve_context_profile(agent_cfg)
+    val = agent_cfg.get(key)
+    if val is not None and val != "":
+        return val  # 显式配置优先
+    val = _prof.get(key)
+    if val is not None:
+        return val  # 预设次之
+    return fallback  # 兜底
 
 
 def _resolve_context_budget(agent_cfg, config, model_id=None):
@@ -156,15 +205,13 @@ def _resolve_context_budget(agent_cfg, config, model_id=None):
             if win <= 0:
                 win = FALLBACK_CONTEXT_WINDOW
 
-        # ★ 别用 `x or DEFAULT`——0.0 是合法取值（用户可能故意配极小比例），
-        #   而 `0.0 or 0.6` 会把它吞成 0.6。必须显式判 None/空串。
-        _ratio_raw = agent_cfg.get("context_window_ratio")
-        if _ratio_raw is None or _ratio_raw == "":
-            _ratio_raw = DEFAULT_CONTEXT_RATIO
+        # 取比例：显式配置 > profile 预设 > 默认值
+        _ratio_raw = _profile_effective(agent_cfg, "context_window_ratio",
+                                        DEFAULT_CONTEXT_RATIO)
         try:
             ratio = float(_ratio_raw)
         except Exception:
-            ratio = DEFAULT_CONTEXT_RATIO
+            ratio = float(DEFAULT_CONTEXT_RATIO)
         # 夹到合理区间：比例太小会让 agent 几乎没法干活，太大则贴近劣化区
         ratio = min(max(ratio, 0.10), 0.90)
         budget = int(win * ratio)
@@ -921,6 +968,28 @@ def execute_tools_parallel(jobs, base_ctx, max_workers=4):
 execute_writes_parallel = execute_tools_parallel
 
 
+# ── 会话级冻结系统提示（Scheme A：最大化 DeepSeek 前缀缓存命中）──
+# DeepSeek 前缀缓存要求系统提示整段逐字节一致才命中（命中仅收 1/10 费用）。
+# 我们把整条系统提示按 (conv_id, handoff) 冻结；仅在「提示代际」变化
+# （写工具成功 / 记忆或决策写入，见 context.bump_prompt_generation）时重建。
+# 代际不变则两次构建产出完全一致的字符串，前缀缓存才能持续命中。
+_SYSPROMPT_CACHE = {}
+
+
+def _get_system_prompt(project_dir, config, conv_id, inject_handoff):
+    gen = context.get_prompt_generation(project_dir)
+    key = (conv_id, bool(inject_handoff))
+    cached = _SYSPROMPT_CACHE.get(key)
+    if cached is not None and cached[1] == str(project_dir) and cached[2] == gen:
+        return cached[0]
+    prompt = context.build_system_prompt(project_dir, config, inject_handoff=inject_handoff)
+    _SYSPROMPT_CACHE[key] = (prompt, str(project_dir), gen)
+    # 一个 conv 一个 key，数量很小；这里只是防御性兜底，避免极端情况下无限膨胀
+    if len(_SYSPROMPT_CACHE) > 512:
+        _SYSPROMPT_CACHE.clear()
+    return prompt
+
+
 def _pick_helper_cfg(config, main_cfg):
     """挑一个便宜的模型来干"打杂"的活（历史压缩、强制总结、lint 修复提示）。
 
@@ -931,6 +1000,44 @@ def _pick_helper_cfg(config, main_cfg):
     if isinstance(h, dict) and h.get("api_key") and h.get("base_url") and h.get("model"):
         return h
     return main_cfg
+
+
+def _pick_cheap_model_cfg(config, main_cfg):
+    """挑一个"便宜模型"给子任务/代码审查等场景用。
+
+    ★ 2026-09-27 应用层智能路由（方案B）：简单任务用便宜模型，复杂任务才用主模型。
+
+    优先级（从高到低）：
+    1. agent.cheap_model 显式指定 → 从 models 列表按 id/name 查找
+    2. 特殊值 "helper" → 直接用 helper 槽位的模型
+    3. agent.subagent_cheap_model → 向后兼容
+    4. 回退主模型
+
+    返回 (cfg, label)：cfg 是 providers.chat 能用的配置 dict，label 是描述
+    （用于日志/提示）。
+    """
+    agent_cfg = config.get("agent") or {}
+
+    # 1：cheap_model（支持 "helper" 特殊值）
+    _want = str(agent_cfg.get("cheap_model") or "")
+    if _want == "helper":
+        h = config.get("helper")
+        if isinstance(h, dict) and h.get("api_key") and h.get("base_url") and h.get("model"):
+            return h, f"{h.get('model', 'helper')}（helper）"
+    elif _want:
+        for m in (config.get("models") or []):
+            if str(m.get("id")) == _want or str(m.get("name")) == _want:
+                return m, f"{_want}（cheap_model）"
+
+    # 2：subagent_cheap_model（向后兼容）
+    _compat = str(agent_cfg.get("subagent_cheap_model") or "")
+    if _compat:
+        for m in (config.get("models") or []):
+            if str(m.get("id")) == _compat or str(m.get("name")) == _compat:
+                return m, f"{_compat}（subagent_cheap_model）"
+
+    # 3：回退主模型
+    return main_cfg, "主模型（无便宜模型配置）"
 
 
 def _msg_text(m):
@@ -945,10 +1052,25 @@ def _msg_text(m):
 
 
 def _messages_tokens(messages):
-    """只估算 messages 列表本身的 token（不含 system prompt / 工具 schema）。"""
+    """只估算 messages 列表本身的 token（不含 system prompt / 工具 schema）。
+
+    ★ 2026-09-29：新增计入 assistant 的 reasoning_content。
+    推理模型（DeepSeek-reasoner / 智谱 GLM-Z1 等）每轮都会把上一轮的
+    reasoning_content 原样带回 API（不带回会 400），所以它**确实是每轮
+    实际发送的 token**，漏算会让预算闸门低估真实占用、在推理模型场景下
+    形同虚设。计进来后闸门才会准确触发压缩 —— 而压缩只会把"旧轮"的
+    reasoning_content 整段替换成 system 摘要（loop.py:2669 的 recent 之外
+    部分），最近几轮仍原样保留并正确回传，既不算错、也顺带把陈旧的
+    推理链压掉（这正是省 token 想要的效果）。
+    非推理模型消息里根本没有 reasoning_content 字段，get 返回 None → 0，
+    天然不影响其它模型。
+    """
     total = 0
     for m in messages:
         total += _est_tokens(_msg_text(m))
+        rc = m.get("reasoning_content")
+        if rc:
+            total += _est_tokens(rc)
         for tc in (m.get("tool_calls") or []):
             fn = tc.get("function") or {}
             total += _est_tokens(str(fn.get("name", "")) + str(fn.get("arguments", "")))
@@ -1875,7 +1997,8 @@ def _user_message(content, images):
 
 def _sanitize(messages, provider_is_vision):
     """Drop image content and custom fields when the provider cannot handle them."""
-    allowed = {"role", "content", "tool_calls", "tool_call_id", "name"}
+    allowed = {"role", "content", "tool_calls", "tool_call_id", "name",
+               "reasoning_content", "reasoning_signature"}
     if provider_is_vision:
         msgs = [{k: v for k, v in m.items() if k in allowed} for m in messages]
     else:
@@ -1955,7 +2078,21 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     break
     except Exception:
         pass
-    max_turns = int(agent_cfg.get("max_turns", 50))
+    # ★ 2026-09-26 省 token 优化 P4：max_turns 按 profile 差异化。
+    #   short_task 模式下从 50 收紧到 20，防止异常循环烧钱；
+    #   large_project 模式放宽到 80，长任务够用；
+    #   显式配置 max_turns 始终优先。
+    _prof_name, _prof = _resolve_context_profile(agent_cfg)
+    _explicit_turns = agent_cfg.get("max_turns")
+    if _explicit_turns is not None:
+        max_turns = int(_explicit_turns)
+    else:
+        if _prof_name == "large_project":
+            max_turns = 80
+        elif _prof_name == "short_task":
+            max_turns = 20
+        else:
+            max_turns = 50
     max_tokens = int(agent_cfg.get("max_tokens", 8192))
     perm_mode = agent_cfg.get("permission_mode", "ask")
     # ★ 上下文预算：按"当前模型窗口 × 比例"自适应（见 _resolve_context_budget）。
@@ -1968,8 +2105,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         _win = providers.get_model_context_window(None, config)
     except Exception:
         _win = 0
+    _eff_ratio = _profile_effective(agent_cfg, "context_window_ratio",
+                                     DEFAULT_CONTEXT_RATIO)
+    _has_explicit = (agent_cfg.get("context_window_ratio") is not None
+                     and agent_cfg.get("context_window_ratio") != "")
+    _mode_label = _prof_name + ("+微调" if _has_explicit else "")
     _log(f"上下文预算 {_budget}（模型窗口 {_win or '未知'}，"
-         f"比例 {agent_cfg.get('context_window_ratio', DEFAULT_CONTEXT_RATIO)}）")
+         f"模式 {_mode_label}，比例 {_eff_ratio}）")
     # 历史压缩阈值同样改为"按预算的百分比"：预算大时不该还在 40K 就压，
     # 那会把刚探索完、还需要的上下文摘要掉（大任务反复重读文件，更费 token）。
     # 显式配了 history_compress_threshold 就尊重它（保持向后兼容）。
@@ -2169,7 +2311,10 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         if not files:
             return
         review_cfg = dict(config)
-        review_cfg["main"] = helper_cfg  # 审查走廉价模型，别烧旗舰
+        # 审查走便宜模型（cheap_model 配置），别烧主模型
+        _cheap_cfg, _cheap_label = _pick_cheap_model_cfg(config, prov_cfg)
+        review_cfg["main"] = _cheap_cfg
+        _log(f"[自动审查] 使用便宜模型: {_cheap_label}")
         report_parts = []
         failed = 0
         rate_limited = 0
@@ -2407,17 +2552,30 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     except Exception:
         _idx_was_missing = False
     system = {"role": "system",
-              "content": context.build_system_prompt(project_dir, config,
-                                                     inject_handoff=_inject_handoff)}
+              "content": _get_system_prompt(project_dir, config, conv_id,
+                                           _inject_handoff)}
     user_msg = _user_message(new_user.get("content", ""), new_user.get("images"))
 
     # ── Auto-Context: automatically retrieve relevant code from the codebase ──
     # Inject top-k relevant code snippets into the user message so the agent
     # doesn't have to manually search first. Skips for very short / non-code queries.
     auto_context = agent_cfg.get("auto_context", True)
-    auto_top_k = int(agent_cfg.get("auto_context_top_k", 6))
+    # auto_top_k：显式配置 > profile 预设 > 默认
+    auto_top_k = int(_profile_effective(agent_cfg, "auto_context_top_k", 3) or 3)
+    # ★ 2026-09-26 省 token 优化 P2：动态 auto-context。
+    #   历史已经很长时，少注入点代码片段，省下来的空间留给对话。
+    #   规则：历史 <30% 预算 → 原值；30~60% → 折半（最少1）；>60% → 关掉。
+    if auto_context and history:
+        hist_tokens = _messages_tokens(history)
+        if _budget > 0:
+            _hist_ratio = hist_tokens / _budget
+            if _hist_ratio > 0.6:
+                auto_top_k = 0  # 历史太长，关掉 auto_context
+            elif _hist_ratio > 0.3:
+                auto_top_k = max(1, auto_top_k // 2)
     user_text = new_user.get("content", "") or ""
     if (auto_context
+            and auto_top_k > 0
             and not has_images
             and len(user_text.strip()) >= 10
             and not user_text.strip().startswith('/')):
@@ -2539,15 +2697,32 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     produced.append(user_msg)
     full_text = []
 
-    # Compute full tool list: built-in + MCP tools
+    # Compute full tool list: built-in + MCP tools (for gate checking, suggestions)
     all_tool_schemas = toolmod.get_all_tool_schemas(project_dir, config)
+
+    # ★ 2026-09-26 省 token 优化 P1：工具懒加载（Lazy Tool Loading）。
+    #   初始只发 core 级工具（~9 个，~1800 tokens），按需加载其他工具。
+    #   比全量发 24+ 个工具（~4700 tokens）省 ~60% 工具 schema 开销。
+    #   active_tool_schemas：当前发给模型的工具 schema 列表（动态增长）
+    #   _loaded_tool_names：已加载的工具名集合（用于去重）
+    active_tool_schemas = toolmod.get_core_tool_schemas(project_dir, config)
+    _loaded_tool_names = set()
+    for _t in active_tool_schemas:
+        _fn = _t.get("function", {})
+        _nm = _fn.get("name", "")
+        if _nm:
+            _loaded_tool_names.add(_nm)
+    _deferred_count = len(all_tool_schemas) - len(active_tool_schemas)
+
     # 每次请求都要重发的固定开销（system prompt + 工具 schema）。
     # 预算判定与前端进度条都按"含这份开销"的口径算，否则新会话看起来才用
     # 30%，模型侧其实已经吃掉一大截，压缩永远来不及触发。
-    _overhead = get_session_overhead(project_dir, config, all_tool_schemas,
+    # 注：用 active_tool_schemas 算（初始更准），加载更多工具后开销会增长一点，
+    # 但相对于整个预算（110K+）影响很小。
+    _overhead = get_session_overhead(project_dir, config, active_tool_schemas,
                                      inject_handoff=_inject_handoff)
-    _log(f"上下文固定开销（system prompt + {len(all_tool_schemas)} 个工具 schema）≈ {_overhead} token")
-    _log(f"开始 agent 循环，max_turns={max_turns}, max_tokens={max_tokens}, 工具数量={len(all_tool_schemas)}")
+    _log(f"上下文固定开销（system prompt + {len(active_tool_schemas)} 个核心工具 schema + {_deferred_count} 个按需）≈ {_overhead} token")
+    _log(f"开始 agent 循环，max_turns={max_turns}, max_tokens={max_tokens}, 核心工具={len(active_tool_schemas)}，按需工具={_deferred_count}")
 
     warned_deadline = False
     # ★ 重复调用熔断状态：连续相同 (工具名+参数) 签名计数
@@ -2676,6 +2851,14 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                       f"📥 已收到你的补充（{len(_injected)} 条），AI 会带着它继续回答原来的问题。"})
         msgs = _sanitize(messages, images_to_model)
         text_buf = []
+        # ★ 累积推理模型的 reasoning_content（思考过程）。OpenAI 兼容协议下，
+        # DeepSeek-reasoner / 智谱 Z1 等要求把上一轮 assistant 的 reasoning_content
+        # 原样带回，否则第 2 轮 400。这里先攒下来，等本轮结束后写回 assistant 消息，
+        # 由 providers 按模型决定是否回发（见 providers._prep_openai_messages）。
+        reasoning_buf = []
+        # ★ Anthropic extended thinking 块签名：工具续轮回传 thinking 块时必带
+        #   （由 providers 的 tool_calls 事件捎带上来；OpenAI 兼容路径恒为 None）
+        reasoning_sig = None
         tool_calls = None
         got_tool = False
         turn_finish_reason = None
@@ -2683,8 +2866,14 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
         t0 = time.time()
         # providers.chat 已统一分派 anthropic / openai-compatible（含模型降级），
         # 不再需要在这里按 provider 分支。
-        stream = providers.chat(prov_cfg, msgs, tools=all_tool_schemas,
-                                max_tokens=max_tokens)
+        # ★ 思考预算旋钮：把用户配置的 thinking_effort（low/medium/high）传给推理模型，
+        #   直接收口"思考 token"这个 output 最大头；非推理模型 / 未配置则不传（None）。
+        #   这是在主模型上调参、不是降级——遵守"用户用啥就用啥"铁律。
+        _thinking_effort = agent_cfg.get("thinking_effort")
+        if _thinking_effort not in ("low", "medium", "high"):
+            _thinking_effort = None
+        stream = providers.chat(prov_cfg, msgs, tools=active_tool_schemas,
+                                max_tokens=max_tokens, thinking_effort=_thinking_effort)
         stream_aborted = False
         text_count = 0
         call_usage = {"prompt_tokens": 0, "completion_tokens": 0, "prompt_cache_hit_tokens": 0}
@@ -2702,9 +2891,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 emit({"type": "text", "text": ev["text"]})
             elif ev["type"] == "thinking":
                 emit({"type": "thinking", "text": ev["text"]})
+                reasoning_buf.append(ev["text"])
             elif ev["type"] == "tool_calls":
                 tool_calls = ev["calls"]
                 got_tool = True
+                # Anthropic thinking：思考块签名随工具调用一起到，落盘供下轮回传
+                if ev.get("reasoning_signature"):
+                    reasoning_sig = ev["reasoning_signature"]
                 _log(f"收到工具调用: {[c['function']['name'] for c in tool_calls]}")
             elif ev["type"] == "error":
                 _log(f"模型错误: {ev['message']}")
@@ -2750,6 +2943,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 time.time() - t0, turn_finish_reason,
                 cache_hit_tokens=call_usage["prompt_cache_hit_tokens"],
             )
+
+        # ★ 本轮攒下的推理思考（reasoning_content），供下方写回 assistant 消息。
+        #   放此处计算：流式循环已结束，buffer 完整；后续 abort / 工具 / 纯文本
+        #   三条落盘路径都要用它，统一在此算一次。
+        _reasoning = "".join(reasoning_buf) if reasoning_buf else ""
 
         # ── 成本累计 + 熔断：本轮花了多少人民币，累计后与上限比较 ──
         # ★ 累计【无条件】做：没配 max_cost_per_run 的用户也要看到真实花费
@@ -2902,7 +3100,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             # 会看不到刚才生成的内容（此时通常还没有工具调用，可安全保存）
             partial = "".join(text_buf)
             if partial and not (got_tool and tool_calls):
-                produced.append({"role": "assistant", "content": partial})
+                _abort_asst = {"role": "assistant", "content": partial}
+                # 用户中途停止时，若本轮已产出思考过程也一并留存（推理模型回传需要）
+                if _reasoning:
+                    _abort_asst["reasoning_content"] = _reasoning
+                if reasoning_sig:
+                    _abort_asst["reasoning_signature"] = reasoning_sig
+                produced.append(_abort_asst)
             if trace:
                 trace.set_status("aborted")
             emit({"type": "aborted"})
@@ -2923,6 +3127,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     for c in tool_calls
                 ],
             }
+            # ★ 推理模型：把本轮思考过程（reasoning_content）随 assistant 消息落盘，
+            #   下一轮 providers 会按模型决定是否原样回发（DeepSeek-reasoner 等要求回发，
+            #   否则第 2 轮 400）。非推理模型这字段会被 _prep_openai_messages 剥离，无副作用。
+            if _reasoning:
+                asst["reasoning_content"] = _reasoning
+            if reasoning_sig:
+                asst["reasoning_signature"] = reasoning_sig
             messages.append(asst)
             produced.append(asst)
             # ── 只读工具并发预取（互不依赖，可同时跑）──
@@ -3134,6 +3345,54 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                         )
                         emit({"type": "checkpoint_created", "checkpoint_id": ent["cp_id"], "label": _label})
 
+            # ── LoadTool 元工具：懒加载按需工具的 schema ──
+            # ★ 2026-09-26 P1 工具懒加载：模型调用 LoadTool(name) 时，
+            #   把对应工具的完整 schema 加入 active_tool_schemas，下一轮模型
+            #   就能正常调用了。这里直接返回成功/失败，不走正常执行链路。
+            for c in tool_calls:
+                nm = c["function"]["name"]
+                if nm != "LoadTool":
+                    continue
+                try:
+                    ag = json.loads(c["function"]["arguments"] or "{}")
+                except Exception:
+                    ag = {}
+                tool_name = ag.get("name", "")
+                ent = _prep.get(c["id"], {})
+                if not tool_name:
+                    ent["_loadtool_result"] = "[LoadTool] 错误：请指定要加载的工具名（name 参数）。"
+                    ent["_loadtool_status"] = "error"
+                    continue
+                if tool_name in _loaded_tool_names:
+                    ent["_loadtool_result"] = f"[LoadTool] 工具 '{tool_name}' 已经加载过了，直接用就行。"
+                    ent["_loadtool_status"] = "done"
+                    continue
+                # 从全量 schema 里找
+                found = None
+                for _t in all_tool_schemas:
+                    _fn = _t.get("function", {})
+                    if _fn.get("name") == tool_name:
+                        found = _t
+                        break
+                if found:
+                    active_tool_schemas.append(found)
+                    _loaded_tool_names.add(tool_name)
+                    desc = (found.get("function", {}).get("description", "") or "")[:100]
+                    ent["_loadtool_result"] = (
+                        f"[LoadTool] ✅ 工具 '{tool_name}' 已加载。\n"
+                        f"简介：{desc}\n"
+                        f"现在可以直接调用了。"
+                    )
+                    ent["_loadtool_status"] = "done"
+                    _log(f"懒加载工具: {tool_name}（当前已加载 {len(active_tool_schemas)} 个）")
+                    emit({"type": "notice", "text": f"🔌 按需加载工具：{tool_name}"})
+                else:
+                    ent["_loadtool_result"] = (
+                        f"[LoadTool] ❌ 找不到工具 '{tool_name}'。\n"
+                        f"可用的按需工具清单见系统提示词末尾的「按需工具索引」。"
+                    )
+                    ent["_loadtool_status"] = "error"
+
             # ── 并发执行互不冲突的写操作 / SubAgent ──
             # 结果统一收进 _par_res，主循环仍按 tool_calls 原顺序消费，
             # 所以回填给模型的顺序与串行时完全一致。
@@ -3183,6 +3442,30 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 args = _prep[c["id"]]["args"]
                 pe = _prep[c["id"]].get("parse_error")
                 _unknown = _prep[c["id"]].get("unknown_tool")
+                # LoadTool 已经在前面处理过了，直接返回结果，跳过正常执行
+                _lr = _prep[c["id"]].get("_loadtool_result")
+                if _lr is not None:
+                    _ls = _prep[c["id"]].get("_loadtool_status", "done")
+                    tool_status = _ls
+                    tool_err = None if _ls == "done" else _lr
+                    out = _lr
+                    imgs = []
+                    emit({"type": "tool", "name": name, "status": tool_status,
+                          "output": out, "tool_id": c["id"]})
+                    # 跳过后面的权限判定和执行
+                    _tc = time.time() - t_tool
+                    _trace = {"tool": name, "duration": round(_tc, 2),
+                              "status": tool_status, "cat": "read",
+                              "tokens": 0, "cached": False}
+                    try:
+                        emit({"type": "trace", "trace": _trace})
+                    except Exception:
+                        pass
+                    # 把 LoadTool 结果写回 messages，跟正常工具路径一致
+                    _out_ctx = truncate_tool_output(out, tool_out_max)
+                    messages.append({"role": "tool", "tool_call_id": c["id"], "content": _out_ctx})
+                    produced.append({"role": "tool", "tool_call_id": c["id"], "content": _out_ctx})
+                    continue
                 _log(f"执行工具: {name}, 参数长度={len(c['function']['arguments'])}")
                 # 记录最近工具动作（供"仍在执行中"提醒展示，让长任务可感知）
                 try:
@@ -3316,6 +3599,12 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                                 _turn_edited_files.add(str(args[_k]).replace("\\", "/"))
                         for _p in (args.get("paths") or []):
                             _turn_edited_files.add(str(_p).replace("\\", "/"))
+                        # ★ Scheme A+B：写工具成功 → 递增提示代际，下一轮重建系统提示
+                        #   （文件树 / 记忆等易变内容随之刷新一次，之后又稳定下来，
+                        #   最大化 DeepSeek 前缀缓存命中率）。仅在成功时触发，
+                        #   被拒绝 / 出错（tool_status 非 done）不触发。
+                        if tool_status == "done":
+                            context.bump_prompt_generation(project_dir)
 
                     # ---- write 类工具：执行后创建 staging diff（不自动 accept，等用户审查）----
                     if cat == "write" and staging_mgr:
@@ -3509,6 +3798,10 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             continue  # next turn to let model use tool results
         else:
             asst = {"role": "assistant", "content": assistant_content}
+            if _reasoning:
+                asst["reasoning_content"] = _reasoning
+            if reasoning_sig:
+                asst["reasoning_signature"] = reasoning_sig
             messages.append(asst)
             produced.append(asst)
             # ★ 模型只生成文本没调用工具：若文本很短且像"准备做"的空谈（而非已完成的工作总结），

@@ -35,6 +35,8 @@
     "confirm_destructive": true,
     "max_turns": 50,
     "max_tokens": 32768,
+    "_comment_thinking": "思考预算旋钮（推理模型专用）：low/medium/high。只对 gpt-5/o1/o3/o4 系列生效，注入 reasoning_effort；DeepSeek-reasoner/GLM-Z1 等 thinking 模型自动回传 reasoning_content，不读此值。不填或值非法则视为关闭（None）。新接入 gpt-5 系主模型时设 medium 即可控思考 token 开销。",
+    "thinking_effort": "medium",
     "_comment_long_task": "长任务不中断模式（默认开启）：让 agent 像专业 agent 一样一气呵成跑完长任务。",
     "long_task_mode": true,
     "max_auto_continue": 12,

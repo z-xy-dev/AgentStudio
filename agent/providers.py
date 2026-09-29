@@ -27,15 +27,15 @@ _STREAM_MAX_RETRIES = 3
 _429_RETRY_DELAY = 3  # seconds to wait before retrying 429
 
 # ── 「推理模型必须回传 reasoning_content」这一错误的识别 ──
-# 智谱的 thinking 档（如 glm-4.6v-flash）在多轮里要求把上一轮 assistant 消息的
-# reasoning_content 原样带回来，否则第 2 轮直接 HTTP 400：
+# 智谱的 thinking 档（如 glm-4.6v-flash）、DeepSeek-reasoner 等模型在多轮里要求把
+# 上一轮 assistant 消息的 reasoning_content 原样带回来，否则第 2 轮直接 HTTP 400：
 #   "The `reasoning_content` in the thinking mode must be passed back to the API."
-# 本项目 loop.py 目前只把 thinking 事件透传给前端、不留存到消息里，于是这类模型
-# 在第一轮工具调用后就必然失败。整条链路补 reasoning_content 风险较大（历史消息
-# 格式、上下文压缩、多 provider 兼容都要动），这里先做**有界的退化策略**：
-# 把触发该错误的模型标记为「以后禁用 thinking 回传要求」，并把该错误当作
-# **可重试**——重试时由上层的空 messages 组装（无该 assistant 历史则不再报错）。
-# 真正干净的做法是让 loop 累积并回传 reasoning_content，见 CHANGELOG 待办。
+# 2026-09-29 起，loop.py 已在流式阶段累积 reasoning_content 并写回 assistant 消息；
+# providers 在发送 OpenAI 兼容请求时，对"需要回传"的模型（见
+# _requires_reasoning_passthrough）原样带回、对不需要的模型主动剥离，从而解锁
+# 推理模型作为主模型使用，同时不污染其它 provider 的严格 schema。
+# 下面的正则 + 进程内黑名单作为**兜底**：若出现未预见、确实要求回传却没命中
+# 白名单的模型，仍按"禁用 thinking 回传要求 + 可重试"退化，避免反复烧请求。
 _REASONING_REQUIRED_RE = re.compile(
     r"reasoning_content|thinking mode must be passed back", re.I)
 
@@ -56,6 +56,72 @@ def reasoning_blocked(model):
 
 # 别名：给 server/UI 层用更明确的读法（只读，不改任何配置）。
 is_reasoning_blocked = reasoning_blocked
+
+
+# ── 推理（thinking）相关：回传控制 + 思考预算 ──
+# 哪些模型在 OpenAI 兼容协议下**要求**把 reasoning_content 原样带回：
+#   · DeepSeek-reasoner（模型名含 "reasoner"）
+#   · 智谱 GLM Z1 系列 thinking 档（模型名含 "glm" 且含 "z1"）
+# 命中后我们在发送时保留 assistant 消息里的 reasoning_content；其余模型一律剥离，
+# 避免把未知/被拒字段塞进严格 schema 导致 400。
+def _requires_reasoning_passthrough(model):
+    m = (model or "").lower()
+    return ("reasoner" in m) or ("glm" in m and "z1" in m)
+
+
+# 哪些模型接受 `reasoning_effort`（low/medium/high）作为思考预算旋钮：
+#   · OpenAI o 系 / gpt-5 系（reasoning tokens 占 output 大头，这是最划算的省钱点）
+# 其余推理模型（DeepSeek-reasoner / kimi 等）没有该标准参数，思考不可经此收口，
+# 只能靠模型自身默认。返回空串表示不注入该参数。
+def _supports_reasoning_effort(model):
+    m = (model or "").lower()
+    return bool(re.search(r"(gpt-5|o1|o3|o4)", m))
+
+
+# ── 原生 Anthropic 的思考预算（extended thinking）──
+# 哪些模型支持：claude-3-7 及之后的代。两种命名形态都要覆盖：
+#   · 老命名：claude-3-7-sonnet-…（版本在家族名前）
+#   · 新命名：claude-sonnet-4-5 / claude-opus-4-1 / claude-haiku-4-5（版本在家族名后）
+# 3-5 及更早的模型没有 thinking 参数（"sonnet-2024xxxx" 中 2 不在 [4-9]，不会误命中），
+# 注入会被 API 直接拒绝，必须按模型名收口。
+def _supports_anthropic_thinking(model):
+    m = (model or "").lower()
+    return bool(re.search(r"claude-(3-7|(sonnet|opus|haiku)-[4-9])", m))
+
+
+# thinking_effort → budget_tokens 换算基准。这是"给思考的预算上限"而非承诺值：
+# 模型可以少想，不会超。Anthropic 硬约束：budget_tokens ≥ 1024 且 < max_tokens
+# （max_tokens 包含思考部分，所以要给最终回复留出输出空间）。
+_ANTHROPIC_THINKING_BUDGET = {"low": 2048, "medium": 8192, "high": 16384}
+
+
+def _anthropic_thinking_budget(effort, max_tokens):
+    """把 effort 档位换算成合法 budget_tokens；max_tokens 放不下返回 None（不启用）。"""
+    base = _ANTHROPIC_THINKING_BUDGET.get(str(effort or "").lower())
+    if not base:
+        return None
+    cap = int(max_tokens or 0) - 1024   # 至少留 1024 给最终回复
+    if cap < 1024:
+        return None
+    return max(1024, min(base, cap))
+
+
+def _prep_openai_messages(messages, model):
+    """为 OpenAI 兼容请求准备消息：按模型决定是否保留 reasoning_content。
+
+    不改动调用方的历史对象（浅拷贝需要剥离/保留的消息）。
+    """
+    need = _requires_reasoning_passthrough(model)
+    out = []
+    for m in messages:
+        if m.get("role") == "assistant" and "reasoning_content" in m:
+            if need:
+                out.append(dict(m))
+            else:
+                out.append({k: v for k, v in m.items() if k != "reasoning_content"})
+        else:
+            out.append(m)
+    return out
 
 
 def get_model_context_window(model_id, config):
@@ -203,14 +269,18 @@ def _stream_openai(url, headers, payload, proxy=None):
                         _m = (payload.get("model") or "").lower()
                         if _m:
                             _REASONING_BLOCKED.add(_m)
+                        # ★ 2026-09-29 起已支持回传 reasoning_content（见
+                        # _prep_openai_messages）：命中这里说明该模型其实是推理
+                        # 档、却没进 _requires_reasoning_passthrough 的识别名单，
+                        # 导致 reasoning_content 被剥离而 400。所以信息要讲清
+                        # "为什么没带上"，而不是老旧的"尚未支持"。
                         # ⚠️ 这里**不推荐任何具体模型名**。模型盘点随时在变，
-                        # 写死的推荐会过期，甚至把用户推向另一个同样不可用的
-                        # thinking 档（曾推荐 DeepSeek V4.1-Flash，而它自己就是
-                        # thinking 档）。只讲清原因，把选择权交回用户。
+                        # 写死的推荐会过期。只讲清原因，把选择权交回用户。
                         raise ProviderError(
                             "该模型是推理(thinking)档，要求把上一轮的 reasoning_content "
-                            "原样回传，当前版本尚未支持（多轮对话会必然失败）。"
-                            "请在模型选择器里换一个非 thinking 档的模型后重试。"
+                            "原样回传；但本轮发送的消息里没有带（很可能模型名未进入"
+                            "推理模型识别名单而被被动剥离：当前识别 'reasoner' / 'glm-z1'）。"
+                            "可换非 thinking 档，或在模型名里带上上述标识后重试。"
                         )
                     raise ProviderError(f"HTTP {resp.status_code}: {_body[:600]}")
                 for raw in resp.iter_lines():
@@ -418,7 +488,8 @@ def _sanitize_tools(tools):
     return out
 
 
-def _chat_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+def _chat_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7,
+               thinking_effort=None):
     """Stream chat from an OpenAI-compatible provider (single attempt, no model fallback).
 
     Yields dicts:
@@ -447,9 +518,14 @@ def _chat_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
         headers["Authorization"] = f"Bearer {api_key}"
     payload = {
         "model": cfg["model"],
-        "messages": messages,
+        "messages": _prep_openai_messages(messages, cfg.get("model")),
         "stream": True,
     }
+    # 思考预算旋钮：只对支持 reasoning_effort 的模型注入（gpt-5 / o 系）。
+    # 这是 output token（推理模型思考占大头）最直接的省钱点，且**不降级**主模型——
+    # 是在用户所选模型上把"思考深度"调到与任务匹配，不是换模型。
+    if thinking_effort and _supports_reasoning_effort(cfg.get("model")):
+        payload["reasoning_effort"] = thinking_effort
     # OpenAI 新模型 (gpt-5 / o1 / o3 / o4 系列)：用 max_completion_tokens。
     # 推理模型（gpt-5 系、kimi-k3、kimi-k2.7 等）不允许自定义 temperature
     # （只能用默认 1），需省略该参数；旧端点（DeepSeek/Qwen 等）仍用
@@ -632,13 +708,15 @@ def _to_anthropic_content(content):
     return blocks
 
 
-def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7,
+                         thinking_effort=None):
     """Stream chat from the native Anthropic Messages API (single attempt, no model fallback).
 
     Accepts the SAME OpenAI-format messages/tools as chat() and translates
     to Anthropic's wire format internally. Yields the same event dicts:
       {"type":"text","text":str}
-      {"type":"tool_calls","calls":[{"id","function":{"name","arguments"}}]}
+      {"type":"thinking","text":str}            ← extended thinking 流式思考（可选）
+      {"type":"tool_calls","calls":[...], "reasoning_signature": str?}
       {"type":"done"} / {"type":"error","message":str}
     """
     # ★ 同 chat()：cap 收敛必须吭声，不静默砍用户配置
@@ -648,6 +726,13 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
                f"ℹ️ 输出上限：配置值 {max_tokens} 超过模型 {cfg.get('model') or '当前模型'}"
                f"的安全上限，已按 {_eff_mt} 执行（输出按实际生成计费，调大上限不会多花钱）。"}
     max_tokens = _eff_mt
+    # ★ 思考预算（2026-09-29）：thinking_effort(low/medium/high) → budget_tokens。
+    #   只对支持 extended thinking 的 Claude 代际注入；max_tokens 放不下就不启用。
+    #   约束自洽：本路径从不传 temperature（thinking 要求恒为 1）、不传 tool_choice
+    #   （thinking 只允许 auto），所以开 thinking 不会踩这两个 400 坑。
+    _thinking_budget = None
+    if thinking_effort and _supports_anthropic_thinking(cfg.get("model")):
+        _thinking_budget = _anthropic_thinking_budget(thinking_effort, max_tokens)
     base = cfg["base_url"].rstrip("/")
     # base may be "https://api.anthropic.com" or ".../v1"
     url = base + "/v1/messages" if not base.endswith("/v1") else base + "/messages"
@@ -697,6 +782,18 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
         content = m.get("content")
         if role == "assistant":
             blocks = []
+            # ★ extended thinking 的工具续轮契约：开启 thinking 时，带 tool_use 的
+            #   assistant 消息必须以 thinking 块开头（含 signature），否则 API 400
+            #   （"Expected thinking or redacted_thinking"）。reasoning_content /
+            #   reasoning_signature 由 loop.py 落盘在消息上；只在该请求本身开启
+            #   thinking 时回带 —— thinking 关闭时带 thinking 块同样会被拒。
+            #   已知取舍：redacted_thinking（加密思考块）暂不支持回传，极罕见。
+            _rc = m.get("reasoning_content")
+            if _thinking_budget and _rc and (m.get("tool_calls") or []):
+                _tb = {"type": "thinking", "thinking": str(_rc)}
+                if m.get("reasoning_signature"):
+                    _tb["signature"] = m["reasoning_signature"]
+                blocks.append(_tb)
             if isinstance(content, str) and content:
                 blocks.append({"type": "text", "text": content})
             for tc in (m.get("tool_calls") or []):
@@ -722,6 +819,10 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
         "messages": conv,
         "stream": True,
     }
+    # ★ 思考预算旋钮（extended thinking）：预算包含在 max_tokens 里，
+    #   所以"思考多 → 输出少"，这正是把思考 token 关进预算笼子的机制。
+    if _thinking_budget:
+        payload["thinking"] = {"type": "enabled", "budget_tokens": _thinking_budget}
     # ── Prompt caching：把稳定的前缀（system / tools / 已固化的历史）标记为
     #    可缓存，命中后输入 token 只收约 10%。agent 循环每轮重发整个上下文，
     #    这是单项收益最大的省钱手段。用 cfg["prompt_cache"]=False 可关闭
@@ -753,6 +854,7 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
         payload["tools"] = tlist
 
     tool_acc = {}  # block index -> {id, name, args}
+    _think_acc = {}  # block index -> {text, signature}（extended thinking 流式累积）
     prompt_tokens = 0
     completion_tokens = 0
     # Anthropic 缓存分档：input_tokens 只含"未命中且未写缓存"的部分，
@@ -788,6 +890,18 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
                     text = delta.get("text", "")
                     if text:
                         yield {"type": "text", "text": text}
+                elif d == "thinking_delta":
+                    # 思考增量：边流边 yield（loop.py 的 reasoning_buf 会累积并落盘），
+                    # 与 OpenAI 兼容路径的 reasoning_content 行为完全一致。
+                    _t = _think_acc.setdefault(obj.get("index", 0), {"text": "", "signature": ""})
+                    _chunk = delta.get("thinking", "")
+                    _t["text"] += _chunk
+                    if _chunk:
+                        yield {"type": "thinking", "text": _chunk}
+                elif d == "signature_delta":
+                    # 思考块签名：工具续轮回传 thinking 块时必须带上（见消息构造器）
+                    _t = _think_acc.setdefault(obj.get("index", 0), {"text": "", "signature": ""})
+                    _t["signature"] += delta.get("signature", "")
                 elif d == "input_json_delta":
                     idx = obj.get("index", 0)
                     entry = tool_acc.get(idx)
@@ -798,6 +912,8 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
                 block = obj.get("content_block") or {}
                 if block.get("type") == "tool_use":
                     tool_acc[idx] = {"id": block.get("id"), "name": block.get("name"), "args": ""}
+                elif block.get("type") == "thinking":
+                    _think_acc[idx] = {"text": "", "signature": ""}
             elif otype == "error":
                 err = obj.get("error") or {}
                 yield {"type": "error", "message": str(err.get("message") or err)}
@@ -805,7 +921,14 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
         if tool_acc:
             calls = [{"id": v["id"], "function": {"name": v["name"], "arguments": v["args"]}}
                      for v in tool_acc.values()]
-            yield {"type": "tool_calls", "calls": calls}
+            _ev_tc = {"type": "tool_calls", "calls": calls}
+            # 思考块签名随 tool_calls 一起上交：loop.py 落盘到 assistant 消息的
+            # reasoning_signature，下一轮工具续轮回传 thinking 块时要用。
+            _sig = next((t.get("signature") for t in reversed(list(_think_acc.values()))
+                         if t.get("signature")), None)
+            if _sig:
+                _ev_tc["reasoning_signature"] = _sig
+            yield _ev_tc
         if prompt_tokens or completion_tokens or anthropic_cache_read or anthropic_cache_write:
             yield {"type": "usage", "usage": {
                 # 总输入 = 未命中 + 写缓存 + 读缓存（旧代码漏了后两者，token 计数偏小）
@@ -843,11 +966,13 @@ def _chat_anthropic_once(cfg, messages, tools=None, max_tokens=8192, temperature
 # 这样 agent 循环完全无感。
 # 候选列表由 server.py 按 config.models 里其它可用模型注入（_fallback_cfgs）。
 
-def _chat_via(cfg, messages, tools, max_tokens, temperature):
+def _chat_via(cfg, messages, tools, max_tokens, temperature, thinking_effort=None):
     """按候选配置的 provider 选择对应实现。"""
     if (cfg or {}).get("provider") == "anthropic":
-        return _chat_anthropic_once(cfg, messages, tools, max_tokens, temperature)
-    return _chat_once(cfg, messages, tools, max_tokens, temperature)
+        return _chat_anthropic_once(cfg, messages, tools, max_tokens, temperature,
+                                    thinking_effort=thinking_effort)
+    return _chat_once(cfg, messages, tools, max_tokens, temperature,
+                     thinking_effort=thinking_effort)
 
 
 def _pick_fallbacks(cfg):
@@ -859,7 +984,8 @@ def _pick_fallbacks(cfg):
     return out
 
 
-def chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+def chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7,
+          thinking_effort=None):
     """带模型降级的流式对话（OpenAI 兼容 / Anthropic 自动分派）。
 
     失败判定与切换规则：
@@ -875,7 +1001,8 @@ def chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
         got_done = False
         failed = False
         try:
-            for ev in _chat_via(c, messages, tools, max_tokens, temperature):
+            for ev in _chat_via(c, messages, tools, max_tokens, temperature,
+                                thinking_effort=thinking_effort):
                 t = ev.get("type")
                 if t == "error":
                     last_error = ev.get("message") or "未知错误"

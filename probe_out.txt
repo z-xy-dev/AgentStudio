@@ -1,0 +1,15 @@
+=== 8999 端口 ===
+8999 未监听 -> AgentStudio 主服务未运行
+=== python 进程 ===
+python.exe                   38492 Console                    1     13,032 K
+=== node 进程数 ===
+16
+=== log 目录最新 8 个 ===
+total 1858
+-rw-r--r-- 1 ZXY 197121 686604 Sep 25 11:14 server_20260925.log
+-rw-r--r-- 1 ZXY 197121 478068 Sep 25 00:25 server_20260924.log
+-rw-r--r-- 1 ZXY 197121  26492 Sep 24 08:40 server_20260924_restart4.log
+-rw-r--r-- 1 ZXY 197121    892 Sep 24 02:26 server_20260924_restart3.log
+-rw-r--r-- 1 ZXY 197121    892 Sep 24 02:18 server_20260924_restart2.log
+-rw-r--r-- 1 ZXY 197121    892 Sep 24 02:00 server_20260924_restart.log
+-rw-r--r-- 1 ZXY 197121   6298 Sep 24 01:26 server_20260923.log

@@ -63,7 +63,7 @@ _TURNS_READ = _N
 
 
 def _make_offset_churn_chat(state):
-    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         state["turn"] += 1
         if state["turn"] > _TURNS_READ:
             yield {"type": "text", "text": "结束。"}

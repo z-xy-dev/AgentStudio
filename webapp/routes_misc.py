@@ -159,3 +159,49 @@ def api_preview_probe():
         _PREVIEW_PROBE_CACHE.clear()
     _PREVIEW_PROBE_CACHE[url] = res
     return jsonify(res)
+
+
+@bp.route("/api/shutdown", methods=["POST"])
+def api_shutdown():
+    """干净退出：停掉所有后台任务，然后关闭 Flask 服务。
+
+    只杀 AgentStudio 自己启动的进程（通过 BackgroundTaskManager 登记的
+    后台 Bash 任务），绝不碰用户自己的进程、Ollama、Docker 等外部程序。
+
+    流程：
+    1. 先广播"即将关闭"通知，让前端知道要断开
+    2. 停掉所有后台 Bash 任务（taskkill /F /T 整棵进程树）
+    3. 等一小会儿让 IO 落盘
+    4. 在另一个线程里调用 os._exit(0) 退出（避免在请求处理线程里退不出）
+    """
+    from agent.tools.exec_cmd import bg_manager
+
+    # 1. 广播关闭通知
+    try:
+        notify_all({"type": "shutdown", "message": "AgentStudio 正在关闭..."})
+    except Exception:
+        pass
+
+    # 2. 停掉所有后台 Bash 任务
+    killed, failed, details = bg_manager().stop_all()
+
+    _log(f"[shutdown] 正在关闭。后台任务: 终止 {killed} 个, 失败 {failed} 个")
+    for tid, msg in details:
+        _log(f"[shutdown]   {tid}: {msg}")
+
+    # 3. 延迟退出（让响应返回给前端 + 让进程树彻底死掉）
+    def _delayed_exit():
+        time.sleep(1.5)
+        try:
+            os._exit(0)
+        except Exception:
+            pass
+
+    threading.Thread(target=_delayed_exit, daemon=True).start()
+
+    return jsonify({
+        "ok": True,
+        "killed": killed,
+        "failed": failed,
+        "details": [{"task_id": tid, "msg": msg} for tid, msg in details],
+    })

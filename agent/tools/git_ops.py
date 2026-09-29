@@ -186,9 +186,27 @@ def _code_review(project_dir, scope="diff", file="", depth="standard", config=No
     """
     from .. import providers as _providers
 
-    prov_cfg = (config or {}).get("main") or {}
+    # ★ 2026-09-27 应用层智能路由（方案B）：CodeReview 走便宜模型。
+    #   代码审查不需要旗舰级推理能力，便宜模型足够发现常见问题。
+    #   优先级：agent.cheap_model > helper > 主模型
+    _main_cfg = (config or {}).get("main") or {}
+    _agent_cfg = (config or {}).get("agent") or {}
+    prov_cfg = _main_cfg
+    _cheap_label = ""
+    _cheap_want = str(_agent_cfg.get("cheap_model") or "")
+    if _cheap_want == "helper":
+        _h = (config or {}).get("helper")
+        if isinstance(_h, dict) and _h.get("api_key") and _h.get("base_url") and _h.get("model"):
+            prov_cfg = _h
+            _cheap_label = "helper(%s)" % _h.get("model", "?")
+    elif _cheap_want:
+        for m in ((config or {}).get("models") or []):
+            if str(m.get("id")) == _cheap_want or str(m.get("name")) == _cheap_want:
+                prov_cfg = m
+                _cheap_label = _cheap_want
+                break
     if not prov_cfg.get("api_key"):
-        return "[CodeReview] ⚠️ 未配置主模型 API Key，无法进行 AI 代码审查"
+        return "[CodeReview] ⚠️ 未配置有效的模型 API Key，无法进行 AI 代码审查"
 
     # Collect code to review
     code_to_review = ""

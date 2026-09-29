@@ -7,6 +7,36 @@
 > 说明：界面标题栏显示的 `vYYYYMMDDvNN` 是前端构建戳（用于确认浏览器
 > 是否加载到最新前端），与本文件中的发布版本号是两套标识。
 
+## [2026-09-29-01] DSH 缓存优化 A+B+C：前缀缓存命中率冲 95%+
+
+对标 DSH（DeepSeek Harness）的「Every run is traceable + 前缀缓存省钱」，
+落地三项本地化优化（报告见 `docs/REPORT_dsh_optimization_2026-09-29.md`）：
+
+### A. 会话级冻结系统提示（最大化 DeepSeek 前缀缓存命中）
+- 新增 `agent/context.py` 每项目「提示代际」计数器
+  `bump_prompt_generation / get_prompt_generation`（threading.Lock 保护）。
+- `agent/loop.py::_get_system_prompt` 按 `(conv_id, handoff)` 冻结整条系统提示，
+  代际不变则两次构建产出完全一致字符串 → 前缀缓存持续命中。替换原每轮
+  `build_system_prompt` 直调。
+
+### B. 文件树 / 易变内容稳定化
+- `_cached_tree` 改为「目录签名 + 提示代际」双缓存：代际不变不重 walk，
+  杜绝后台临时文件等杂讯每轮重算文件树导致前缀断裂。
+
+### C. trace 缓存命中率指标（做进 🛰 面板）
+- `agent/harness.py::TraceRecorder.totals` 增加 `cache_hit_tokens`，
+  `record_model_call` 算 `cache_hit_rate = 命中输入token / 总输入token`（除零保护）。
+- 前端 `app.bootstrap.js::renderTraceDetail` 的 tr-totals 块新增「💾 缓存命中 X%」
+  展示；升版本号 APP_VER=v20260929v1 + index.html ?v=。
+
+### 失效钩子（让前缀在"真正变更后才刷新一次"）
+- `loop.py` 写类工具（`cat=="write"` 且 `tool_status=="done"`）成功后 bump 代际；
+- `tools/skill.py` 的 Memory `save` / `update_active` / `decide` 三处写入后 bump 代际。
+
+### 回归
+- 新增 `tests/_test_dsh_cache_optimization.py` → 已并入 `_run_all_tests.py`，
+  17 项全绿（含"代际门控非空转"验证：去掉代际则断言变红）。
+
 ## [2026-09-24-03] 两轮全面审计：todo 持久化 + 全链路复审 + 中间件预备方案
 
 按主人"开发重大项目 / 0 bug / 中间件预备"要求落地。本版块包含两次独立

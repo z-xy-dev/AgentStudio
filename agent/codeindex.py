@@ -31,10 +31,12 @@ _EXPANSION_CACHE_MAX = 128
 # 语义向量库目标容量（agent.embedding_max_chunks 可覆盖）。
 # 语义检索的价值在"按概念找代码"，预算内按文件重要度（PageRank）优先覆盖，
 # 每次 build 向全覆盖收敛；按 embedding-3 计费 ~0.5 元/百万 token，
-# 2 万 chunks ≈ 8M token ≈ 4 元一次性成本。
-_EMB_BUDGET_DEFAULT = int(os.environ.get("AGENTSTUDIO_EMB_MAX_CHUNKS", "20000"))
+# 5000 chunks ≈ 2M token ≈ 1 元一次性成本（中小项目足够覆盖核心文件）。
+# 大项目可通过 AGENTSTUDIO_EMB_MAX_CHUNKS 环境变量或 agent.embedding_max_chunks 调大。
+_EMB_BUDGET_DEFAULT = int(os.environ.get("AGENTSTUDIO_EMB_MAX_CHUNKS", "5000"))
 # 语义查询向量缓存条数（相同查询不重复打 API）
-_SEM_QUERY_CACHE_MAX = 64
+# 256 条 ≈ 256KB 内存（假设 1024 维 float32），几乎零成本但命中率翻倍。
+_SEM_QUERY_CACHE_MAX = 256
 
 # 语义检索的最小有效块长度（去空白后的字符数）。短于此的 chunk 不参与向量检索：
 # 13 字节的 fixture（如内容只有 "django/django"）的嵌入向量会漂向嵌入空间中心

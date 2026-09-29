@@ -21,7 +21,7 @@ class _FakeTrace:
 def _make_fake_chat(finish_sequence):
     """finish_sequence: 每次调用返回的 finish_reason 列表（按顺序消费）。"""
     seq = list(finish_sequence)
-    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         fr = seq.pop(0) if seq else "stop"
         # 模拟被截断的长回答 + 正常回答
         if fr == "length":

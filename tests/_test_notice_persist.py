@@ -101,7 +101,7 @@ def _run(fake_chat, agent_over=None):
 
 
 def _say(text, finish="stop"):
-    def f(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def f(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         yield {"type": "text", "text": text}
         yield {"type": "done", "finish_reason": finish}
     return f
@@ -159,7 +159,7 @@ check("★ 返回值仍是原 list（供 return 直接透传）",
       ns3["_stash_notices"](clean) is clean)
 
 print("\n== 5. ★ 反向：非 notice 事件绝不进 notices ==")
-def _mixed(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+def _mixed(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
     # 混入多种事件类型，只有其中一条是 notice
     yield {"type": "text", "text": "正文不该进 notices"}
     yield {"type": "turn_usage", "model_id": "ds", "prompt_tokens": 1,

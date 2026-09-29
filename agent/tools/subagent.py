@@ -79,6 +79,8 @@ def _resolve_subagent_budget(config, prov_cfg):
     """算出子 Agent 的上下文预算（token）。
 
     口径与主 Agent 一致：模型窗口 × context_window_ratio。
+    ratio 读取顺序：agent.context_window_ratio（显式）> agent.context_profile（预设）
+    > 默认 0.6（保守兜底）。
     拿不到窗口时退回一个保守的绝对值 —— 宁可早点压缩，
     也不要赌一个未知窗口然后撞墙。
     """
@@ -96,7 +98,20 @@ def _resolve_subagent_budget(config, prov_cfg):
                     break
         if ctx_window <= 0:
             ctx_window = 128000  # 保守默认
-        ratio = float((config or {}).get("context_window_ratio", 0.6) or 0.6)
+
+        # 读 profile：与主 Agent 同一套预设（short_task=0.55 / large_project=0.85）
+        agent_cfg = (config or {}).get("agent") or {}
+        profile = agent_cfg.get("context_profile")
+        explicit_ratio = agent_cfg.get("context_window_ratio")
+        if explicit_ratio is not None and explicit_ratio != "":
+            ratio = float(explicit_ratio)
+        elif profile == "large_project":
+            ratio = 0.85
+        elif profile == "short_task":
+            ratio = 0.55
+        else:
+            # 未配置或未知 profile → 与主 Agent 一致，默认 short_task（省 token）
+            ratio = 0.55
         ratio = min(max(ratio, 0.3), 0.95)
         return max(int(ctx_window * ratio), SUB_MIN_BUDGET)
     except Exception:
@@ -389,23 +404,35 @@ def _subagent(project_dir, task, focus_files=None, mode="standard", extra_contex
         else:
             agent_note += "（⚠️ 角色指定的模型 %r 不存在，本次沿用当前模型）" % want
     else:
-        # ★ 2026-09-23 省 token 优化 #4：子 Agent 便宜模型路由（可选开关）。
-        #   主 Agent 始终用用户选定的模型（遵守"用户用啥就用啥"铁律）；
-        #   子 Agent 是"省 token 装置"，可整体路由到更便宜/更快的模型。
-        #   由 config.agent.subagent_cheap_model 控制，缺省为空 = 继承主模型（零影响）。
-        #   只有用户显式配了且模型真实存在时才生效，否则沿用主模型并如实说明。
-        _cheap = str((config or {}).get("agent", {}).get("subagent_cheap_model") or "")
-        if _cheap:
+        # ★ 2026-09-27 应用层智能路由（方案B）：子 Agent 走便宜模型。
+        #   优先级：agent.cheap_model > agent.subagent_cheap_model（兼容）> 主模型
+        #   支持特殊值 "helper"：直接用 helper 槽位的模型（通常是免费/极低价）
+        _agent_cfg = (config or {}).get("agent") or {}
+        _cheap_want = ""
+        for _key in ("cheap_model", "subagent_cheap_model"):
+            _v = str(_agent_cfg.get(_key) or "")
+            if _v:
+                _cheap_want = _v
+                break
+        if _cheap_want == "helper":
+            # 特殊值：直接用 helper 槽位
+            _h = (config or {}).get("helper")
+            if isinstance(_h, dict) and _h.get("api_key") and _h.get("base_url") and _h.get("model"):
+                prov_cfg = _h
+                agent_note += "（子 Agent 已路由到 helper 模型 %s）" % _h.get("model", "helper")
+            else:
+                agent_note += "（⚠️ cheap_model=helper 但 helper 未配置完整，子 Agent 沿用当前模型）"
+        elif _cheap_want:
             _cheap_hit = None
             for m in ((config or {}).get("models") or []):
-                if str(m.get("id")) == _cheap or str(m.get("name")) == _cheap:
+                if str(m.get("id")) == _cheap_want or str(m.get("name")) == _cheap_want:
                     _cheap_hit = m
                     break
             if _cheap_hit:
                 prov_cfg = _cheap_hit
-                agent_note += "（子 Agent 已路由到便宜模型 %s）" % _cheap
+                agent_note += "（子 Agent 已路由到便宜模型 %s）" % _cheap_want
             else:
-                agent_note += "（⚠️ 配置的便宜模型 %r 不存在，子 Agent 沿用当前模型）" % _cheap
+                agent_note += "（⚠️ 配置的便宜模型 %r 不存在，子 Agent 沿用当前模型）" % _cheap_want
 
     messages = [system_msg]
     user_msg = {"role": "user", "content": "请开始执行任务。完成后给出最终结果总结。"}

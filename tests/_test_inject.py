@@ -109,7 +109,7 @@ class _FakeChat:
         self.calls = []
         self._inject_during_turn1 = inject_during_turn1 or []
 
-    def __call__(self, cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def __call__(self, cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         self.calls.append([dict(m) for m in messages])
         if len(self.calls) == 1:
             if self._inject_during_turn1:

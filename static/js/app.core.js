@@ -186,6 +186,7 @@ const el = {
   // session export & clear-all
   btnExport: document.getElementById('btnExport'),
   btnClearAll: document.getElementById('btnClearAll'),
+  btnShutdown: document.getElementById('btnShutdown'),
   // 手机远程控制（微信助手设置页）
   btnWechat: document.getElementById('btnWechat'),
 };

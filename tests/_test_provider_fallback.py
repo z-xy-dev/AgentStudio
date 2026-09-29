@@ -23,7 +23,7 @@ CALLS = []
 MODE = {"primary": "ok"}
 
 def make_once(tag):
-    def once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def once(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         CALLS.append((tag, cfg.get("id")))
         mode = MODE.get(cfg.get("id"), "ok")
         if mode == "fail_before":

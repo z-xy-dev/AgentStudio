@@ -8,6 +8,7 @@ function connectNotifications() {
       try {
         const ev = JSON.parse(e.data);
         if (ev && ev.type === 'background_done') handleBackgroundDone(ev);
+        else if (ev && ev.type === 'fix_done') handleFixDone(ev);
         // ★ 后台任务实时活动（服务端 bemit 转发，2026-09-19）：notice/todo_update/
         //   tool/error 带着运行期间就推过来，用户不再盯着冻结界面猜"是不是停了"。
         else if (ev && ev.background) handleBackgroundEvent(ev);
@@ -71,6 +72,29 @@ function handleBackgroundDone(ev) {
   // 完成的正是当前会话，且当前不在流式输出 → 刷新载入结果；否则仅提示，避免打断前台
   if (ev.conversation_id === state.convId && !state.streaming) {
     loadConversation(ev.conversation_id);
+  }
+}
+
+// 修复任务完成：弹通知 + 终端状态复位 + 提供跳转查看
+function handleFixDone(ev) {
+  try { startDoneBlink('🔧'); } catch (_) {}
+  try { playDoneBeep(false); } catch (_) {}
+  const sum = (ev.summary || '').trim();
+  const dur = ev.duration ? `（${ev.duration}s）` : '';
+  showToast(`🔧 修复完成${dur}：${sum.slice(0, 80)}`, 'success');
+  // 终端状态复位
+  try { setTerminalStatus('done', '修复完成'); } catch (_) {}
+  // 刷新会话列表（新建的修复会话要能看到）
+  try { refreshConvList(); } catch (_) {}
+  // 清除当前修复任务标记
+  window._currentFixTaskId = null;
+  // 给个查看按钮：点击跳转到修复会话看详细过程
+  if (ev.conversation_id) {
+    setTimeout(() => {
+      if (confirm('修复完成！要查看完整修复过程吗？')) {
+        switchConversation(ev.conversation_id);
+      }
+    }, 500);
   }
 }
 

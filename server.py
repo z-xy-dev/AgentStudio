@@ -19,7 +19,7 @@ import agent.runstate as runstate
 import agent.substate as substate
 
 from webapp import state as S
-from webapp import routes_config, routes_conv, routes_ai, routes_chat
+from webapp import routes_config, routes_conv, routes_ai, routes_chat, routes_debug
 from webapp import routes_notify, routes_fs, routes_mcp, routes_workflow
 from webapp import routes_git, routes_skills, routes_terminal, routes_tasks
 from webapp import routes_code, routes_compact, routes_ports, routes_diff
@@ -135,7 +135,7 @@ def health():
     return jsonify({"ok": True})
 
 # ── blueprint 注册 ──────────────────────────────────────────────────
-for _m in (routes_config, routes_conv, routes_ai, routes_chat,
+for _m in (routes_config, routes_conv, routes_ai, routes_chat, routes_debug,
            routes_notify, routes_fs, routes_mcp, routes_workflow,
            routes_git, routes_skills, routes_terminal, routes_tasks,
            routes_code, routes_compact, routes_ports, routes_diff,

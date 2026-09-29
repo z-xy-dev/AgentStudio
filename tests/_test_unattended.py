@@ -122,7 +122,7 @@ PRICING = {"models": [
 def make_fake(completion_tokens, with_tool=True):
     state = {"calls": 0}
 
-    def fake(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def fake(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         state["calls"] += 1
         i = state["calls"]
         yield {"type": "text", "text": f"第 {i} 轮产出"}

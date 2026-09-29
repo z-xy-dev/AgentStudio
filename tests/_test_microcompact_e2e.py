@@ -77,7 +77,7 @@ _FIXTURE_BODY = ("error: cannot open shared object file: No such file or directo
 
 
 def _make_repeating_chat(state):
-    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         state["turn"] += 1
         if state["turn"] > _REPEAT_N:
             yield {"type": "text", "text": "好了，我停下了。"}

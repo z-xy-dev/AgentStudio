@@ -8,6 +8,7 @@ from .helpers import (
     _tool_log,
 )
 from .registry import (
+    CORE_TOOL_NAMES,
     LIGHTWEIGHT_MODEL_KEYWORDS,
     LOCAL_MODEL_CORE_TOOLS,
     LOCAL_MODEL_KEYWORDS,
@@ -17,9 +18,12 @@ from .registry import (
     execute,
     filter_tools_for_local_model,
     get_all_tool_schemas,
+    get_core_tool_schemas,
     get_tool_category,
+    get_tool_schema_by_name,
     is_lightweight_model,
     is_local_model,
+    list_deferred_tools,
     risky_command,
 )
 from .fs import (

@@ -67,13 +67,13 @@ MODELS = [
 
 print("== 1. 预算 = 窗口 × 比例（核心）==")
 _big = loop._resolve_context_budget({}, _cfg(MODELS, "big"), "big")
-check("1M 窗口默认取 60% = 600000", _big == 600000, _big)
+check("1M 窗口默认取 55% = 550000（short_task 默认省 token）", _big == 550000, _big)
 
 _mid = loop._resolve_context_budget({}, _cfg(MODELS, "mid"), "mid")
-check("200K 窗口 → 120000", _mid == 120000, _mid)
+check("200K 窗口 → 110000", _mid == 110000, _mid)
 
 _small = loop._resolve_context_budget({}, _cfg(MODELS, "small"), "small")
-check("131K 窗口 → 约 78643", _small == int(131072 * 0.6), _small)
+check("131K 窗口 → 约 72089", _small == int(131072 * 0.55), _small)
 
 print("\n== 2. ★ 绝不超窗口（预算再大也不能超） ==")
 for _mid_, _win in [("big", 1000000), ("mid", 200000), ("small", 131072)]:
@@ -88,7 +88,7 @@ print("\n== 3. ★ 旧配置里的 max_context_tokens 不得把大窗口锁死 =
 _b = loop._resolve_context_budget({"max_context_tokens": 200000},
                                   _cfg(MODELS, "big"), "big")
 check("显式 max_context_tokens=200000 不压低 1M 窗口的预算",
-      _b == 600000, _b)
+      _b == 550000, _b)
 
 print("\n== 4. 比例可调 + 越界比例被夹 ==")
 _b = loop._resolve_context_budget({"context_window_ratio": 0.8},
@@ -102,14 +102,14 @@ _b = loop._resolve_context_budget({"context_window_ratio": 0.0},
 check("ratio=0.0 被夹到 0.1 → 100000", _b == 100000, _b)
 _b = loop._resolve_context_budget({"context_window_ratio": "abc"},
                                   _cfg(MODELS, "big"), "big")
-check("ratio 非数字 → 回退 0.6", _b == 600000, _b)
+check("ratio 非数字 → 回退默认 0.55", _b == 550000, _b)
 
 print("\n== 5. 窗口未知时的兜底（不许崩、不许返回 0） ==")
 _b = loop._resolve_context_budget({}, _cfg(MODELS, "nowin"), "nowin")
-check("无窗口字段 → 兜底 200K × 0.6 = 120000", _b == 120000, _b)
+check("无窗口字段 → 兜底 200K × 0.55 = 110000", _b == 110000, _b)
 _b = loop._resolve_context_budget({"default_context_window": 400000},
                                   _cfg(MODELS, "nowin"), "nowin")
-check("可配 default_context_window=400K → 240000", _b == 240000, _b)
+check("可配 default_context_window=400K → 220000", _b == 220000, _b)
 _b = loop._resolve_context_budget({}, {"models": []}, "nope")
 check("config 里完全没有 models → 仍返回正整数", isinstance(_b, int) and _b > 0, _b)
 _b = loop._resolve_context_budget({}, None, None)
@@ -155,7 +155,7 @@ def _run_with_tool(tool_name, tool_args):
     """用假 provider 驱动 run_agent，返回 (events, exec_calls)。"""
     state = {"n": 0}
 
-    def fake(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def fake(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         state["n"] += 1
         if state["n"] == 1:
             yield {"type": "text", "text": "我来调用"}
@@ -241,7 +241,7 @@ def _run_with_schemas_override(tool_name, tool_args, fake_schemas):
     """工具表被替换成 fake_schemas 时，注册表里存在的工具仍须放行。"""
     state = {"n": 0}
 
-    def fake(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def fake(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         state["n"] += 1
         if state["n"] == 1:
             yield {"type": "tool_calls", "calls": [{

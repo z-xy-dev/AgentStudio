@@ -38,7 +38,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/css/app.css?v=20260917v6">
+  <link rel="stylesheet" href="/static/css/app.css?v=20260917v7">
   <link rel="stylesheet" href="/static/css/trace.css?v=20260914v16">
 </head>
 <body>
@@ -62,6 +62,7 @@
         <button id="btnSettings">⚙ 设置</button>
         <button id="btnUsage">📊 用量</button>
         <button id="btnClearAll" class="btn-danger" title="清空所有项目的全部会话，不可恢复">🗑 清空会话</button>
+        <button id="btnShutdown" class="btn-danger" title="干净退出：关闭所有后台任务后退出 AgentStudio">⏻ 退出</button>
       </div>
     </div>
   </aside>
@@ -77,6 +78,10 @@
       <button id="btnTrace" class="icon-btn" title="运行轨迹（DSH Trace）：查看每次运行的模型/工具调用与成本">🛰</button>
       <button id="btnExport" class="icon-btn" title="导出本次会话记录 (Markdown)">📤</button>
       <button id="btnWechat" class="icon-btn" title="手机远程控制（企业微信）：连一个企业微信机器人（官方接口、零封号风险），之后在手机上发消息，这台电脑上的 agent 就干活并把结果回传。点开有完整接入步骤。">📱</button>
+      <div class="mode-switch" id="modeSwitch" title="上下文模式：🗂 大项目 = 高预算/多代码块（适合大代码库长任务）；⚡ 短任务 = 低预算/少代码块（省 token）。点击即时切换，下一轮生效，无需重启。">
+        <button class="mode-opt" data-mode="large_project" type="button">🗂 大项目</button>
+        <button class="mode-opt" data-mode="short_task" type="button">⚡ 短任务</button>
+      </div>
       <div class="model-switch-wrap">
         <select id="modelSelect" class="model-select"></select>
         <div id="modelInfoChip" class="model-info-chip" title="点击查看模型详情">
@@ -1472,10 +1477,10 @@
 <script src="/static/js/app.events.js?v=20260919v1"></script>
 <script src="/static/js/app.plan.js?v=20260919v1"></script>
 <script src="/static/js/app.conv.js?v=20260919v1"></script>
-<script src="/static/js/app.ui.js?v=20260919v1"></script>
+<script src="/static/js/app.ui.js?v=20260919v2"></script>
 <script src="/static/js/app.compact.js?v=20260922v1"></script>
 <script src="/static/js/app.runmon.js?v=20260923v1"></script>
-<script src="/static/js/app.bootstrap.js?v=20260919v2"></script>
+<script src="/static/js/app.bootstrap.js?v=20260929v1"></script>
 <script src="/static/js/panels.js?v=20260916v58"></script>
 </body>
 </html>

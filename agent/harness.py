@@ -322,6 +322,7 @@ class TraceRecorder:
             "currency": "CNY",  # 总成本统一以人民币记账
             "tool_calls": 0,
             "errors": 0,
+            "cache_hit_tokens": 0,  # 累计命中前缀缓存的输入 token
         }
         self.status = "running"
         self.duration = None
@@ -377,6 +378,12 @@ class TraceRecorder:
         self.totals["prompt_tokens"] += node["prompt_tokens"]
         self.totals["completion_tokens"] += node["completion_tokens"]
         self.totals["cache_hit_tokens"] = self.totals.get("cache_hit_tokens", 0) + node["cache_hit_tokens"]
+        # 缓存命中率 = 命中输入 token / 总输入 token。
+        # DeepSeek 每轮重发同一段系统提示前缀，命中率≈前缀缓存省钱率；
+        # 稳态应很高，仅在会话首轮 / 代际重建后的首轮为 0。
+        _p = self.totals["prompt_tokens"]
+        _h = self.totals["cache_hit_tokens"]
+        self.totals["cache_hit_rate"] = round(_h * 100.0 / _p, 1) if _p > 0 else 0.0
         # 换算成人民币再累加，否则 USD 模型与 CNY 模型的花费会被当成同一个数相加
         self.totals["cost"] += to_cny(cost, node["currency"], self.config)
         self._after_step(node)

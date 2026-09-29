@@ -202,7 +202,7 @@ def run_longhaul(budget_ratio=0.08, n_modules=16):
     script = build_longhaul_script(n_modules)
     stat = {"calls": 0, "peak": 0, "violations": []}
 
-    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         stat["calls"] += 1
         try:
             tk = L._messages_tokens(messages)

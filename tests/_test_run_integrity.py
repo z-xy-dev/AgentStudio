@@ -63,7 +63,7 @@ def _run(fake_chat, produced_out=None):
 print("== A. 模型流式中途 error：半截文本保留在 produced ==")
 
 
-def fake_mid_error(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+def fake_mid_error(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
     yield {"type": "text", "text": "这段回答写到一半网络断了"}
     yield {"type": "error", "message": "ConnectionError: read timed out"}
 
@@ -77,7 +77,7 @@ check("error 事件仍透传给前端", any(e.get("type") == "error" for e in ev
 print("== B. run_agent 异常：produced_out 容器保留已产出 ==")
 
 
-def fake_explode(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+def fake_explode(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
     yield {"type": "text", "text": "第一段正常输出"}
     raise RuntimeError("boom: 模拟循环内未捕获异常")
 

@@ -55,6 +55,16 @@ def _skill(skill_id, project_dir):
         "═══ end of skill ═══" % (s.get("name", sid), s.get("path", ""), s.get("content", ""))
     )
 
+
+def _bump_prompt(project_dir):
+    """写工具 / 记忆 / 决策写入后，标记系统提示易变内容失效（供 Scheme A 冻结缓存重建）。"""
+    try:
+        from .. import context
+        context.bump_prompt_generation(project_dir)
+    except Exception:
+        pass
+
+
 def _memory(action, category, text, active_context, project_dir, **kw):
     """Memory tool: save/read project knowledge + 结构化决策记录（ADR 式）。
 
@@ -74,6 +84,7 @@ def _memory(action, category, text, active_context, project_dir, **kw):
         valid_cats = ["tech_stack", "conventions", "error_lessons", "project_facts", "user_preferences"]
         cat = category if category in valid_cats else "project_facts"
         mem.add_lesson(project_dir, cat, text)
+        _bump_prompt(project_dir)
         return f"[Memory] 已保存到 [{cat}]: {text[:100]}"
     elif action == "update_active":
         if not active_context:
@@ -82,6 +93,7 @@ def _memory(action, category, text, active_context, project_dir, **kw):
         data["active_context"] = active_context
         mem.save_memory_json(project_dir, data)
         mem._sync_to_markdown(project_dir, data)
+        _bump_prompt(project_dir)
         return f"[Memory] 活跃上下文已更新。"
     elif action == "decide":
         title = kw.get("title") or ""
@@ -100,6 +112,7 @@ def _memory(action, category, text, active_context, project_dir, **kw):
             related_files=kw.get("related_files") or [],
             supersedes=kw.get("supersedes") or "",
         )
+        _bump_prompt(project_dir)
         if not entry:
             return "[Memory] 决策内容为空，未记录。"
         msg = (f"[Memory] 决策已记录 D{entry['id']} [{entry['category']}] "

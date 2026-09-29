@@ -68,7 +68,7 @@ def make_fake(tool_name, tool_args_raw):
     """第 1 轮吐一个指定参数的工具调用；之后只吐文本，让循环正常收尾。"""
     state = {"calls": 0}
 
-    def fake(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def fake(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         state["calls"] += 1
         i = state["calls"]
         if i == 1:

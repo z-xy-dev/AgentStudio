@@ -59,7 +59,7 @@ _seen_continues = []
 def _make_fake_chat(finish_sequence):
     seq = list(finish_sequence)
 
-    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+    def fake_chat(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
         fr = seq.pop(0) if seq else "stop"
         if fr == "length":
             yield {"type": "text", "text": "半截内容甲乙丙丁。" * 20}

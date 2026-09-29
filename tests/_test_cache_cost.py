@@ -180,7 +180,7 @@ E2E_CFG = {
 }
 
 
-def _fake_e2e(cfg, messages, tools=None, max_tokens=8192, temperature=0.7):
+def _fake_e2e(cfg, messages, tools=None, max_tokens=8192, temperature=0.7, **kwargs):
     # 1M 输入其中 800k 命中（模拟长任务第 N 轮的重发前缀）
     yield {"type": "text", "text": "完成"}
     yield {"type": "usage", "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 100_000,

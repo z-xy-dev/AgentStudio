@@ -578,6 +578,37 @@ class BackgroundTaskManager:
         except Exception as e:
             return False, str(e)
 
+    def stop_all(self):
+        """停止所有正在运行的后台任务（杀整棵进程树）。
+        返回 (成功数, 失败数, 详情列表)。
+        用于干净退出 / 项目关闭 等场景，避免留下僵尸进程。
+        """
+        killed = 0
+        failed = 0
+        details = []
+        # 先抄一份，避免遍历中修改字典
+        with self._lock:
+            running = [(tid, t) for tid, t in self.tasks.items() if t.get("status") == "running"]
+        for tid, task in running:
+            proc = task.get("proc")
+            if not proc:
+                failed += 1
+                details.append((tid, "无进程句柄"))
+                continue
+            try:
+                self._kill_proc_tree(proc)
+                with self._lock:
+                    task["status"] = "killed"
+                    task["ended_at"] = time.time()
+                    if task.get("exit_code") is None:
+                        task["exit_code"] = -1
+                killed += 1
+                details.append((tid, f"已终止 (PID {task.get('pid')})"))
+            except Exception as e:
+                failed += 1
+                details.append((tid, f"失败: {e}"))
+        return killed, failed, details
+
     def cleanup(self, task_id):
         """Remove a finished task from the registry and delete its log file."""
         with self._lock:

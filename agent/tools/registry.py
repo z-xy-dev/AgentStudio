@@ -84,17 +84,14 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Bash",
-            "description": "运行 shell 命令（Windows 上实际是 cmd.exe，不是 Git Bash/POSIX）：编译、测试、跑脚本、查文件等。"
-                          "★禁止用 `ping -n N`/`sleep N`/`Start-Sleep` 凑合等待——这类命令会被直接拒绝执行；"
-                          "需要花时间的命令请前台跑并把 timeout 调大（如 600），或用 background=true 后台跑后读日志。"
-                          "长时间运行的命令（npm run dev / python server.py）设 background=true 后台跑。cwd 可指定工作目录（需在白名单内）。",
+            "description": "运行 shell 命令（Windows=cmd.exe）：编译、测试、脚本、文件操作等。长任务用 background=true 后台跑。禁止 ping/sleep 等待。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "要执行的 shell 命令"},
-                    "timeout": {"type": "integer", "description": "超时秒数，默认 30。慢命令（如 npm install）建议 120；要跑几分钟的完整任务直接调到 600——不要用 sleep 去等，前台一次跑完最省轮次。", "default": 30},
-                    "background": {"type": "boolean", "description": "true=后台运行并立即返回，用于启动服务器等常驻命令；也用于跑长任务（输出落盘到日志文件，之后用 Read 读日志看结果）。", "default": False},
-                    "cwd": {"type": "string", "description": "工作目录（相对或绝对路径，需在白名单内）。不填用项目目录。"}
+                    "command": {"type": "string", "description": "要执行的命令"},
+                    "timeout": {"type": "integer", "description": "超时秒数，默认30", "default": 30},
+                    "background": {"type": "boolean", "description": "后台运行（启动服务/长任务）", "default": False},
+                    "cwd": {"type": "string", "description": "工作目录，默认项目目录"}
                 },
                 "required": ["command"],
             },
@@ -239,31 +236,26 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Memory",
-            "description": ("记忆项目知识，以及记录结构化决策（ADR 式）。\n"
-                            "action=save 存经验；read 读全部记忆；update_active 更新活跃上下文；\n"
-                            "decide 记一条**决策**（定了什么/为什么/考虑过哪些替代/代价）；"
-                            "list_decisions 查已有决策。\n"
-                            "★ 凡在多个方案里做了选择、或用户明确拍板/否决了某个方向"
-                            "（技术选型、数据模型、依赖策略、接口约定），都应 decide 记下来 —— "
-                            "它是后续会话「不重复讨论已定方案」的唯一依据。改已有方案前先 list_decisions 查一遍。\n"
-                            "★ decide 的 rationale / alternatives 是最关键的两项，只记结论等于没记。"),
+            "description": ("保存/读取项目知识，记录结构化决策。\n"
+                            "action: save(存) / read(读) / decide(记决策) / list_decisions(查决策) / update_active(更新活跃上下文)。\n"
+                            "多方案选择/用户拍板的事用 decide 记：title + decision + rationale + alternatives。"),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["save", "read", "update_active", "decide", "list_decisions"]},
-                    "category": {"type": "string", "enum": ["tech_stack", "conventions", "error_lessons", "project_facts", "user_preferences"], "description": "save 时的记忆类别"},
-                    "text": {"type": "string", "description": "要记住的内容（save 必填）"},
-                    "active_context": {"type": "string", "description": "当前活跃上下文（update_active 必填）"},
-                    "title": {"type": "string", "description": "决策标题，一句话说明定了什么（decide 必填；同标题=同一条，就地更新）"},
-                    "decision": {"type": "string", "description": "决策结论（decide 必填）"},
-                    "rationale": {"type": "string", "description": "为什么这么定（decide 最关键的一项，别省）"},
-                    "alternatives": {"type": "string", "description": "考虑过但没选的方案及原因（decide）"},
-                    "consequences": {"type": "string", "description": "代价/影响/后续约束（decide）"},
-                    "decision_category": {"type": "string", "enum": ["architecture", "data", "deps", "api", "process", "security", "perf", "other"], "description": "决策类别（decide / list_decisions）"},
-                    "status": {"type": "string", "enum": ["accepted", "superseded", "rejected"], "description": "决策状态，默认 accepted；list_decisions 可过滤"},
-                    "related_files": {"type": "array", "items": {"type": "string"}, "description": "相关文件路径"},
-                    "supersedes": {"type": "string", "description": "被本决策取代的旧决策编号（如 '0003'）"},
-                    "limit": {"type": "integer", "description": "list_decisions 最多返回几条（默认全部，最近在前）"},
+                    "category": {"type": "string", "enum": ["tech_stack", "conventions", "error_lessons", "project_facts", "user_preferences"], "description": "记忆类别（save用）"},
+                    "text": {"type": "string", "description": "内容（save必填）"},
+                    "active_context": {"type": "string", "description": "活跃上下文（update_active用）"},
+                    "title": {"type": "string", "description": "决策标题（decide必填）"},
+                    "decision": {"type": "string", "description": "决策结论（decide必填）"},
+                    "rationale": {"type": "string", "description": "为什么这么定（decide必填）"},
+                    "alternatives": {"type": "string", "description": "未选方案及原因（decide）"},
+                    "consequences": {"type": "string", "description": "代价/影响（decide）"},
+                    "decision_category": {"type": "string", "enum": ["architecture", "data", "deps", "api", "process", "security", "perf", "other"], "description": "决策类别"},
+                    "status": {"type": "string", "enum": ["accepted", "superseded", "rejected"], "description": "状态，默认accepted"},
+                    "related_files": {"type": "array", "items": {"type": "string"}, "description": "相关文件"},
+                    "supersedes": {"type": "string", "description": "取代的旧决策编号"},
+                    "limit": {"type": "integer", "description": "list_decisions返回条数，默认全部"},
                 },
                 "required": ["action"],
             },
@@ -274,9 +266,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "TodoWrite",
-            "description": ("创建或更新任务列表，跟踪多步骤工作进度。首次调用传完整列表，后续更新各任务状态；前端实时渲染面板。\n"
-                            "depends_on 声明任务依赖；工具会回告哪些任务已解除阻塞、可在同一轮并行下发"
-                            "（互不依赖的任务不要串行做）。"),
+            "description": "创建/更新任务列表，跟踪多步骤进度。depends_on 声明依赖，工具回告哪些任务已解除阻塞。无依赖的任务请并行下发。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -286,11 +276,11 @@ TOOLS = [
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": {"type": "string", "description": "任务ID（如 '1', '2'）"},
+                                "id": {"type": "string", "description": "任务ID"},
                                 "content": {"type": "string", "description": "任务描述"},
-                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "待执行 / 执行中 / 已完成"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "状态"},
                                 "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "优先级"},
-                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "依赖的任务ID列表；这些全部 completed 后本任务才可开工。无依赖则留空"}
+                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "依赖的任务ID列表"}
                             },
                             "required": ["id", "content", "status", "priority"],
                         },
@@ -305,10 +295,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "TaskUpdate",
-            "description": ("更新单个任务的状态（完成/进行中）。比 TodoWrite 更轻量，只需传 task_id 和新状态。"
-                            "每完成一个子步骤就应调用一次，让用户实时看到进度。"
-                            "调用后会回告哪些任务因此解除阻塞、可以开工（多个互不依赖的可并行下发）；"
-                            "若依赖还没完成就标 completed，会被提示依赖未满足。"),
+            "description": "更新单个任务状态。比 TodoWrite 轻量，传 task_id 和新状态即可。调用后回告解除阻塞的任务。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -324,24 +311,24 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "Plan",
-            "description": "提交实施计划供用户审批。复杂需求（改多个文件、架构调整、新功能）先提交结构化计划，用户审批后才执行。",
+            "description": "提交实施计划供用户审批。复杂需求（多文件/架构/新功能）先提交计划，审批后再执行。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "summary": {"type": "string", "description": "计划摘要：一句话说总体目标"},
+                    "summary": {"type": "string", "description": "计划摘要"},
                     "steps": {
                         "type": "array",
-                        "description": "实施步骤列表",
+                        "description": "实施步骤",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": {"type": "string", "description": "步骤ID（如 'step-1'）"},
+                                "id": {"type": "string", "description": "步骤ID"},
                                 "title": {"type": "string", "description": "步骤标题"},
-                                "detail": {"type": "string", "description": "要做什么、改哪些文件、预期效果"},
-                                "files": {"type": "array", "items": {"type": "string"}, "description": "预计涉及的文件路径"},
-                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "依赖的步骤ID列表（这些完成后才能开始本步）。无依赖则空数组"},
-                                "estimated_minutes": {"type": "integer", "description": "预估执行时间（分钟）"},
-                                "risk": {"type": "string", "enum": ["low", "medium", "high"], "description": "low=简单修改，medium=需注意，high=涉及核心逻辑"},
+                                "detail": {"type": "string", "description": "做什么、改哪些文件、预期效果"},
+                                "files": {"type": "array", "items": {"type": "string"}, "description": "涉及的文件"},
+                                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "依赖的步骤ID"},
+                                "estimated_minutes": {"type": "integer", "description": "预估时间（分钟）"},
+                                "risk": {"type": "string", "enum": ["low", "medium", "high"], "description": "风险等级"},
                             },
                             "required": ["id", "title", "detail"],
                         },
@@ -472,21 +459,17 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "SubAgent",
-            "description": ("委派子 Agent 独立完成一个子任务。子 Agent 有独立上下文窗口，"
-                            "跑几十轮探索也不污染你的上下文 —— 只把最终结论返回给你。\n"
-                            "适合丢给它的活：跑测试 / 读大日志 / 批量搜索这类**高噪声操作**；"
-                            "多个模块同时改、多处同时查这类**可并行的子任务**；"
-                            "让 reviewer 审查、让 explore 摸陌生代码这类**换个视角的活**。\n"
-                            "agent 参数指定角色（见下方角色清单），留空=通用角色。"
-                            "互不依赖的多个子任务请在同一轮里一起委派。"),
+            "description": ("委派子 Agent 独立完成子任务。子 Agent 有独立上下文，不污染主上下文。\n"
+                            "适合：跑测试/读大日志/批量搜索等高噪声操作，或并行子任务。\n"
+                            "agent 指定角色，留空=通用。互不依赖的子任务请同轮一起委派。"),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "task": {"type": "string", "description": "子任务的详细描述：要做什么、目标、输入输出要求。子 Agent **看不到**你的对话历史，缺的背景必须写在这里"},
-                    "agent": {"type": "string", "description": "角色名（可选）。指定后按其做法与输出格式工作，工具范围随之收窄。留空=通用角色"},
-                    "focus_files": {"type": "array", "items": {"type": "string"}, "description": "重点关注的建议文件路径（可选），会预先注入上下文"},
-                    "mode": {"type": "string", "enum": ["standard", "fast", "deep"], "description": "fast=快速简洁（减少轮次），standard=平衡，deep=深度彻底（复杂任务）", "default": "standard"},
-                    "extra_context": {"type": "string", "description": "额外上下文：相关代码、设计约束、接口约定等（可选）"},
+                    "task": {"type": "string", "description": "子任务详细描述（子Agent看不到主对话历史，背景写在这里）"},
+                    "agent": {"type": "string", "description": "角色名，留空=通用"},
+                    "focus_files": {"type": "array", "items": {"type": "string"}, "description": "重点关注的文件路径"},
+                    "mode": {"type": "string", "enum": ["standard", "fast", "deep"], "description": "fast=快，standard=平衡，deep=深", "default": "standard"},
+                    "extra_context": {"type": "string", "description": "额外上下文：代码/约束/约定等"},
                 },
                 "required": ["task"],
             },
@@ -552,6 +535,94 @@ TOOLS = [
 ]
 
 TOOL_SCHEMAS = [{"type": t["type"], "function": t["function"]} for t in TOOLS]
+
+# ★ 2026-09-26 省 token 优化 P1：工具懒加载（Lazy Tool Loading）。
+#   24 个工具的完整 schema 约 4700 tokens，每轮都发，但大部分会话只用到 3-5 个。
+#   策略：core 级工具始终加载（最常用的 8 个，~1800 tokens），standard 级
+#   工具按需通过 LoadTool 元工具加载。预期省 ~2900 tokens/轮（~60%）。
+#
+#   设计要点：
+#   - 闸门（unknown_tool）用完整 TOOLS 注册表判定，不因懒加载误拦
+#   - LoadTool 是元工具，本身始终在 core 里
+#   - 加载过的工具保留在 active 列表里，不用反复加载
+#   - 系统提示词里列出所有工具名 + 一句话描述，模型知道有啥可加载
+CORE_TOOL_NAMES = {
+    "Bash", "Read", "Edit", "Write", "Glob", "Grep",
+    "SearchCodebase", "Memory", "LoadTool",
+}
+
+# LoadTool 元工具定义（插入到 TOOLS 最前面，确保在 core 列表里）
+_LOAD_TOOL_DEF = {
+    "type": "function",
+    "function": {
+        "name": "LoadTool",
+        "description": ("加载一个按需工具的完整定义。核心工具已默认加载，"
+                        "其他工具需要时用此命令加载。加载后在本会话内始终可用。\n"
+                        "可用工具清单见系统提示词末尾的「按需工具索引」。"),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "工具名，如 TodoWrite / Plan / SubAgent / GitStatus"},
+            },
+            "required": ["name"],
+        },
+    },
+    "category": "read",
+    "handler": None,  # 特殊处理：不在 execute_tools_parallel 里执行
+}
+
+def _install_load_tool():
+    """把 LoadTool 元工具插入 TOOLS 列表开头。"""
+    # 检查是否已经加过（防止重复调用）
+    for t in TOOLS:
+        if t["function"]["name"] == "LoadTool":
+            return
+    TOOLS.insert(0, _LOAD_TOOL_DEF)
+    # 同步更新 TOOL_SCHEMAS
+    TOOL_SCHEMAS.insert(0, {"type": _LOAD_TOOL_DEF["type"],
+                             "function": _LOAD_TOOL_DEF["function"]})
+
+_install_load_tool()
+
+
+def get_core_tool_schemas(project_dir, config=None):
+    """获取核心工具 schemas（始终加载的高频工具）。"""
+    all_tools = get_all_tool_schemas(project_dir, config)
+    core = []
+    for t in all_tools:
+        fn = t.get("function", {})
+        name = fn.get("name", "")
+        if name in CORE_TOOL_NAMES:
+            core.append(t)
+    return core
+
+
+def get_tool_schema_by_name(name, project_dir=None, config=None):
+    """按名字获取单个工具的完整 schema。找不到返回 None。"""
+    all_tools = get_all_tool_schemas(project_dir, config) if project_dir else TOOL_SCHEMAS
+    for t in all_tools:
+        fn = t.get("function", {})
+        if fn.get("name") == name:
+            return t
+    return None
+
+
+def list_deferred_tools(project_dir=None, config=None):
+    """列出所有按需工具的名字和一句话描述（用于系统提示词索引）。"""
+    all_tools = get_all_tool_schemas(project_dir, config) if project_dir else TOOL_SCHEMAS
+    items = []
+    for t in all_tools:
+        fn = t.get("function", {})
+        name = fn.get("name", "")
+        if name and name not in CORE_TOOL_NAMES:
+            desc = fn.get("description", "")
+            # 取第一句话
+            brief = desc.split("\n")[0].split("。")[0].split("；")[0]
+            if len(brief) > 60:
+                brief = brief[:57] + "..."
+            items.append((name, brief))
+    return items
+
 
 def get_all_tool_schemas(project_dir, config=None):
     """Get all available tool schemas: built-in + MCP servers.

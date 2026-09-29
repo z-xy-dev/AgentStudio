@@ -496,7 +496,10 @@ function collectTerminalErrorContext(maxLines) {
   return result.join('\n');
 }
 
-// 执行 AI 修复：收集终端错误 → 发送给 AI → AI 分析并应用修复
+// 执行 AI 修复：收集终端错误 → 后台独立线程修复 → 完成后通知
+// ★ 2026-09-27 重构：从"插话/排队"改为"独立后台任务"。
+//   修复是一个有明确目标的独立小任务，不该跟主对话挤在一起。
+//   开独立线程 + 独立会话，主对话完全不受影响，跑完即焚（保留会话记录）。
 async function runDebugFix() {
   hideDebugBanner();
   const errorOutput = collectTerminalErrorContext(100);
@@ -505,20 +508,38 @@ async function runDebugFix() {
     return;
   }
 
-  const prompt = `终端命令执行失败了，请分析下面的错误输出，找出原因并自动修复：
+  // 从终端状态里取当前命令（如果有的话）
+  let currentCmd = '';
+  try {
+    const statusEl = document.querySelector('.term-status-text');
+    if (statusEl) currentCmd = statusEl.textContent || '';
+  } catch (_) {}
 
-\`\`\`
-${errorOutput.slice(0, 4000)}
-\`\`\`
-
-请按以下步骤处理：
-1. 分析错误原因，定位到具体文件和代码行
-2. 如果能确定修复方案，直接修改对应文件并生成 diff
-3. 如果信息不足无法确定，请说明还需要什么信息
-
-项目目录：${state.projectDir || '(未设置)'}`;
-
-  await sendMessage(prompt, null, { debug_fix: true });
+  try {
+    const resp = await fetch('/api/debug/fix', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project_dir: state.projectDir || '',
+        error_output: errorOutput.slice(0, 4000),
+        command: currentCmd,
+        model_id: el.modelSelect ? el.modelSelect.value : undefined,
+      }),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      showToast('启动修复失败：' + (resp.status + ' ' + txt).slice(0, 80), 'error');
+      return;
+    }
+    const data = await resp.json();
+    showToast('🔧 修复任务已启动（后台独立运行，不影响当前对话）', 'success');
+    // 在终端状态栏显示修复进度
+    setTerminalStatus('fixing', 'AI 修复中…');
+    // 存一下 task_id，完成时可以对应上
+    window._currentFixTaskId = data.task_id;
+  } catch (e) {
+    showToast('启动修复失败：' + String(e).slice(0, 80), 'error');
+  }
 }
 
 // 初始化终端 Debug 修复功能

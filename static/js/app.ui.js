@@ -404,6 +404,42 @@ function renderModelList(cfg) {
     };
   });
 }
+
+// ===================== 上下文模式开关（大项目 / 短任务）=====================
+// 对应后端 config.agent.context_profile。切换即时生效（下一轮读取），无需重启。
+const CONTEXT_PROFILE_LABELS = {
+  large_project: '大项目',
+  short_task: '短任务',
+};
+function initModeSwitch(cfg) {
+  const wrap = document.getElementById('modeSwitch');
+  if (!wrap) return;
+  const cur = (cfg && cfg.agent && cfg.agent.context_profile) || 'short_task';
+  wrap.querySelectorAll('.mode-opt').forEach(function (b) {
+    const v = b.getAttribute('data-mode');
+    b.classList.toggle('active', v === cur);
+    b.onclick = function () { setContextProfile(v); };
+  });
+}
+async function setContextProfile(mode) {
+  if (!CONTEXT_PROFILE_LABELS[mode]) return;
+  try {
+    await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agent: { context_profile: mode } }),
+    });
+    const wrap = document.getElementById('modeSwitch');
+    if (wrap) wrap.querySelectorAll('.mode-opt').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-mode') === mode);
+    });
+    showToast('已切换到「' + CONTEXT_PROFILE_LABELS[mode] + '」模式', 'ok');
+  } catch (e) {
+    console.error('切换上下文模式失败:', e);
+    showToast('切换失败', 'error');
+  }
+}
+
 async function saveSettings() {
   try {
     const cfg = await (await fetch('/api/config')).json();
@@ -834,6 +870,33 @@ function bind() {
   el.btnSettings.onclick = openSettings;
   el.btnUsage.onclick = openUsageModal;
   el.btnUsageRefresh.onclick = () => { fetchTotals(); fetchBalances(); };
+  // 干净退出
+  if (el.btnShutdown) {
+    el.btnShutdown.onclick = () => {
+      if (!confirm('确定要退出 AgentStudio 吗？\n\n所有正在运行的后台任务会被终止，服务将关闭。\n（只关闭 AgentStudio 自己启动的进程，不会误杀其他程序）')) return;
+      fetch('/api/shutdown', { method: 'POST' })
+        .then(r => r.json())
+        .then(data => {
+          showToast('正在关闭 AgentStudio…', 'info');
+          // 显示关闭中状态
+          document.body.style.opacity = '0.5';
+          document.body.style.pointerEvents = 'none';
+          // 2 秒后关闭标签页或显示已关闭
+          setTimeout(() => {
+            document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-size:20px;color:var(--text-muted);">AgentStudio 已关闭，你可以安全关闭此标签页。</div>';
+            document.body.style.opacity = '1';
+            document.body.style.pointerEvents = 'auto';
+          }, 2000);
+        })
+        .catch(e => {
+          // 即使请求失败也可能服务已经挂了，同样显示关闭中
+          showToast('正在关闭…', 'info');
+          setTimeout(() => {
+            document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-size:20px;color:var(--text-muted);">AgentStudio 已关闭，你可以安全关闭此标签页。</div>';
+          }, 1500);
+        });
+    };
+  }
   // 模型总台
   if (el.btnModelDash) {
     el.btnModelDash.addEventListener('click', (e) => {
