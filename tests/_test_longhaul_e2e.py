@@ -35,6 +35,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import agent.loop as L
 import agent.providers as P
 
+# ★ 2026-09-29：核心工具名清单复用权威实现，绝不另抄一份（抄了就会跟真实实现漂移）
+try:
+    from agent.tools.registry import CORE_TOOL_NAMES as _CORE_NAMES
+except Exception:                                  # pragma: no cover
+    _CORE_NAMES = {"Read", "Grep", "Glob", "Edit", "Write", "Bash", "TodoWrite"}
+
 ok = fail = 0
 
 
@@ -74,6 +80,18 @@ class FakeToolMod:
     @staticmethod
     def get_all_tool_schemas(*a, **k):
         return list(SCHEMAS)
+
+    @staticmethod
+    def get_core_tool_schemas(*a, **k):
+        # ★ 2026-09-29 补：loop.py 已改用 get_core_tool_schemas 取核心工具集，
+        #   替身没跟上就 AttributeError 崩在整个演练的最开头（守卫形同虚设）。
+        #   这里与真实实现保持一致：核心集 = CORE_TOOL_NAMES 的子集。
+        core = []
+        for t in SCHEMAS:
+            nm = (t.get("function") or {}).get("name", "")
+            if nm in _CORE_NAMES:
+                core.append(t)
+        return core or list(SCHEMAS)
 
     @staticmethod
     def get_tool_category(n):

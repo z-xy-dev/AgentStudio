@@ -214,12 +214,16 @@ def main():
         f.write(PROBE_HTML.replace("__ROOT_URL__", root_url))
 
     url = "file:///" + tmp_path.replace("\\", "/")
-    cmd = [chrome, "--headless=new", "--disable-gpu", "--no-sandbox",
-           "--allow-file-access-from-files", "--hide-scrollbars",
-           "--virtual-time-budget=8000", "--dump-dom", url]
-    p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=180)
-    dom = p.stdout or ""
+    # ★ 2026-09-29 修：本机 chrome --dump-dom 恒返回 0 字节（新旧 headless 都试过），
+    #   这条测试因此长期恒红 —— 工具卡片高度的退化**完全测不出来**。
+    #   改走 _dom_probe：Playwright 主通道 + chrome dump-dom 备用。
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from _dom_probe import get_dom
+    dom, _how = get_dom(url, report=True)
+    if not dom:
+        print("  没拿到渲染结果（Playwright 与 chrome --dump-dom 都取不到 DOM）")
+        print("0 通过 / 1 失败")
+        return 1
 
     m = re.search(r"RESULT_JSON:(\{.*?\})</pre>", dom, re.S)
     if not m:

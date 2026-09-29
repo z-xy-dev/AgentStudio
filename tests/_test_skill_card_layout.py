@@ -207,11 +207,11 @@ with io.open(probe, "w", encoding="utf-8") as f:
 
 try:
     url = "file:///" + probe.replace("\\", "/")
-    cr = subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-sandbox",
-                         "--hide-scrollbars", "--allow-file-access-from-files",
-                         "--virtual-time-budget=4000", "--dump-dom", url],
-                        capture_output=True, timeout=180)
-    dom = cr.stdout.decode("utf-8", "replace")
+    # ★ 2026-09-29 修：本机 chrome --dump-dom 恒返回 0 字节 → 技能卡片版面长期恒红。
+    #   改走 _dom_probe：Playwright 主通道 + chrome dump-dom 备用。
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from _dom_probe import get_dom
+    dom = get_dom(url)
     m = re.search(r'<pre id="out">(.*?)</pre>', dom, re.S)
     raw = m.group(1) if m else ""
     if not raw.startswith("{"):

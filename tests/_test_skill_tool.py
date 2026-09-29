@@ -91,7 +91,14 @@ _offenders = []
 for _dp, _dn, _fn in os.walk(_skill_root):
     if ".state" in _dp:
         continue
+    # ★ 2026-09-29 修：__pycache__ 是编译产物，.pyc 里必然内嵌本机绝对路径
+    #   （这正是"技能可移植"要防的东西，但它是产物不是源码）。
+    #   原扫描把它算作违规 → 守卫恒红、真正的源码违规反而被淹没。
+    #   只扫源码文件，产物一律跳过。
+    _dn[:] = [d for d in _dn if d != "__pycache__"]
     for _f in _fn:
+        if _f.endswith((".pyc", ".pyo", ".pyd", ".so")):
+            continue
         _scanned += 1
         _p = os.path.join(_dp, _f)
         try:

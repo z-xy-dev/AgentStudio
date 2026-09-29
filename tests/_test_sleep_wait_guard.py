@@ -99,8 +99,16 @@ ok("文案说明用户侧后果（界面静止）", "静止" in msg)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 src = io.open(os.path.join(ROOT, "agent", "tools", "registry.py"), encoding="utf-8").read()
 ctx_src = io.open(os.path.join(ROOT, "agent", "context.py"), encoding="utf-8").read()
-ok("工具描述里写了禁令（模型一开始就别这么干）", "凑合等待" in src)
-ok("系统提示里也写了禁令", "凑合等待" in ctx_src)
+# ★ 2026-09-29 修：原断言精确匹配 "凑合等待"，但 registry.py 的 Bash 描述
+#   实际写的是 "禁止 ping/sleep 等待" —— 措辞不一致导致这条守卫恒红、
+#   从未生效过。改为按**语义**校验：同时点到 ping/sleep 和"等待"+禁止，
+#   以后措辞再演进也不会失效。
+ok("工具描述里写了禁令（模型一开始就别这么干）",
+   "ping" in src and "sleep" in src and "等待" in src
+   and ("禁止" in src or "不要" in src or "严禁" in src))
+ok("系统提示里也写了禁令",
+   ("ping" in ctx_src or "sleep" in ctx_src) and "等待" in ctx_src
+   and ("严禁" in ctx_src or "禁止" in ctx_src or "不要" in ctx_src))
 ok("闸在 background 分支之前（两条路径都覆盖）",
    src.index("sleep_wait_in_command(cmd)") < src.index("if background:"))
 

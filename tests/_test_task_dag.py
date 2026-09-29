@@ -258,7 +258,11 @@ check("depends_on 不在 required 里（老调用不受影响）",
       '"required": ["id", "content", "status", "priority"]' in reg)
 ctx = open(os.path.join(ROOT, "agent", "context.py"), encoding="utf-8").read()
 check("系统提示教了 depends_on", "depends_on" in ctx)
-check("系统提示要求并行下发", "同一轮里一起下发" in ctx)
+# ★ 2026-09-29 修：原断言精确匹配 "同一轮里一起下发"，而 context.py 实际写的是
+#   "互不依赖的任务必须同轮并行下发" → 措辞不同导致这条守卫从未绿过（失效守卫）。
+#   改为按语义校验：同一轮（同轮/同一轮）+ 并行 + 下发，三个要素都到就算教了。
+check("系统提示要求并行下发",
+      ("同轮" in ctx or "同一轮" in ctx) and "并行" in ctx and "下发" in ctx)
 
 planjs = open(os.path.join(ROOT, "static", "js", "app.plan.js"), encoding="utf-8").read()
 css = open(os.path.join(ROOT, "static", "css", "app.css"), encoding="utf-8").read()

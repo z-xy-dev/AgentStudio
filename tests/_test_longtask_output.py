@@ -155,9 +155,19 @@ ck("3.8 子 Agent 侧输出截断保尾",
 ck("3.9 子 Agent 侧输出截断受控",
    len(_truncate_sub_output("H\n" + "m" * 30000 + "\nTAIL_UNIQUE")) <= SUB_TOOL_OUT_MAX + 200)
 ck("3.10 短输出原样通过", _truncate_sub_output("abc") == "abc")
-ck("3.11 预算按窗口比例解析",
-   _resolve_subagent_budget({"context_window_ratio": 0.6}, {"context_window": 128000})
+# ★ 2026-09-29 修：旧断言把 ratio 放在 config 顶层，而真实入参形态是
+#   config["agent"]["context_window_ratio"]（调用点 subagent.py:461 传的是完整 config）。
+#   传错形态 → 走到默认档 0.55，断言恒红且从未生效过（失效守卫）。
+#   现在两种形态都锁：显式 agent 档生效 + 顶层误传时退回默认档（不静默给错值）。
+ck("3.11 预算按窗口比例解析（agent.context_window_ratio）",
+   _resolve_subagent_budget({"agent": {"context_window_ratio": 0.6}}, {"context_window": 128000})
    == int(128000 * 0.6))
+ck("3.11b 顶层误传 ratio 时不静默采纳（退回默认档，不炸）",
+   _resolve_subagent_budget({"context_window_ratio": 0.6}, {"context_window": 128000})
+   == int(128000 * 0.55))
+ck("3.11c profile 预设也生效（large_project=0.85）",
+   _resolve_subagent_budget({"agent": {"context_profile": "large_project"}}, {"context_window": 128000})
+   == int(128000 * 0.85))
 
 # ══════════════════════════════════════════════════════════════
 print()

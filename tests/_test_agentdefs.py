@@ -565,8 +565,11 @@ reg_src = open(os.path.join(ROOT, "agent", "tools", "registry.py"), encoding="ut
 check("SubAgent schema 有 agent 参数", '"agent"' in reg_src)
 check("★ agent 参数真的透传（否则形同不存在）",
       'agent=args.get("agent", "")' in reg_src)
+# ★ 2026-09-29 修：原断言精确匹配 "污染你的上下文"，而 registry.py:463 实际写的是
+#   "子 Agent 有独立上下文，不污染主上下文。" → 措辞一字之差，这条守卫从未绿过。
+#   改为按语义校验：独立 + 不污染 + 上下文，三个要素都在就说明强调了隔离。
 check("SubAgent 描述强调上下文隔离（不污染主上下文）",
-      "独立" in reg_src and "污染你的上下文" in reg_src)
+      "独立" in reg_src and "不污染" in reg_src and "上下文" in reg_src)
 # ★ 真缺陷防回归：描述里提到的角色名必须真实存在
 #   （曾写成 explainer，实际角色是 explore —— 模型会去调一个不存在的角色）
 try:

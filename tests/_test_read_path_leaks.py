@@ -75,13 +75,13 @@ _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 print("[1] 内容级脱敏 —— 该打的打（正例）")
 # ══════════════════════════════════════════════════════════════════
 _POS = [
-    ('{"api_key": "sk-daf935dec00f4cfa97283121f67e27b2"}', "sk-daf935dec00f4cfa97283121f67e27b2"),
-    ('{"apiKey":  "sk-daf935dec00f4cfa97283121f67e27b2"}', "sk-daf935dec00f4cfa97283121f67e27b2"),
+    ('{"api_key": "sk-0badc0de0badc0de0badc0de0badc0de"}', "sk-0badc0de0badc0de0badc0de0badc0de"),
+    ('{"apiKey":  "sk-0badc0de0badc0de0badc0de0badc0de"}', "sk-0badc0de0badc0de0badc0de0badc0de"),
     ('{"api-key": "tvly-abcdefghijklmnop123456"}', "tvly-abcdefghijklmnop123456"),
     ('{"secret":  "gsk_FZabcdefghijklmnop12345678"}', "gsk_FZabcdefghijklmnop12345678"),
     ('{"password": "MySuperSecretPass123"}', "MySuperSecretPass123"),
     ('{"access_token": "xoxb-1234567890-abcdefghijklmnop"}', "xoxb-1234567890-abcdefghijklmnop"),
-    ("{'api_key': 'sk-daf935dec00f4cfa97283121f67e27b2'}", "sk-daf935dec00f4cfa97283121f67e27b2"),
+    ("{'api_key': 'sk-0badc0de0badc0de0badc0de0badc0de'}", "sk-0badc0de0badc0de0badc0de0badc0de"),
     ('{"client_secret": "AKIA5FAKEKEYEXAMPLE12"}', "AKIA5FAKEKEYEXAMPLE12"),
 ]
 for src, secret in _POS:
@@ -89,8 +89,16 @@ for src, secret in _POS:
     check(f"脱敏 {secret[:14]}…", (n == 1) and (secret not in out), f"n={n} out={out[:70]}")
 
 # 掩码形态：保留前 6 后 4，但中间必须有星号
-_out, _n = FA.mask_secrets_in_text('{"api_key": "sk-daf935dec00f4cfa97283121f67e27b2"}')
-check("掩码形态 = 前6+***+后4", "sk-daf***27b2" in _out, _out)
+# ★ 2026-09-29 修：原来这里硬编码了"真密钥脱敏后的样子"（sk-daf***27b2）。
+#   把夹具换成假值后这条就恒红了 —— 说明它绑死的是**具体值**而不是**形态**。
+#   改为按形态校验：前 6 保留 + 星号 + 后 4 保留，且不残留原值。
+_FAKE_KEY = "sk-0badc0de0badc0de0badc0de0badc0de"
+_out, _n = FA.mask_secrets_in_text('{"api_key": "%s"}' % _FAKE_KEY)
+_masked = _out.split('"api_key": "')[-1].split('"')[0] if '"api_key": "' in _out else ""
+check("掩码形态 = 前6+***+后4",
+      _masked.startswith(_FAKE_KEY[:6]) and _masked.endswith(_FAKE_KEY[-4:])
+      and "***" in _masked and _FAKE_KEY not in _out,
+      _out)
 
 # ══════════════════════════════════════════════════════════════════
 print("[2] 内容级脱敏 —— 不该打的不打（负例/防误伤）")
@@ -119,7 +127,7 @@ check("★ 异常输入不炸（非字符串原样返回）", FA.mask_secrets_in
 check("★ 异常输入不炸（数字）", FA.mask_secrets_in_text(12345)[1] == 0)
 
 # 「随机度」判据：长随机段必须命中，可读词不能命中
-check("★ 随机度判据：长 alnum 段命中", FA._looks_like_secret_value("sk-daf935dec00f4cfa97283121f67e27b2"))
+check("★ 随机度判据：长 alnum 段命中", FA._looks_like_secret_value("sk-0badc0de0badc0de0badc0de0badc0de"))
 check("★ 随机度判据：模型名不命中（曾导致主 key 漏网）",
       not FA._looks_like_secret_value("deepseek-chat"))
 check("★ 随机度判据：无数字的长词不命中",

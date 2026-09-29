@@ -5,6 +5,10 @@
 config.json
 config.local.json
 config.*.json
+# ★ 2026-09-29 补：tests/_test_conv_path_key.py 会把 config.json 备份成
+#   config.json.testbak（后缀不是 .json，上面三条一条都盖不住）。
+#   它同样含真密钥，不忽略就会在 git add -A 时被一起提交。
+config.json.*
 !config.example.json
 .env
 .env.*

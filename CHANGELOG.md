@@ -431,8 +431,8 @@ MCP 服务器是**第三方任意代码**（可执行 shell / 联网 / 删盘）
 把 config.json 整个闸掉是错的：模型会连"自己有哪些模型可选"都看不到。
 所以按用户拍的取舍走**值级脱敏**——文件照读、结构照给，只有密钥的值变掩码：
 
-    {"api_key": "sk-daf935dec00f4cfa97283121f67e27b2"}
-      → {"api_key": "sk-daf***27b2"}
+    {"api_key": "sk-0badc0de0badc0de0badc0de0badc0de"}   ← 示例值，非真密钥
+      → {"api_key": "sk-0ba***c0de"}
 
 判据是「**字段名命中 + 值像真密钥**」两条，缺一不可。刻意不只看字段名——
 那会把 `"api_key_env": "DEEPSEEK_API_KEY"`（环境变量**名**，本就该给模型看）
