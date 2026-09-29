@@ -40,7 +40,16 @@ td:first-child{white-space:nowrap}
 tr:nth-child(even){background:#fbfcfd}
 ul,ol{padding-left:1.6em}
 li{margin:.25em 0}
-@media(max-width:700px){main{padding:24px 18px}h1{font-size:1.5em}}
+/* 返回顶部按钮：滚过一屏后淡入 */
+#toTop{position:fixed;right:24px;bottom:24px;z-index:99;
+  width:46px;height:46px;border-radius:50%;border:1px solid var(--border);
+  background:#fff;color:var(--fg);font-size:20px;line-height:1;cursor:pointer;
+  box-shadow:0 2px 12px rgba(0,0,0,.15);display:flex;align-items:center;
+  justify-content:center;opacity:0;visibility:hidden;transition:opacity .2s,visibility .2s}
+#toTop.show{opacity:1;visibility:visible}
+#toTop:hover{background:var(--accent);color:#fff;border-color:var(--accent)}
+@media(max-width:700px){main{padding:24px 18px}h1{font-size:1.5em}
+  #toTop{right:14px;bottom:14px;width:42px;height:42px}}
 </style>
 </head>
 <body>
@@ -2906,5 +2915,22 @@ python _run_all_tests.py --serial # 串行（排障用）
 <p><em>本说明书基于对项目源代码的系统性阅读编写，所有机制描述均可在对应源文件中查证。</em></p>
 
 </main>
+
+<button id="toTop" title="返回顶部" aria-label="返回顶部">↑</button>
+<script>
+(function(){
+  var btn = document.getElementById('toTop');
+  function onScroll(){
+    if (window.scrollY > window.innerHeight * 0.8) btn.classList.add('show');
+    else btn.classList.remove('show');
+  }
+  window.addEventListener('scroll', onScroll, {passive:true});
+  onScroll();
+  btn.addEventListener('click', function(){
+    window.scrollTo({top:0, behavior:'smooth'});
+  });
+})();
+</script>
+
 </body>
 </html>

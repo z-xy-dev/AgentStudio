@@ -50,7 +50,36 @@ td:first-child{white-space:nowrap}
 tr:nth-child(even){background:#fbfcfd}
 ul,ol{padding-left:1.6em}
 li{margin:.25em 0}
-@media(max-width:700px){main{padding:24px 18px}h1{font-size:1.5em}}
+/* 返回顶部按钮：滚过一屏后淡入 */
+#toTop{position:fixed;right:24px;bottom:24px;z-index:99;
+  width:46px;height:46px;border-radius:50%;border:1px solid var(--border);
+  background:#fff;color:var(--fg);font-size:20px;line-height:1;cursor:pointer;
+  box-shadow:0 2px 12px rgba(0,0,0,.15);display:flex;align-items:center;
+  justify-content:center;opacity:0;visibility:hidden;transition:opacity .2s,visibility .2s}
+#toTop.show{opacity:1;visibility:visible}
+#toTop:hover{background:var(--accent);color:#fff;border-color:var(--accent)}
+@media(max-width:700px){main{padding:24px 18px}h1{font-size:1.5em}
+  #toTop{right:14px;bottom:14px;width:42px;height:42px}}
+"""
+
+
+# 返回顶部按钮（纯静态，不依赖任何库；滚过一屏后淡入）
+TOP_BUTTON = """
+<button id="toTop" title="返回顶部" aria-label="返回顶部">\u2191</button>
+<script>
+(function(){
+  var btn = document.getElementById('toTop');
+  function onScroll(){
+    if (window.scrollY > window.innerHeight * 0.8) btn.classList.add('show');
+    else btn.classList.remove('show');
+  }
+  window.addEventListener('scroll', onScroll, {passive:true});
+  onScroll();
+  btn.addEventListener('click', function(){
+    window.scrollTo({top:0, behavior:'smooth'});
+  });
+})();
+</script>
 """
 
 
@@ -94,7 +123,9 @@ def main():
         "<title>AgentStudio 项目说明书</title>\n"
         "<style>" + CSS + "</style>\n</head>\n<body>\n<main>\n"
         + body
-        + "\n</main>\n</body>\n</html>\n"
+        + "\n</main>\n"
+        + TOP_BUTTON
+        + "\n</body>\n</html>\n"
     )
     io.open(OUT, "w", encoding="utf-8", newline="\n").write(html)
     print("生成:", OUT, os.path.getsize(OUT), "bytes")
