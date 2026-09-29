@@ -78,10 +78,15 @@ out.push('\n[A] tools 复原：从 tool_calls + role:tool 结果重建');
 {
   const msgs = rehydrateToolCards(sample());
   const withCards = msgs.filter((m) => m.tools);
-  ok('A1 三条带 tool_calls 的 assistant 都拿到 tools', withCards.length === 3,
-    '实际 ' + withCards.length);
-  ok('A2 tools 条数与 tool_calls 一致', withCards[0].tools.length === 1
-    && withCards[1].tools.length === 1 && withCards[2].tools.length === 2);
+  ok('A1 三条带 tool_calls 的 assistant 的工具合起来拿到 tools（合并后只剩 head 一条）',
+    withCards.length === 1 && withCards[0].tools.length === 4,
+    '实际 ' + withCards.length + ' 条 / tools=' + (withCards[0] ? withCards[0].tools.length : 0));
+  // ★ 2026-09-30 起一轮只留一个气泡：工具卡片全部归并到本轮**首条**（turn[0]），
+  //   所以不能再按"每条 assistant 各自带几个 tools"断言 —— 那是合并前的形态。
+  //   新契约：本轮所有工具都在 head.tools 里，一条不丢。
+  ok('A2 三条 assistant 的工具都归并到本轮首条（1+1+2=4）',
+    withCards.length === 1 && withCards[0].tools.length === 4,
+    'cards=' + withCards.length + ' tools=' + (withCards[0] && withCards[0].tools.length));
   ok('A3 input 已解析成对象（不是 JSON 字符串）',
     withCards[0].tools[0].input && withCards[0].tools[0].input.path === 'src/a.js',
     JSON.stringify(withCards[0].tools[0].input));
@@ -90,10 +95,11 @@ out.push('\n[A] tools 复原：从 tool_calls + role:tool 结果重建');
   ok('A5 output 取到对应的 tool 结果',
     withCards[0].tools[0].output === 'export const a = 1;', withCards[0].tools[0].output);
   ok('A6 tool_id 与 tool_calls 的 id 一致', withCards[0].tools[0].tool_id === 't1'
-    && withCards[2].tools[1].tool_id === 't4');
-  ok('A7 工具名保留', withCards[2].tools[1].name === 'Memory');
+    && withCards[0].tools[3].tool_id === 't4',
+    withCards[0].tools.map((t) => t.tool_id).join(','));
+  ok('A7 工具名保留', withCards[0].tools[3].name === 'Memory');
   ok('A8 无 tool_calls 的 assistant 不产生 tools',
-    msgs[msgs.length - 1].tools === undefined);
+    msgs[msgs.length - 1].tools === undefined || msgs[msgs.length - 1]._hidden === true);
   ok('A9 user 消息不受影响', msgs[0].role === 'user' && !msgs[0].tools);
 }
 
@@ -101,8 +107,10 @@ out.push('\n[A] tools 复原：从 tool_calls + role:tool 结果重建');
 out.push('\n[B] 状态推断：被拒绝的工具要显示 ⛔');
 {
   const msgs = rehydrateToolCards(sample());
-  const t3 = msgs[5].tools.find((t) => t.tool_id === 't3');
-  const t4 = msgs[5].tools.find((t) => t.tool_id === 't4');
+  // ★ 合并后所有工具都挂在 head（本轮首条 assistant）上，不再挂在各自的原消息上
+  const head = msgs.find((m) => m.role === 'assistant' && !m._hidden);
+  const t3 = head.tools.find((t) => t.tool_id === 't3');
+  const t4 = head.tools.find((t) => t.tool_id === 't4');
   ok('B1 "[用户拒绝了该操作]" → denied', t3.status === 'denied', t3.status);
   ok('B2 正常结果 → done', t4.status === 'done', t4.status);
   ok('B3 拒绝时的 output 仍然保留', t3.output === '[用户拒绝了该操作]', t3.output);
@@ -116,8 +124,12 @@ out.push('\n[C] role:tool 消息标记 _hidden（内容已在工具卡片里）'
   const toolMsgs = msgs.filter((m) => m.role === 'tool');
   ok('C1 全部 4 条 role:tool 都 _hidden', toolMsgs.length === 4
     && toolMsgs.every((m) => m._hidden === true), 'hidden=' + toolMsgs.filter((m) => m._hidden).length);
-  ok('C2 assistant / user 不会被误标记',
-    msgs.filter((m) => m.role !== 'tool').every((m) => !m._hidden));
+  // ★ 合并后同轮的尾巴 assistant 会被标记 _hidden（它不该再单独出一个气泡）。
+  //   要守的是"user 永不被隐藏"+"每轮恰有一个可见 assistant"，而不是"assistant 都不隐藏"。
+  const _visAsst = msgs.filter((m) => m.role === 'assistant' && !m._hidden);
+  ok('C2 user 永不被隐藏，且每轮恰有一个可见 assistant',
+    msgs.filter((m) => m.role === 'user').every((m) => !m._hidden) && _visAsst.length === 1,
+    '可见 assistant=' + _visAsst.length);
   ok('C3 原始消息条数不变（fork 用的列表结构没被破坏）', msgs.length === raw.length);
   ok('C4 role:tool 的 content 没被改写（模型历史不受影响）',
     msgs[2].content === 'export const a = 1;');
@@ -194,20 +206,28 @@ out.push('\n[F] 脏数据不崩、且幂等');
     ]);
   } catch (e) { threw = e; }
   ok('F1 脏数据不抛异常', !threw, threw && threw.message);
-  ok('F2 非法 JSON 参数有 _raw 兜底', msgs && msgs[0].tools[0].input
-    && typeof msgs[0].tools[0].input._raw === 'string', msgs && JSON.stringify(msgs[0].tools[0].input));
-  ok('F3 缺 function 时不崩、名字有兜底', msgs && msgs[1].tools[0].name === 'tool',
-    msgs && msgs[1].tools[0].name);
-  ok('F4 空 arguments 不崩', msgs && msgs[2].tools[0].input
-    && Object.keys(msgs[2].tools[0].input).length === 0);
-  ok('F5 没有 tool_call_id 的 tool 消息也被隐藏', msgs && msgs[3]._hidden === true);
+  // ★ 这 3 条 assistant 属于同一轮 → 合并后工具全在 head（msgs[0]）上，按 tool_id 取
+  // ★ 这批脏数据里含 null 条目（就是要验证"不崩"），filter 必须防空
+  const _fHead = msgs && msgs.filter((m) => m && m.role === 'assistant' && !m._hidden)[0];
+  const _ftools = (_fHead && _fHead.tools) || [];
+  const _byId = (id) => _ftools.filter((t) => t.tool_id === id)[0];
+  ok('F2 非法 JSON 参数有 _raw 兜底', _byId('x1') && _byId('x1').input
+    && typeof _byId('x1').input._raw === 'string', JSON.stringify(_byId('x1') && _byId('x1').input));
+  ok('F3 缺 function 时不崩、名字有兜底', _byId('x2') && _byId('x2').name === 'tool',
+    JSON.stringify(_byId('x2') && _byId('x2').name));
+  ok('F4 空 arguments 不崩', _byId('x3') && _byId('x3').input
+    && Object.keys(_byId('x3').input).length === 0);
+  ok('F5 没有 tool_call_id 的 tool 消息也被隐藏',
+    msgs && msgs.filter((m) => m && m.role === 'tool').every((m) => m._hidden === true));
 
   // 幂等：已经复原过的消息不该被重复追加
   const once = rehydrateToolCards(sample());
-  const n1 = once[1].tools.length;
+  const onceHead = once.filter((m) => m.role === 'assistant' && !m._hidden)[0];
+  const n1 = onceHead.tools.length;
   const twice = rehydrateToolCards(once);
-  ok('F6 重复调用幂等（不会重复追加 tools）', twice[1].tools.length === n1,
-    n1 + ' -> ' + twice[1].tools.length);
+  const twiceHead = twice.filter((m) => m.role === 'assistant' && !m._hidden)[0];
+  ok('F6 重复调用幂等（不会重复追加 tools）', twiceHead.tools.length === n1,
+    n1 + ' -> ' + twiceHead.tools.length);
 }
 
 // ==================== G. 与实时路径同源 ====================
@@ -250,6 +270,31 @@ out.push('\n[H] collectLastTurnFiles：右侧面板与实时一致');
   ok('H3 没有 user 分隔时也能收敛（不越界）', Object.keys(collectLastTurnFiles([])).length === 0);
   ok('H4 全空会话返回空对象（面板显示"暂无文件操作"）',
     Object.keys(collectLastTurnFiles([{ role: 'assistant', content: 'x' }])).length === 0);
+}
+
+// ==================== I. 一轮合并回一个气泡（2026-09-30 修）====================
+// 背景：刷新/切会话后，原来按落盘的每条 assistant 各建一行 → 一条长任务
+// 被拆成上百个气泡，最后的文字总结被顶到一万多 px 之外，用户以为"AI 没总结"。
+// 现在 rehydrateToolCards 会把 `[user, ...asst]` 归成一轮，只留 turn[0] 渲染。
+out.push('\n[I] 一轮一个气泡：落盘 assistant 合并，narr_break 重建');
+{
+  const msgs = rehydrateToolCards(sample());
+  const users = msgs.filter((m) => m.role === 'user').length;
+  const asstVisible = msgs.filter((m) => m.role === 'assistant' && !m._hidden);
+  // sample() 只有 1 条 user，所以整段是同一轮 → 可见 assistant 应为 1
+  ok('I1 一轮只留一个可见 assistant（其余 _hidden）',
+    users === 1 && asstVisible.length === 1, 'user=' + users + ' asst=' + asstVisible.length);
+  const head = asstVisible[0];
+  ok('I2 合并后的正文 = 各段拼起来（含最后那段结论）',
+    (head.content || '').indexOf('结论') >= 0 && (head.content || '').indexOf('再改一行') >= 0,
+    (head.content || '').slice(0, 60));
+  ok('I3 工具卡片一条不丢（原 4 个工具全在）',
+    (head.tools || []).length === 4, 'tools=' + ((head.tools || []).length));
+  ok('I4 重建出 narr_break 切分点（不是把正文全堆末尾）',
+    Array.isArray(head._narrBreaks) && head._narrBreaks.length >= 1,
+    'breaks=' + ((head._narrBreaks || []).length));
+  ok('I5 尾巴被标 _hidden 且不再带 tools（不重复渲染）',
+    msgs.filter((m) => m.role === 'assistant' && m._hidden).every((m) => m.tools === undefined));
 }
 
 console.log(out.join('\n'));

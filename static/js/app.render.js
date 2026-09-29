@@ -3,7 +3,8 @@ function buildRow(msg) {
   const row = document.createElement('div');
   row.className = 'msg-row ' + (msg.role === 'user' ? 'user' : (msg.role === 'queued' ? 'queued' : 'assistant'));
   // 隐藏行（如 role:'tool' 的原始结果）：保留行对象但完全不占位。
-  // 这样 _rowOf 映射、行复用判据、_histCount 计数都不用动，风险最小。
+  // 这样 _rowOf 映射、行复用判据都不用动，风险最小。
+  // （_histCount 窗口计数只算可见行，隐藏行不计 —— 见 renderAll / _visibleCount）
   if (msg._hidden) { row.style.display = 'none'; return row; }
   if (msg.role === 'queued') {
     const bubble = document.createElement('div');
@@ -144,8 +145,33 @@ function _appendMessageRow(m) {
   el.messages.appendChild(row);
   if (welcome) welcome.hidden = true;
   // 新消息必须算进窗口，否则下一次 renderAll 会把它裁掉
-  if (state._histCount) state._histCount += 1;
+  // ★ 只增"可见行"的计数：被同轮合并掉的尾巴（_hidden）不占视觉高度，
+  //   计进窗口会白白挤掉更早的真气泡（见 renderAll 的窗口化说明）。
+  if (state._histCount && !m._hidden) state._histCount += 1;
   return row;
+}
+
+// 前 n 条里"会真正渲染成一行"的消息数（_hidden 的不算）。
+// 窗口化必须按这个口径切，否则一轮合并出的长气泡会被挤出首屏。
+function _visibleCount(n) {
+  let c = 0;
+  const lim = Math.min(n, state.messages.length);
+  for (let i = 0; i < lim; i += 1) {
+    const m = state.messages[i];
+    if (m && !m._hidden) c += 1;
+  }
+  return c;
+}
+
+// 从末尾往前数够 count 个"可见行"，返回窗口起始下标。
+function _windowStart(count) {
+  let start = state.messages.length;
+  let seen = 0;
+  while (start > 0 && seen < count) {
+    start -= 1;
+    if (state.messages[start] && !state.messages[start]._hidden) seen += 1;
+  }
+  return start;
 }
 
 function formatTime(ts) {
@@ -514,6 +540,10 @@ function rehydrateToolCards(msgs) {
     // 工具结果本身不再当普通气泡渲染（内容已经在工具卡片的"输出"里）
     if (m.role === 'tool') { m._hidden = true; continue; }
     if (m.role !== 'assistant' || m.tools || !(m.tool_calls || []).length) continue;
+    // ★ 已经合并过的头（`_turnHead` 由下面的合并逻辑打标）不再重建 tools ——
+    //   否则重复调用会把已归并的卡片再插一遍（实测 4 → 7，卡片重复）。
+    //   幂等是硬要求：切会话/重连可能不止一次走到这里。
+    if (m._turnHead) continue;
     m.tools = [];
     m.tool_calls.forEach((tc) => {
       const fn = (tc && tc.function) || {};
@@ -577,6 +607,97 @@ function rehydrateToolCards(msgs) {
     // 同一轮沿用同一个模型（server 按轮写 model_id），所以：徽章只在首条有意义，
     // 完成状态只在末条有意义 —— 中间的标记 _quiet，渲染时跳过这两处。
     for (let k = 1; k < turn.length - 1; k += 1) turn[k]._quiet = true;
+
+    // ★★ 2026-09-30 修（主人截图「完成任务后没文字总结了，就是单纯列出这些东西」）：
+    //   上面那段只解决了"徽章/状态栏重复"，**没有解决根本问题** ——
+    //   一轮仍然被渲染成 N 个独立气泡。实时渲染里一整轮只有一个 state.activeMsg
+    //   （`case 'text'` 往同一个 m.content 累加），所以那时最终总结就在眼前；
+    //   刷新后按落盘每条 assistant 各建一行，实测某轮 N=143 个气泡，
+    //   2616 字的最终交付说明被顶到 17852px 之外 —— 用户翻不到，
+    //   观感就成了"只有一堆工具卡片清单，没有总结"。
+    //
+    //   现在把一轮合并回**一个**气泡，与实时渲染完全对齐：
+    //     · 正文按时间顺序拼接（与实时的 m.content += ev.text 等价）
+    //     · 工具按顺序累加（tool_id 全局唯一，不会串）
+    //     · narr_break 切分点按"拼接后的绝对位置"重算 —— 实时路径里
+    //       narr_break.len 记的就是当时 m.content 的长度，两者语义一致
+    //     · 其余展示态字段（_notices/_diffs/_todos/thinking）一并归并
+    //   被合并掉的尾巴标记 _hidden，不再单独占一行。
+    if (turn.length > 1) {
+      const head = turn[0];
+      // ★★★ 先把 head 自己的原值**快照**下来，再清空重填。
+      //   直接在循环里 `head.content += …` 是错的 —— 第一轮 k=0 时 m === head，
+      //   读到的已经是刚被清空的空串，于是**本轮首段正文、首个工具、首个切分点
+      //   全部蒸发**（实测"先看一下文件"和 t1 卡片凭空消失，最后总结的头一段也缺）。
+      //   典型踩坑形态：就地累积 + 就地清空同一个对象。
+      const _snap = {
+        content: head.content || '',
+        tools: (head.tools || []).slice(),
+        narrBreaks: (head._narrBreaks || []).slice(),
+        thinking: head.thinking || '',
+        notices: (head._notices || []).slice(),
+        diffs: (head._diffs || []).slice(),
+        todos: (head._todos && head._todos.length) ? head._todos : null,
+        files: head.files,
+      };
+      const mergedNotices = [];
+      const mergedDiffs = [];
+      let mergedTodos = null;
+      head.content = '';
+      head.tools = [];
+      head._narrBreaks = [];
+      head.thinking = '';
+      for (let k = 0; k < turn.length; k += 1) {
+        // k === 0 用快照，其余用消息自身的当前值
+        const m = turn[k];
+        const _content = (k === 0) ? _snap.content : (m.content || '');
+        const _tools = (k === 0) ? _snap.tools : (Array.isArray(m.tools) ? m.tools : []);
+        const _breaks = (k === 0) ? _snap.narrBreaks : (Array.isArray(m._narrBreaks) ? m._narrBreaks : []);
+        const _thinking = (k === 0) ? _snap.thinking : (m.thinking || '');
+        head.content += _content;
+        // ★ narr_break **没有落盘**（落盘字段只有 role/content/tool_calls/…），
+        //   所以不能指望 `m._narrBreaks`。但落盘结构本身提供了等价信息：
+        //   每条 assistant 就是"当时说的一段话 + 紧接着要调的那些工具"，
+        //   这与实时路径 narr_break 记的 (len=当时的 content 长度, tids=工具) 完全同构。
+        //   于是就地重建切分点 —— 重建后渲染出的顺序与实时看到的逐字一致。
+        const _ownTools = [];
+        for (let t = 0; t < _tools.length; t += 1) _ownTools.push(_tools[t].tool_id);
+        if (_breaks.length) {
+          for (let b = 0; b < _breaks.length; b += 1) head._narrBreaks.push(_breaks[b]);
+        } else if (_ownTools.length) {
+          head._narrBreaks.push({ len: head.content.length, tids: _ownTools });
+        }
+        for (let t = 0; t < _tools.length; t += 1) head.tools.push(_tools[t]);
+        if (_thinking) head.thinking += _thinking;
+        const _notices = (k === 0) ? _snap.notices : (m._notices || []);
+        if (_notices.length) mergedNotices.push.apply(mergedNotices, _notices);
+        const _diffs = (k === 0) ? _snap.diffs : (m._diffs || []);
+        if (_diffs.length) mergedDiffs.push.apply(mergedDiffs, _diffs);
+        const _todos = (k === 0) ? _snap.todos : m._todos;
+        if (Array.isArray(_todos) && _todos.length) mergedTodos = _todos;
+        // 文件卡片：合并到 head（同一轮共用一份，与实时一致）
+        if (m.files) head.files = Object.assign(head.files || {}, m.files);
+        if (m !== head) {
+          m._hidden = true;      // 不再单独渲染成气泡
+          delete m.tools;
+        }
+      }
+      if (_snap.files) head.files = Object.assign(head.files || {}, _snap.files);
+      // ★ 打标：这个 head 已经完成合并，重复调用时不能再当"未复员的 assistant"
+      //   走一遍上面的工具重建（会重复插卡片）。
+      head._turnHead = true;
+      head._turnSize = turn.length;
+      if (mergedNotices.length) head._notices = mergedNotices;
+      if (mergedDiffs.length) head._diffs = mergedDiffs;
+      if (mergedTodos) head._todos = mergedTodos;
+      // 末条的完成态要留在 head 上（否则整轮看不出"已完成"）
+      const tail = turn[turn.length - 1];
+      if (tail && tail !== head) {
+        head._ts = head._ts || tail._ts;
+        if (tail._phase) head._phase = tail._phase;
+        if (tail._turnUsage) head._turnUsage = tail._turnUsage;
+      }
+    }
     turn = [];
   };
   for (let i = 0; i < msgs.length; i += 1) {
@@ -588,7 +709,10 @@ function rehydrateToolCards(msgs) {
     //   所以这里绝不能让它 flushTurn() 把当前气泡截断：否则刷新后一次插话
     //   会把"一个气泡"劈成两个，实时渲染与刷新后的样子对不上。
     //   `_injected` 由 loadConversation 按落盘的 token 字段还原。
-    if (m.role === 'assistant') turn.push(m);
+    // ★ 已合并过的 head 直接进 turn 是**幂等漏洞**：二次调用时 turn 里又凑出
+    //   多条，合并逻辑把 head 自己的 tools 再累加一遍（实测 4 → 7，卡片重复）。
+    //   它是本轮的代表，只该被动地留在原地 —— 不进 turn、不参与再次合并。
+    if (m.role === 'assistant' && !m._turnHead) turn.push(m);
   }
   flushTurn();
   return msgs;
@@ -772,13 +896,18 @@ function renderAll(skipScroll) {
   // 会话攒到几千条时，首屏一次性构建全部行会把主线程卡住，而用户第一眼
   // 只看得到最近这几屏。这里只渲染最近 N 条，更早的等用户真滚上去再补
   // （见 _loadMoreHistory）。计数挂在 state 上，测试注入时也能覆盖。
+  // ★ 窗口按"可见行"计数，绝不按原始条数。
+  //   一轮对话在落盘里是几十上百条 assistant（每条=一段话+紧接着的工具），
+  //   复原时会被合并回一个气泡、其余标 _hidden。若按原始条数切窗口，
+  //   光这一轮就把 80 个额度吃光 —— 装着最终总结的那个气泡被挤出首屏，
+  //   用户看到的就是"只剩一堆工具卡片、没有文字总结"。
   const _page = state._histPage || (state._histPage = 80);
-  const _total = state.messages.length;
+  const _total = _visibleCount(state.messages.length);
   if (!state._histCount || state._histCount <= 0) {
     state._histCount = Math.min(_page, _total);
   }
   if (state._histCount > _total) state._histCount = _total;
-  const _start = Math.max(0, _total - state._histCount);
+  const _start = _windowStart(state._histCount);
   const _visible = state.messages.slice(_start);
 
   _visible.forEach((m) => {
@@ -858,7 +987,8 @@ function renderAll(skipScroll) {
 // 关键：补完必须按新增高度把 scrollTop 补回去，否则视图会突然跳到别处，
 // 用户刚看的位置就丢了 —— 这是"加载更多"最常见的翻车点。
 function _loadMoreHistory() {
-  const total = state.messages.length;
+  // 与 renderAll 同一口径：窗口计数只算"可见行"
+  const total = _visibleCount(state.messages.length);
   const shown = state._histCount || 0;
   if (total - shown <= 0) return false;
   const page = state._histPage || 80;

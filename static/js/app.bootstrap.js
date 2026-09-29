@@ -1,7 +1,7 @@
 'use strict';
 async function init() {
   // ★ 版本标识：标题栏会显示 v9，方便确认浏览器加载的是最新前端代码
-  const APP_VER = 'v20260929v3';
+  const APP_VER = 'v20260930v2';
   document.title = 'AgentStudio ' + APP_VER;
   console.log('%c[AgentStudio] 前端版本 ' + APP_VER + '（工具卡片默认折叠）', 'color:#4a9eff;font-weight:bold');
   // ★ 陈旧版本自检：解决"刷新了没用"——页面被浏览器缓存住时用户根本无从判断。

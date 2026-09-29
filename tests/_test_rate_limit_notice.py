@@ -60,6 +60,20 @@ def _notice_case_src():
     return _EVENTS_SRC[i:j if j > 0 else i + 4000]
 
 
+def _notice_render_block():
+    """取 `buildInner` 里渲染 `_notices` 的整段源码。
+
+    ★ 同样是"别写死字符数窗口"的教训：这段里加了注释、把 _warn 抽成 _isWarn
+      函数之后，原来 `find(...) + 900` 的窗口会把判正则挤出窗外 → 恒红假红。
+      这里按**语义边界**截取：从渲染起点一直取到关闭 notice-list 的那句。
+    """
+    i = _EVENTS_SRC.find("msg._notices && msg._notices.length")
+    assert i >= 0, "应找到渲染 _notices 的地方"
+    # 语义边界：本段以 `h += '</div>';` 收尾（关闭 .notice-list）
+    j = _EVENTS_SRC.find("h += '</div>';", i)
+    return _EVENTS_SRC[i:j if j > 0 else i + 4000]
+
+
 def _strip_comments_and_docstrings(src):
     """去掉注释与字符串字面量，避免断言命中注释里的反例说明。"""
     out = []
@@ -324,7 +338,7 @@ class TestFrontendNoticeRendering(unittest.TestCase):
         """
         i = _EVENTS_SRC.find("msg._notices && msg._notices.length")
         assert i >= 0, "应找到渲染 _notices 的地方"
-        seg = _EVENTS_SRC[i:i + 900]
+        seg = _notice_render_block()
         assert '429' in seg or '限流' in seg, "渲染时要能识别限流文案: " + seg[:300]
         assert 'notice-warn' in seg, "命中的提示要加 warn class"
 
@@ -348,11 +362,16 @@ class TestNoOverFlagging(unittest.TestCase):
 
     def test_normal_notice_not_marked_warn(self):
         """正常的"审查完成"提示不该被标成橙色告警 —— 别拦过头。"""
-        i = _EVENTS_SRC.find("msg._notices && msg._notices.length")
-        assert i >= 0
-        seg = _EVENTS_SRC[i:i + 900]
-        m = re.search(r"const _warn = /(.+?)/\.test", seg, re.S)
-        assert m, "应有一个 _warn 判定正则"
+        seg = _notice_render_block()
+        # ★ 语义定位：不去猜变量名（以前叫 `_warn`，抽成 `_isWarn` 函数后名字就变了），
+        #   直接抓"这段里那个含『限流』的正则字面量"。名字怎么改都不会假红。
+        # ★★ 必须先去掉 // 注释：注释里写了"告警类（限流/失败…）"，
+        #    注释里的那个 `/` 会被当成正则字面量的边界，抓出 "取舍：告警类（限流"
+        #    这种假模式 → 恒红。（实测踩过）
+        code = "\n".join(l for l in seg.splitlines()
+                         if not l.strip().startswith("//") and not l.strip().startswith("*"))
+        m = re.search(r"/([^/\n]*限流[^/\n]*)/", code)
+        assert m, "应有一个识别限流文案的判定正则: " + code[:300]
         pattern = m.group(1)
         rx = re.compile(pattern)
         assert not rx.search("🔍 自动代码审查完成：\n1. 建议把 X 改成 Y"), \

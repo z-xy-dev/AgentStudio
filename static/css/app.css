@@ -6074,6 +6074,30 @@ kbd {
 .notice-item:first-child {
   margin-top: 0;
 }
+/* 更早的过程提示默认折叠：长任务一轮几十条提示会把最终总结顶出屏幕 */
+.notice-more {
+  margin: 4px 0;
+}
+.notice-more > summary {
+  font-size: 12px;
+  color: var(--muted, #888);
+  cursor: pointer;
+  padding: 4px 0;
+  user-select: none;
+  list-style: none;
+}
+.notice-more > summary::-webkit-details-marker {
+  display: none;
+}
+.notice-more > summary::before {
+  content: '▸ ';
+}
+.notice-more[open] > summary::before {
+  content: '▾ ';
+}
+.notice-more > summary:hover {
+  color: var(--primary, #2b6cff);
+}
 /* 限流 / 临时故障类提示：用暖色区分"等一会就好"，与普通蓝色信息提示区分开 */
 .notice-item.notice-warn {
   color: #8a5a00;

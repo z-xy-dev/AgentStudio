@@ -1070,12 +1070,35 @@ function buildInner(msg) {
   // ★ Notice 提示（Lint 警告等）— 单独渲染在内容上方，不混入正文
   if (msg._notices && msg._notices.length) {
     h += '<div class="notice-list">';
+    // ★ 长任务一轮能攒出几十条提示，绝大多数是"自动检索到 N 段代码"这类
+    //   过程流水。全部平铺要占一两千 px，把本轮最后的文字总结顶出屏幕 ——
+    //   用户打开会话只看到一屏提示，就会以为"AI 没给总结"。
+    //   取舍：告警类（限流/失败，需要你动手）**永远展开**；普通过程提示只要
+    //   超过 2 条就整组折进 <details>（一条都不丢，想看随时点开）——
+    //   留 2 条展开实测仍要占 100~300px，跟下面的任务列表叠起来照样把总结顶出屏幕。
+    const _isWarn = function (s) {
+      return /限流|429|速率限制|频率限制|额度|余额不足|不可用/.test(s);
+    };
+    const _item = function (s, warn) {
+      return '<div class="notice-item' + (warn ? ' notice-warn' : '') + '">'
+        + (warn ? '⏳ ' : 'ℹ️ ') + escapeHtml(s) + '</div>';
+    };
+    const _warns = [];
+    const _infos = [];
     for (let i = 0; i < msg._notices.length; i++) {
       const _nt = String(msg._notices[i] || '');
-      // 限流 / 额度 / 临时故障类提示用暖色标出，让"等一会就好"和"要你动手处理"一眼可分
-      const _warn = /限流|429|速率限制|频率限制|额度|余额不足|不可用/.test(_nt);
-      h += '<div class="notice-item' + (_warn ? ' notice-warn' : '') + '">'
-        + (_warn ? '⏳ ' : 'ℹ️ ') + escapeHtml(_nt) + '</div>';
+      if (_isWarn(_nt)) _warns.push(_nt); else _infos.push(_nt);
+    }
+    for (let i = 0; i < _warns.length; i++) h += _item(_warns[i], true);
+    if (_infos.length <= 2) {
+      // 就一两条时没必要折，直接看
+      for (let i = 0; i < _infos.length; i++) h += _item(_infos[i], false);
+    } else {
+      // 用原生 <details>：不需要绑事件、重渲染后也不会丢交互
+      h += '<details class="notice-more"><summary>展开 ' + _infos.length
+        + ' 条过程提示</summary>';
+      for (let i = 0; i < _infos.length; i++) h += _item(_infos[i], false);
+      h += '</details>';
     }
     h += '</div>';
   }

@@ -32,6 +32,8 @@ function extractFn(name) {
 }
 
 const FNS = ['_rowKey', '_rowMatches', '_makeRow', '_appendMessageRow', 'clearMessages',
+  // ★ 窗口化按"可见行"计数后依赖这两个纯函数，抽取漏了会在沙箱里 ReferenceError
+  '_visibleCount', '_windowStart',
   '_buildFallbackRow', 'renderAll', 'createMsgActions'];
 const fnsSrc = FNS.map(extractFn).join('\n\n');
 const PRELUDE = 'const _rowOf = new WeakMap();\nconst _renderStats = { recycle: 0, rebuild: 0 };\n';

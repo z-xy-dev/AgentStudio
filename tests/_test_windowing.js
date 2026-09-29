@@ -30,6 +30,9 @@ function extractFn(name) {
 }
 
 const FNS = ['_rowKey', '_rowMatches', '_makeRow', '_appendMessageRow', 'clearMessages',
+  // ★ 窗口化改按"可见行"计数后依赖这两个纯函数，必须一起抽出来，
+  //   否则注入的沙箱里 renderAll 会 ReferenceError（不是功能坏了，是抽取漏了）。
+  '_visibleCount', '_windowStart',
   '_buildFallbackRow', 'renderAll', '_loadMoreHistory'];
 const fnsSrc = FNS.map(extractFn).join('\n\n');
 const PRELUDE = 'const _rowOf = new WeakMap();\nconst _renderStats = { recycle: 0, rebuild: 0 };\n';
@@ -186,16 +189,20 @@ for (let i = 0; i < 100; i += 1) {
   if (i % 10 === 0) state.messages.push({ role: 'tool', content: 'raw', _hidden: true, _ts: i });
 }
 renderAll();
-// 首屏 80 条 = 最近 80 个对象；被藏起来的 _hidden 行里在上方的有若干个，
-// loader 计数应按"未渲染且非 hidden"计算 = 120? 100条user+10条tool=110 总数，
-// 未渲染 30 条对象中 hidden 的有 2 条(前20个user里 i=0,10) → 28
-const total = state.messages.length;
-const shown = state._histCount;
-const hiddenAbove = state.messages.slice(0, total - shown).filter((m) => m._hidden).length;
-const expect = total - shown - hiddenAbove;
-ok('W6 loader 计数排除隐藏行',
+// ★ 2026-09-30 起窗口按"可见行"计数（_hidden 不占额度），所以 loader 的剩余数
+//   也必须是"还没渲染出来的**可见**行数"，而不是"对象总条数 - 已渲染对象数"。
+//   口径变了但语义没变：提示的永远是"上面还有几条能看的消息"。
+const visibleAll = state.messages.filter((m) => m && !m._hidden).length;
+const expect = visibleAll - state._histCount;
+ok('W6 loader 计数 = 剩余可见行数（不含隐藏行）',
   loader.querySelector('.hl-text').textContent.includes(String(expect)),
   'expect=' + expect + ' got=' + loader.querySelector('.hl-text').textContent);
+// 反向守卫：若还按"对象总条数"算，会多报（那条数含 _hidden）
+ok('W6b 计数不能把隐藏行也算进去（否则会多报）',
+  !loader.querySelector('.hl-text').textContent.includes(
+    String(state.messages.length - state._histCount)),
+  'total-shown=' + (state.messages.length - state._histCount)
+  + ' got=' + loader.querySelector('.hl-text').textContent);
 
 // ---------- 输出 ----------
 console.log('长会话窗口化渲染回归测试（源码抽取 + DOM 桩）');
