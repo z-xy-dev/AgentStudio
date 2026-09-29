@@ -54,26 +54,27 @@ li{margin:.25em 0}
 <hr />
 <h2>目录</h2>
 <ol>
-<li><a href="#%E4%B8%80%E4%B8%80%E5%88%86%E9%92%9F%E8%AE%A4%E8%AF%86-agentstudio">一分钟认识 AgentStudio</a></li>
-<li><a href="#%E4%BA%8C%E6%9C%AF%E8%AF%AD%E8%A1%A8%E8%AF%BB%E5%89%8D%E5%BF%85%E7%9C%8B">术语表（读前必看）</a></li>
-<li><a href="#%E4%B8%89%E9%A1%B9%E7%9B%AE%E7%9B%AE%E5%BD%95%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D">项目目录功能介绍</a></li>
-<li><a href="#%E5%9B%9B%E5%8A%9F%E8%83%BD%E5%85%A8%E8%B2%8C%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97%E9%85%8D%E6%88%AA%E5%9B%BE"><strong>功能全貌与使用指南（配截图）</strong></a></li>
-<li><a href="#%E4%BA%94%E9%A1%B9%E7%9B%AE%E8%BF%90%E8%A1%8C%E5%8E%9F%E7%90%86%E4%B8%80%E6%AC%A1%E5%AF%B9%E8%AF%9D%E7%9A%84%E5%AE%8C%E6%95%B4%E6%97%85%E7%A8%8B">项目运行原理（一次对话的完整旅程）</a></li>
-<li><a href="#%E5%85%AD%E6%A0%B8%E5%BF%83%E6%9C%BA%E5%88%B6%E8%AF%A6%E8%A7%A3">核心机制详解</a></li>
-<li><a href="#%E4%B8%83%E6%9C%BA%E5%88%B6%E4%B9%8B%E9%97%B4%E7%9A%84%E5%85%B3%E7%B3%BB">机制之间的关系</a></li>
-<li><a href="#%E5%85%AB%E9%81%87%E5%88%B0%E8%BF%87%E4%BB%80%E4%B9%88%E9%97%AE%E9%A2%98%E5%A6%82%E4%BD%95%E8%A7%A3%E5%86%B3">遇到过什么问题、如何解决</a></li>
-<li><a href="#%E4%B9%9D%E5%AE%89%E5%85%A8%E8%AE%BE%E8%AE%A1%E4%B8%93%E9%A2%98">安全设计专题</a></li>
-<li><a href="#%E5%8D%81%E7%9C%81-token-%E4%B8%93%E9%A2%98">省 Token 专题</a></li>
-<li><a href="#%E5%8D%81%E4%B8%80%E6%B5%8B%E8%AF%95%E4%B8%8E%E5%B7%A5%E7%A8%8B%E8%B4%A8%E9%87%8F">测试与工程质量</a></li>
-<li><a href="#%E5%8D%81%E4%BA%8C%E9%85%8D%E7%BD%AE%E4%B8%8E%E6%89%A9%E5%B1%95">配置与扩展</a></li>
-<li><a href="#%E5%8D%81%E4%B8%89%E8%83%BD%E5%8A%9B%E8%BE%B9%E7%95%8C%E6%9C%89%E6%84%8F%E4%B8%8D%E5%81%9A%E7%9A%84%E4%BA%8B">能力边界：有意不做的事</a></li>
-<li><a href="#%E5%8D%81%E5%9B%9B%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98-faq">常见问题 FAQ</a></li>
+<li><a href="#sec-1">一分钟认识 AgentStudio</a></li>
+<li><a href="#sec-2">术语表（读前必看）</a></li>
+<li><a href="#sec-3">项目目录功能介绍</a></li>
+<li><a href="#sec-4"><strong>功能全貌与使用指南（配截图）</strong></a></li>
+<li><a href="#sec-5">项目运行原理（一次对话的完整旅程）</a></li>
+<li><a href="#sec-6">核心机制详解</a></li>
+<li><a href="#sec-7">机制之间的关系</a></li>
+<li><a href="#sec-8">遇到过什么问题、如何解决</a></li>
+<li><a href="#sec-9">安全设计专题</a></li>
+<li><a href="#sec-10">省 Token 专题</a></li>
+<li><a href="#sec-11">测试与工程质量</a></li>
+<li><a href="#sec-12">配置与扩展</a></li>
+<li><a href="#sec-13">能力边界：有意不做的事</a></li>
+<li><a href="#sec-14">常见问题 FAQ</a></li>
+<li><a href="#sec-appendix">附录：关键文件速查</a></li>
 </ol>
 <blockquote>
 <p>📷 <strong>想直接看图</strong>：第 4 章有全部功能界面的真实截图与逐项使用说明。</p>
 </blockquote>
 <hr />
-<h2>一、一分钟认识 AgentStudio</h2>
+<h2 id="sec-1">一、一分钟认识 AgentStudio</h2>
 <p><strong>一句话</strong>：AgentStudio 是一个<strong>装在你电脑上的 AI 编程助手</strong>——类似 Cursor，但数据完全留在本机，模型用自己的 API Key，想用哪个模型就用哪个。</p>
 <p><strong>它像一个什么样的实习生</strong>：</p>
 <p>想象你雇了一个实习生坐在你电脑前。你说&quot;帮我给登录页加个记住密码的功能&quot;，他：</p>
@@ -157,7 +158,7 @@ li{margin:.25em 0}
 </tbody>
 </table>
 <hr />
-<h2>二、术语表（读前必看）</h2>
+<h2 id="sec-2">二、术语表（读前必看）</h2>
 <blockquote>
 <p>这一节解释后文会反复出现的所有术语。<strong>非技术用户可以只看&quot;通俗解释&quot;列</strong>。</p>
 </blockquote>
@@ -489,7 +490,7 @@ li{margin:.25em 0}
 </tbody>
 </table>
 <hr />
-<h2>三、项目目录功能介绍</h2>
+<h2 id="sec-3">三、项目目录功能介绍</h2>
 <blockquote>
 <p>顶层目录一览，按&quot;用户会不会直接接触&quot;排序。</p>
 </blockquote>
@@ -701,7 +702,7 @@ li{margin:.25em 0}
 <p><strong>一个细节</strong>：<code>tool_outputs_archive/</code> 放在项目根目录而不是 <code>.agentstudio/</code> 下面，这是被测试&quot;逼&quot;出来的——<code>.agentstudio/</code> 整体被 <code>.gitignore</code> 排除，AI 的检索工具会跳过被忽略的目录，导致&quot;给了归档路径却永远搜不到&quot;。详见第八章。</p>
 </blockquote>
 <hr />
-<h2>四、功能全貌与使用指南（配截图）</h2>
+<h2 id="sec-4">四、功能全貌与使用指南（配截图）</h2>
 <blockquote>
 <p>这一章回答：<strong>这个软件到底能干什么？每个按钮点下去会看到什么？</strong> 全部配真实界面截图。
 截图均取自本机运行实例（<code>127.0.0.1:8999</code>），界面主题为浅色。</p>
@@ -1221,7 +1222,7 @@ li{margin:.25em 0}
 </blockquote>
 <hr />
 <hr />
-<h2>六、项目运行原理（一次对话的完整旅程）</h2>
+<h2 id="sec-5">五、项目运行原理（一次对话的完整旅程）</h2>
 <blockquote>
 <p>这一章回答：<strong>我敲下一句话、按下回车，到看见 AI 回复，中间发生了什么？</strong></p>
 </blockquote>
@@ -1416,7 +1417,7 @@ Agent 内核 (agent/loop.py)  ←── 核心就是第 4.2 节的循环
 <li><strong>不预设&quot;共几步&quot;</strong>——AI 不会预先声明总步数，硬猜必错</li>
 </ol>
 <hr />
-<h2>六、核心机制详解</h2>
+<h2 id="sec-6">六、核心机制详解</h2>
 <blockquote>
 <p>这一章是说明书的主体，逐个讲清楚每个机制<strong>是什么、为什么需要、怎么工作</strong>。</p>
 </blockquote>
@@ -1913,7 +1914,7 @@ Agent 内核 (agent/loop.py)  ←── 核心就是第 4.2 节的循环
 <li><strong>币种统一</strong>：DeepSeek 按人民币、Claude 按美元报价，&quot;把 $0.10 和 ¥20 直接相加会得到一个谁也解释不了的数字&quot;——汇总前必须换算</li>
 </ul>
 <h3>6.11 权限与安全</h3>
-<p>（详见<a href="#%E4%B9%9D%E5%AE%89%E5%85%A8%E8%AE%BE%E8%AE%A1%E4%B8%93%E9%A2%98">第九章 安全设计专题</a>）</p>
+<p>（详见<a href="#sec-9">第九章 安全设计专题</a>）</p>
 <h3>6.12 可观测性与轨迹</h3>
 <p><strong>三份记录</strong>：</p>
 <table>
@@ -1944,7 +1945,7 @@ Agent 内核 (agent/loop.py)  ←── 核心就是第 4.2 节的循环
 </table>
 <p><strong>共同原则</strong>：原子写（断电不留半截）、写盘节流（避免频繁 IO）、有保留上限（不会无限增长）。</p>
 <hr />
-<h2>七、机制之间的关系</h2>
+<h2 id="sec-7">七、机制之间的关系</h2>
 <blockquote>
 <p>这一章回答：&quot;这些机制不是孤立的，它们怎么配合？&quot;</p>
 </blockquote>
@@ -1989,7 +1990,7 @@ Agent 内核 (agent/loop.py)  ←── 核心就是第 4.2 节的循环
 <p><strong>例 3：安全需要&quot;覆盖所有能进上下文的路径&quot;</strong></p>
 <p>敏感文件防护最初只做了&quot;文件读取工具&quot;这一条路径。后来意识到<strong>代码索引、缓存、归档、子进程（Bash）都是独立的读取路径</strong>——漏洞就在这些&quot;没想到的路径&quot;上。所以安全设计必须<strong>逐条列出所有能进上下文的路</strong>。</p>
 <hr />
-<h2>八、遇到过什么问题、如何解决</h2>
+<h2 id="sec-8">八、遇到过什么问题、如何解决</h2>
 <blockquote>
 <p>这一章是项目最有价值的部分。<strong>每一条都是真实踩过的坑</strong>，不是假设。</p>
 </blockquote>
@@ -2248,7 +2249,7 @@ Agent 内核 (agent/loop.py)  ←── 核心就是第 4.2 节的循环
 </tbody>
 </table>
 <hr />
-<h2>九、安全设计专题</h2>
+<h2 id="sec-9">九、安全设计专题</h2>
 <blockquote>
 <p>AgentStudio 让 AI 能真读写你的文件、跑命令，所以安全设计是重点。</p>
 </blockquote>
@@ -2414,7 +2415,7 @@ Agent 内核 (agent/loop.py)  ←── 核心就是第 4.2 节的循环
 <p><strong>一处诚实的设计</strong>：手机侧的&quot;计划审批&quot;钩子返回 <code>None</code> 而不是 <code>False</code>——因为 <code>False</code> 表示&quot;用户看到了计划并拒绝&quot;，而 <code>None</code> 表示&quot;这条通道根本没法审批&quot;。早期写死 <code>False</code>，把&quot;手机上没弹窗&quot;报成了&quot;计划被用户拒绝&quot;，AI 信以为真重做计划又被秒拒，<strong>白烧两轮 token</strong>。</p>
 <p><strong>一处诚实的设计</strong>：手机侧的&quot;计划审批&quot;钩子返回 <code>None</code> 而不是 <code>False</code>——因为 <code>False</code> 表示&quot;用户看到了计划并拒绝&quot;，而 <code>None</code> 表示&quot;这条通道根本没法审批&quot;。早期写死 <code>False</code>，把&quot;手机上没弹窗&quot;报成了&quot;计划被用户拒绝&quot;，AI 信以为真重做计划又被秒拒，<strong>白烧两轮 token</strong>。</p>
 <hr />
-<h2>十、省 Token 专题</h2>
+<h2 id="sec-10">十、省 Token 专题</h2>
 <blockquote>
 <p>Token 就是钱。这一节汇总所有省钱设计。</p>
 </blockquote>
@@ -2492,7 +2493,7 @@ Agent 内核 (agent/loop.py)  ←── 核心就是第 4.2 节的循环
 <li><strong>绝不为省钱自动替换/降级你的主模型</strong>（只在模型不可用时提示你）</li>
 </ul>
 <hr />
-<h2>十一、测试与工程质量</h2>
+<h2 id="sec-11">十一、测试与工程质量</h2>
 <h3>11.1 测试体系</h3>
 <p><strong>规模</strong>：119 个 Python 测试 + 18 个 JavaScript 测试。</p>
 <p><strong>几个特色</strong>：</p>
@@ -2577,7 +2578,7 @@ python _run_all_tests.py --serial # 串行（排障用）
 <li>安全扫描：检查所有代码里有没有&quot;绕过路径闸&quot;的读取操作</li>
 </ul>
 <hr />
-<h2>十二、配置与扩展</h2>
+<h2 id="sec-12">十二、配置与扩展</h2>
 <h3>12.1 配置大块一览</h3>
 <table>
 <thead>
@@ -2741,7 +2742,7 @@ python _run_all_tests.py --serial # 串行（排障用）
 </tbody>
 </table>
 <hr />
-<h2>十三、能力边界：有意不做的事</h2>
+<h2 id="sec-13">十三、能力边界：有意不做的事</h2>
 <blockquote>
 <p>项目 README 特意强调这一点——<strong>有些东西不是&quot;还没做&quot;，而是&quot;有意不做&quot;</strong>。</p>
 </blockquote>
@@ -2780,7 +2781,7 @@ python _run_all_tests.py --serial # 串行（排障用）
 <p><strong>README 原话</strong>：<strong>&quot;这些不是缺陷，而是设计取舍&quot;</strong>。</p>
 <p><strong>能力投入到哪里</strong>：Agent 循环、工具系统、编辑安全（快照+暂存）、代码索引、长任务管理、错误自愈、状态恢复。</p>
 <hr />
-<h2>十四、常见问题 FAQ</h2>
+<h2 id="sec-14">十四、常见问题 FAQ</h2>
 <p><strong>Q1：我的数据会被上传吗？</strong></p>
 <p>不会。所有数据都在本机 <code>data/</code> 和项目的 <code>.agentstudio/</code> 下。唯一的外部通信是<strong>调用你配置的模型 API</strong>（以及可选的联网搜索）。</p>
 <p><strong>Q2：为什么会话突然变慢/变卡？</strong></p>
@@ -2802,7 +2803,7 @@ python _run_all_tests.py --serial # 串行（排障用）
 <p><strong>Q10：为什么有些模型标着&quot;多轮不可用&quot;？</strong></p>
 <p>指该模型的推理模式要求&quot;上一轮的思考内容必须原样回传&quot;，而当前框架对这类模型的适配有限，因此只适合单轮使用。<strong>这是&quot;如实提示&quot;，不是&quot;自动降级&quot;</strong>。</p>
 <hr />
-<h2>附录：关键文件速查</h2>
+<h2 id="sec-appendix">附录：关键文件速查</h2>
 <table>
 <thead>
 <tr>

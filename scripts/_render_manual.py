@@ -4,6 +4,7 @@
 """
 import io
 import os
+import re
 
 from markdown_it import MarkdownIt
 
@@ -53,9 +54,39 @@ li{margin:.25em 0}
 """
 
 
+def preprocess(text):
+    """预处理：把 `<a id="x"></a>` 紧邻的下一个标题合并成带 id 的标题。
+
+    markdown-it(commonmark) 默认不给标题生成 id，且单独一行的裸 <a> 会被包进 <p>，
+    导致目录里的 #sec-N 锚点全部点不动。这里把锚点信息搬到标题上，渲染成
+    <h2 id="sec-N">…</h2>，锚点即可用。
+    """
+    lines = text.split("\n")
+    out = []
+    pending = None
+    for ln in lines:
+        m = re.match(r'^<a id="([^"]+)"></a>\s*$', ln.strip())
+        if m:
+            pending = m.group(1)
+            continue
+        if pending and re.match(r"^#{1,6} ", ln):
+            level = len(ln) - len(ln.lstrip("#"))
+            title = ln[level:].strip()
+            out.append("<h%d id=\"%s\">%s</h%d>" % (level, pending, title, level))
+            pending = None
+            continue
+        if pending:
+            out.append('<a id="%s"></a>' % pending)
+            pending = None
+        out.append(ln)
+    if pending:
+        out.append('<a id="%s"></a>' % pending)
+    return "\n".join(out)
+
+
 def main():
     text = io.open(SRC, encoding="utf-8").read()
-    body = md.render(text)
+    body = md.render(preprocess(text))
     html = (
         "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n"
         "<meta charset=\"utf-8\">\n"
