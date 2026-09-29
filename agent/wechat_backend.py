@@ -5,10 +5,14 @@
 把"消息进出"抽象成统一接口，切换后端只换一个实现类，
 桥接层 / agent 逻辑完全不动。
 
-已实现后端：
-- MockBackend      : 测试 / 本地调试，不连任何真实微信
-- GeweChatBackend  : gewechat（iPad 协议，Docker 本地 REST API）
-- WeChatFerryBackend: WeChatFerry（Windows + 微信 3.9.x，本地 Hook）
+已实现后端（★ = 默认 / 推荐）：
+- ★ WeComBackend      : 企业微信官方「智能机器人」长连接（官方接口、零封号、
+                        免费、无需公网 IP）—— 默认后端，见 WECHAT_SETUP.md
+- WxAutoBackend      : wxauto（Windows UI 自动化，操作本机已登录微信；仅微信 3.9.x）
+- MockBackend        : 测试 / 本地调试，不连任何真实微信
+- GeweChatBackend    : gewechat（iPad 协议，Docker 本地 REST API；违规有封号风险）
+- WeChatFerryBackend : WeChatFerry（Windows + 微信 3.9.x，本地 Hook；已停维护）
+
 后续要接 padlocal / wechatpadpro，只需再写一个 MessageBackend 子类。
 """
 from abc import ABC, abstractmethod

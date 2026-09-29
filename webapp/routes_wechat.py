@@ -40,9 +40,11 @@ from .state import (
 bp = Blueprint("wechat", __name__)
 
 # ===================== 微信桥接（微信好友式 AI 助手） =====================
-# 通过个人微信/gewechat 把消息接到 agent 内核(run_agent)，复用 /api/chat/agent 同款内核。
-# 安全：白名单(owner_allowlist)锁定谁能指挥；v1 默认拒绝工具执行(纯问答)；限流+去重+长消息切分。
-# 后端可替换：mock(测试) / gewechat(Docker iPad 协议) / wechatferry(Windows 本地 Hook)。
+# 把手机侧消息接到 agent 内核(run_agent)，复用 /api/chat/agent 同款内核。
+# ★ 默认走企业微信官方接口 wecom（智能机器人长连接）——官方合规、零封号、免费、无需公网 IP。
+# 安全：白名单(owner_allowlist)锁定谁能指挥；默认拒绝工具执行(纯问答)；限流+去重+长消息切分。
+# 后端可替换：wecom(★官方,默认) / wxauto(UI 自动化,仅微信3.9.x) / mock(测试)
+#            / gewechat(Docker iPad 协议,有封号风险) / wechatferry(Windows 本地 Hook,已停维护)。
 wechat_bridge = None
 
 
