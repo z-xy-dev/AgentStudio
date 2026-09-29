@@ -1,0 +1,2855 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AgentStudio 项目说明书</title>
+<style>
+:root{--bg:#fff;--fg:#1f2328;--muted:#59636e;--border:#d1d9e0;--accent:#0969da;
+      --code-bg:#f6f8fa;--quote:#d0d7de;--maxw:920px}
+*{box-sizing:border-box}
+body{margin:0;background:#f6f8fa;color:var(--fg);
+  font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+  line-height:1.75;font-size:16px}
+main{max-width:var(--maxw);margin:0 auto;background:var(--bg);
+  padding:48px 56px 80px;box-shadow:0 0 24px rgba(0,0,0,.06)}
+h1,h2,h3,h4{line-height:1.3;font-weight:700;margin:1.6em 0 .6em}
+h1{font-size:2em;border-bottom:2px solid var(--border);padding-bottom:.3em;margin-top:0}
+h2{font-size:1.5em;border-bottom:1px solid var(--border);padding-bottom:.25em;margin-top:2em}
+h3{font-size:1.2em}
+h4{font-size:1.05em;color:#333}
+hr{border:0;border-top:1px solid var(--border);margin:2.5em 0}
+p{margin:.8em 0}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+img{max-width:100%;height:auto;display:block;margin:1em auto;
+  border:1px solid var(--border);border-radius:8px;
+  box-shadow:0 2px 10px rgba(0,0,0,.08)}
+code{background:var(--code-bg);padding:.15em .4em;border-radius:5px;
+  font-size:.88em;font-family:ui-monospace,Consolas,"Courier New",monospace}
+pre{background:var(--code-bg);padding:14px 16px;border-radius:8px;overflow:auto;
+  border:1px solid var(--border)}
+pre code{background:none;padding:0;font-size:.86em}
+blockquote{margin:1em 0;padding:.4em 1em;color:var(--muted);
+  border-left:4px solid var(--quote);background:#fafbfc}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em;table-layout:auto}
+th,td{border:1px solid var(--border);padding:8px 12px;text-align:left;vertical-align:top;
+  word-break:break-word}
+th{background:#f6f8fa;font-weight:600;white-space:nowrap}
+td:first-child{white-space:nowrap}
+tr:nth-child(even){background:#fbfcfd}
+ul,ol{padding-left:1.6em}
+li{margin:.25em 0}
+@media(max-width:700px){main{padding:24px 18px}h1{font-size:1.5em}}
+</style>
+</head>
+<body>
+<main>
+<h1>AgentStudio 项目说明书</h1>
+<blockquote>
+<p>版本：对应 2026-09-29 代码状态
+适用读者：<strong>非技术用户也能读懂</strong>；同时保留足够的技术细节供开发者查证
+编写原则：凡涉及&quot;为什么这样设计&quot;，均标注真实原因（多数来自项目开发中踩过的坑）</p>
+</blockquote>
+<hr />
+<h2>目录</h2>
+<ol>
+<li><a href="#%E4%B8%80%E4%B8%80%E5%88%86%E9%92%9F%E8%AE%A4%E8%AF%86-agentstudio">一分钟认识 AgentStudio</a></li>
+<li><a href="#%E4%BA%8C%E6%9C%AF%E8%AF%AD%E8%A1%A8%E8%AF%BB%E5%89%8D%E5%BF%85%E7%9C%8B">术语表（读前必看）</a></li>
+<li><a href="#%E4%B8%89%E9%A1%B9%E7%9B%AE%E7%9B%AE%E5%BD%95%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D">项目目录功能介绍</a></li>
+<li><a href="#%E5%9B%9B%E5%8A%9F%E8%83%BD%E5%85%A8%E8%B2%8C%E4%B8%8E%E4%BD%BF%E7%94%A8%E6%8C%87%E5%8D%97%E9%85%8D%E6%88%AA%E5%9B%BE"><strong>功能全貌与使用指南（配截图）</strong></a></li>
+<li><a href="#%E4%BA%94%E9%A1%B9%E7%9B%AE%E8%BF%90%E8%A1%8C%E5%8E%9F%E7%90%86%E4%B8%80%E6%AC%A1%E5%AF%B9%E8%AF%9D%E7%9A%84%E5%AE%8C%E6%95%B4%E6%97%85%E7%A8%8B">项目运行原理（一次对话的完整旅程）</a></li>
+<li><a href="#%E5%85%AD%E6%A0%B8%E5%BF%83%E6%9C%BA%E5%88%B6%E8%AF%A6%E8%A7%A3">核心机制详解</a></li>
+<li><a href="#%E4%B8%83%E6%9C%BA%E5%88%B6%E4%B9%8B%E9%97%B4%E7%9A%84%E5%85%B3%E7%B3%BB">机制之间的关系</a></li>
+<li><a href="#%E5%85%AB%E9%81%87%E5%88%B0%E8%BF%87%E4%BB%80%E4%B9%88%E9%97%AE%E9%A2%98%E5%A6%82%E4%BD%95%E8%A7%A3%E5%86%B3">遇到过什么问题、如何解决</a></li>
+<li><a href="#%E4%B9%9D%E5%AE%89%E5%85%A8%E8%AE%BE%E8%AE%A1%E4%B8%93%E9%A2%98">安全设计专题</a></li>
+<li><a href="#%E5%8D%81%E7%9C%81-token-%E4%B8%93%E9%A2%98">省 Token 专题</a></li>
+<li><a href="#%E5%8D%81%E4%B8%80%E6%B5%8B%E8%AF%95%E4%B8%8E%E5%B7%A5%E7%A8%8B%E8%B4%A8%E9%87%8F">测试与工程质量</a></li>
+<li><a href="#%E5%8D%81%E4%BA%8C%E9%85%8D%E7%BD%AE%E4%B8%8E%E6%89%A9%E5%B1%95">配置与扩展</a></li>
+<li><a href="#%E5%8D%81%E4%B8%89%E8%83%BD%E5%8A%9B%E8%BE%B9%E7%95%8C%E6%9C%89%E6%84%8F%E4%B8%8D%E5%81%9A%E7%9A%84%E4%BA%8B">能力边界：有意不做的事</a></li>
+<li><a href="#%E5%8D%81%E5%9B%9B%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98-faq">常见问题 FAQ</a></li>
+</ol>
+<blockquote>
+<p>📷 <strong>想直接看图</strong>：第 4 章有全部功能界面的真实截图与逐项使用说明。</p>
+</blockquote>
+<hr />
+<h2>一、一分钟认识 AgentStudio</h2>
+<p><strong>一句话</strong>：AgentStudio 是一个<strong>装在你电脑上的 AI 编程助手</strong>——类似 Cursor，但数据完全留在本机，模型用自己的 API Key，想用哪个模型就用哪个。</p>
+<p><strong>它像一个什么样的实习生</strong>：</p>
+<p>想象你雇了一个实习生坐在你电脑前。你说&quot;帮我给登录页加个记住密码的功能&quot;，他：</p>
+<ol>
+<li><strong>先了解情况</strong> —— 翻看项目文件，找到登录页在哪、用的是什么框架</li>
+<li><strong>动手前先规划</strong> —— 列出要做哪几件事（复杂任务会先给你一份计划审批）</li>
+<li><strong>真的动手改</strong> —— 直接编辑代码文件，而不是只告诉你&quot;你可以在第 42 行改成这样&quot;</li>
+<li><strong>改完自己验证</strong> —— 跑测试、检查代码有没有语法错误</li>
+<li><strong>记不住就写纪要</strong> —— 对话太长时把前面内容压缩成摘要</li>
+<li><strong>做完交代清楚</strong> —— 告诉你改了什么、哪里可能有问题</li>
+</ol>
+<p><strong>关键差异（与传统聊天式 AI 对比）</strong>：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>普通 AI 聊天</th>
+<th>AgentStudio</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>能做的事</td>
+<td>只能回答，给你代码片段让你自己粘贴</td>
+<td><strong>真的会读写你的文件、跑命令、跑测试</strong></td>
+</tr>
+<tr>
+<td>数据在哪</td>
+<td>上传到云端</td>
+<td><strong>全部留在你本机</strong>，断网也能用（模型调用除外）</td>
+</tr>
+<tr>
+<td>用什么模型</td>
+<td>平台规定</td>
+<td><strong>21 档内置模型任选</strong>，界面上一键切换</td>
+</tr>
+<tr>
+<td>花费</td>
+<td>包月</td>
+<td><strong>按量付费，界面上能实时看到烧了多少钱</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>技术骨架（一句话版）</strong>：</p>
+<blockquote>
+<p>一个本机网页服务（后端 Python/Flask + 前端原生 JavaScript），后端跑一个&quot;代理循环&quot;（agent loop）驱动 AI 不断&quot;思考→调工具→看结果→再思考&quot;，直到任务完成。</p>
+</blockquote>
+<p><strong>规模概览</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>部分</th>
+<th>规模</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>后端 agent 内核</td>
+<td>34 个模块</td>
+</tr>
+<tr>
+<td>后端 HTTP 路由</td>
+<td>21 个模块</td>
+</tr>
+<tr>
+<td>前端模块</td>
+<td>16 个 JavaScript 文件</td>
+</tr>
+<tr>
+<td>测试脚本</td>
+<td>119 个 Python + 18 个 JavaScript</td>
+</tr>
+<tr>
+<td>代码总量</td>
+<td>约 4.3 万行（不含测试）</td>
+</tr>
+<tr>
+<td>访问地址</td>
+<td><code>http://127.0.0.1:8999</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>二、术语表（读前必看）</h2>
+<blockquote>
+<p>这一节解释后文会反复出现的所有术语。<strong>非技术用户可以只看&quot;通俗解释&quot;列</strong>。</p>
+</blockquote>
+<h3>2.1 AI 与模型相关</h3>
+<table>
+<thead>
+<tr>
+<th>术语</th>
+<th>通俗解释</th>
+<th>稍准确的说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Agent（智能体）</strong></td>
+<td>不只是&quot;会聊天&quot;，而是&quot;会自己动手做事&quot;的 AI</td>
+<td>能自主调用工具、观察结果、决定下一步的 AI 程序</td>
+</tr>
+<tr>
+<td><strong>Agent 循环（agent loop）</strong></td>
+<td>AI 的&quot;思考-行动-观察&quot;心跳</td>
+<td>反复执行：调模型 → 拿到工具调用请求 → 执行工具 → 把结果回给模型 → 再调模型，直到模型说&quot;做完了&quot;</td>
+</tr>
+<tr>
+<td><strong>Token（词元）</strong></td>
+<td>AI 计费和&quot;记忆容量&quot;的计量单位</td>
+<td>模型处理文本的最小单位。中文约 1 字 ≈ 1 token，英文约 4 字符 ≈ 1 token</td>
+</tr>
+<tr>
+<td><strong>上下文（Context）</strong></td>
+<td>AI 当前能&quot;看见&quot;的全部内容</td>
+<td>系统提示 + 历史对话 + 工具结果的合集，有长度上限</td>
+</tr>
+<tr>
+<td><strong>上下文窗口（Context Window）</strong></td>
+<td>AI 一次最多能&quot;记住&quot;多少内容</td>
+<td>不同模型容量不同（如 20 万 token），超出必须压缩</td>
+</tr>
+<tr>
+<td><strong>系统提示（System Prompt）</strong></td>
+<td>你给 AI 的&quot;员工手册&quot;</td>
+<td>告诉模型它是谁、有什么工具、遵守什么规则的一段固定文字</td>
+</tr>
+<tr>
+<td><strong>推理模型（Reasoning Model）</strong></td>
+<td>会&quot;先打草稿再回答&quot;的 AI</td>
+<td>如 DeepSeek-reasoner，会产生一段内部思考（<code>reasoning_content</code>）再给正式回答</td>
+</tr>
+<tr>
+<td><strong>思考预算（thinking effort）</strong></td>
+<td>让 AI 想多久</td>
+<td>三档 low/medium/high，映射到各家 API 的具体参数（如 Anthropic 的 <code>budget_tokens</code>）</td>
+</tr>
+<tr>
+<td><strong>多模态（Multimodal）</strong></td>
+<td>能看图片、能生成图片</td>
+<td>本项目支持：看图（视觉模型）、生图（通义万相）、联网搜索</td>
+</tr>
+<tr>
+<td><strong>Provider（提供商）</strong></td>
+<td>AI 模型的服务商</td>
+<td>如 DeepSeek、Anthropic（Claude）、通义千问、智谱、Kimi</td>
+</tr>
+<tr>
+<td><strong>OpenAI 兼容协议</strong></td>
+<td>一种&quot;通用插座&quot;标准</td>
+<td>很多国产模型都提供&quot;OpenAI 兼容&quot;接口，代码可以用同一套方式调用</td>
+</tr>
+<tr>
+<td><strong>Anthropic 原生协议</strong></td>
+<td>Claude 专用插座</td>
+<td>与 OpenAI 协议不同，字段名、消息格式、约束都不同</td>
+</tr>
+<tr>
+<td><strong>降级（Fallback）</strong></td>
+<td>主模型不通就连备用模型</td>
+<td>一个 token 都没产出时才切换，已产出内容绝不切换（避免重复输出）</td>
+</tr>
+<tr>
+<td><strong>限流（Rate Limit / 429）</strong></td>
+<td>请求太频繁被服务商暂时拒绝</td>
+<td>需要等待后重试，界面会提示&quot;已等了几次&quot;</td>
+</tr>
+</tbody>
+</table>
+<h3>2.2 工具与执行相关</h3>
+<table>
+<thead>
+<tr>
+<th>术语</th>
+<th>通俗解释</th>
+<th>稍准确的说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>工具（Tool）</strong></td>
+<td>AI 能调用的&quot;技能&quot;</td>
+<td>如读文件、改文件、跑命令、搜索代码。共 24 个内置</td>
+</tr>
+<tr>
+<td><strong>工具调用（Tool Call）</strong></td>
+<td>AI 说&quot;我要用某个工具做某件事&quot;</td>
+<td>模型输出结构化的工具名 + 参数，由程序执行后把结果还给模型</td>
+</tr>
+<tr>
+<td><strong>Bash / 命令行</strong></td>
+<td>在&quot;黑框框&quot;里敲命令</td>
+<td>Windows 上是 cmd.exe；AI 靠它编译、跑测试、执行脚本</td>
+</tr>
+<tr>
+<td><strong>子 Agent（SubAgent）</strong></td>
+<td>AI 派出去的小助手</td>
+<td>主 AI 把子任务委派出去，小助手在自己的独立环境里干完，带结论回来</td>
+</tr>
+<tr>
+<td><strong>工作流（Workflow）</strong></td>
+<td>预先画好的多步骤流水线</td>
+<td>用户设定步骤 DAG（含条件分支），一键运行；与&quot;临时派活&quot;的子 Agent 不同</td>
+</tr>
+<tr>
+<td><strong>MCP</strong></td>
+<td>一个&quot;外接工具&quot;的标准接口</td>
+<td>Model Context Protocol，可以接入第三方工具服务器（如文件系统、数据库）</td>
+</tr>
+<tr>
+<td><strong>技能（Skill）</strong></td>
+<td>可插拔的专业知识包</td>
+<td>一份 <code>SKILL.md</code> + 脚本，AI 需要时按需加载，不占用平时空间</td>
+</tr>
+<tr>
+<td><strong>钩子（Hook）</strong></td>
+<td>在特定时刻自动执行的检查</td>
+<td>如&quot;动工具前先问我&quot;（pre_tool）、&quot;改完文件后跑一下检查&quot;（post_edit）</td>
+</tr>
+<tr>
+<td><strong>分隔符 / hunk</strong></td>
+<td>改动的最小块</td>
+<td>一段 diff 里可以单独接受或拒绝的一小块修改</td>
+</tr>
+</tbody>
+</table>
+<h3>2.3 上下文管理相关</h3>
+<table>
+<thead>
+<tr>
+<th>术语</th>
+<th>通俗解释</th>
+<th>稍准确的说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>压缩（Compaction）</strong></td>
+<td>对话太长时做&quot;会议纪要&quot;</td>
+<td>把早期对话丢掉、换一段 LLM 生成的摘要，腾出空间</td>
+</tr>
+<tr>
+<td><strong>微压缩（Microcompact）</strong></td>
+<td>压缩的第一道、最省的防线</td>
+<td>把连续重复的工具输出折叠成一行，不需要调模型</td>
+</tr>
+<tr>
+<td><strong>转存（Archive）</strong></td>
+<td>大输出&quot;搬进柜子&quot;而不是&quot;撕掉&quot;</td>
+<td>超长工具输出写到磁盘，上下文只留头尾预览 + 取回路径</td>
+</tr>
+<tr>
+<td><strong>前缀缓存（Prompt Cache）</strong></td>
+<td>每次开会都从同一本手册第一页翻</td>
+<td>把不变的提示放前面，服务商可缓存，命中后费用约为原价 1/10</td>
+</tr>
+<tr>
+<td><strong>活跃文件（Active Files）</strong></td>
+<td>最近读/改过的文件</td>
+<td>压缩时优先保护它们，避免 AI&quot;刚看的文件转眼忘了&quot;</td>
+</tr>
+<tr>
+<td><strong>重读（Reread）</strong></td>
+<td>压缩后把关键文件内容再喂一遍</td>
+<td>摘要负责&quot;叙事&quot;，重读负责&quot;精确事实&quot;</td>
+</tr>
+<tr>
+<td><strong>交接文档（Handoff）</strong></td>
+<td>会话结束时的&quot;工作交接单&quot;</td>
+<td>自动记录&quot;最后在做什么、改过哪些文件&quot;，下次开局注入</td>
+</tr>
+<tr>
+<td><strong>快照（Checkpoint）</strong></td>
+<td>改文件前的&quot;拍照留底&quot;</td>
+<td>整份文件备份，随时可回滚</td>
+</tr>
+<tr>
+<td><strong>暂存区（Staging）</strong></td>
+<td>AI 改动的&quot;待审批区&quot;</td>
+<td>AI 的修改先登记，用户可以逐块接受/拒绝</td>
+</tr>
+</tbody>
+</table>
+<h3>2.4 安全相关</h3>
+<table>
+<thead>
+<tr>
+<th>术语</th>
+<th>通俗解释</th>
+<th>稍准确的说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>敏感文件闸</strong></td>
+<td>保险柜名单</td>
+<td><code>.env</code>、私钥等文件禁止读取内容，换个名字（<code>.env.bak</code>）也能识别</td>
+</tr>
+<tr>
+<td><strong>密钥脱敏</strong></td>
+<td>文件能看，但密码只显示 <code>前6位***后4位</code></td>
+<td>路径不敏感但内容含密钥时，值级打码</td>
+</tr>
+<tr>
+<td><strong>权限模式</strong></td>
+<td>三档：询问 / 自动 / 无人值守</td>
+<td>ask 每步问我、auto 常规操作自己干、unattended 睡觉时全自动</td>
+</tr>
+<tr>
+<td><strong>不可逆操作</strong></td>
+<td>删了找不回来的操作</td>
+<td>删盘、格式化等；即使在无人值守模式下也硬拦</td>
+</tr>
+<tr>
+<td><strong>Churn 熔断</strong></td>
+<td>发现 AI&quot;原地打转&quot;就叫停</td>
+<td>同一件事反复做（含参数微调）5 次提醒、8 次强制换策略</td>
+</tr>
+<tr>
+<td><strong>工具名闸门</strong></td>
+<td>防止 AI&quot;幻觉&quot;出不存在的工具</td>
+<td>对照完整注册表校验，不在表里就不执行</td>
+</tr>
+</tbody>
+</table>
+<h3>2.5 检索相关</h3>
+<table>
+<thead>
+<tr>
+<th>术语</th>
+<th>通俗解释</th>
+<th>稍准确的说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>代码索引</strong></td>
+<td>给代码库做的&quot;带索引的书&quot;</td>
+<td>把源码切块、分词、建倒排表，支持按概念找代码</td>
+</tr>
+<tr>
+<td><strong>倒排索引 / BM25</strong></td>
+<td>关键词搜索的经典算法</td>
+<td>记录&quot;哪个词出现在哪些文件&quot;，用 BM25 公式算相关度</td>
+</tr>
+<tr>
+<td><strong>向量 / Embedding</strong></td>
+<td>把文字变成&quot;语义坐标&quot;</td>
+<td>意思相近的文本坐标也相近，因此能&quot;按意思找&quot;而不只是&quot;按词找&quot;</td>
+</tr>
+<tr>
+<td><strong>语义检索</strong></td>
+<td>按意思搜，不要求字面匹配</td>
+<td>搜&quot;鉴权逻辑&quot;也能找到写着 <code>authenticate()</code> 的代码</td>
+</tr>
+<tr>
+<td><strong>RRF 融合</strong></td>
+<td>合并两种搜索结果的&quot;看名次不看分数&quot;法</td>
+<td>关键词搜索和语义搜索各出一份排名，按名次融合，避免量纲不可比</td>
+</tr>
+<tr>
+<td><strong>仓库骨架（Repo Map）</strong></td>
+<td>项目的&quot;目录地图&quot;</td>
+<td>按重要度列出各文件的类/函数名，让 AI 先看地图再动手</td>
+</tr>
+</tbody>
+</table>
+<h3>2.6 工程相关</h3>
+<table>
+<thead>
+<tr>
+<th>术语</th>
+<th>通俗解释</th>
+<th>稍准确的说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>SSE（服务器推送事件）</strong></td>
+<td>服务器&quot;一条条实时推&quot;消息给浏览器</td>
+<td>与普通请求&quot;一次性返回&quot;不同，适合展示 AI 逐字输出的过程</td>
+</tr>
+<tr>
+<td><strong>Blueprint</strong></td>
+<td>Flask 的&quot;路由分组&quot;机制</td>
+<td>把一个大文件拆成按功能分的多个小文件</td>
+</tr>
+<tr>
+<td><strong>回归测试</strong></td>
+<td>确认&quot;改新功能没弄坏老功能&quot;</td>
+<td>每次改动后跑全部测试，对比失败数有无增加</td>
+</tr>
+<tr>
+<td><strong>E2E（端到端）测试</strong></td>
+<td>从入口到出口完整跑一遍的测试</td>
+<td>不像单元测试只测一小块，而是模拟真实使用全流程</td>
+</tr>
+<tr>
+<td><strong>自愈（Self-healing）</strong></td>
+<td>发现损坏自动重建</td>
+<td>如索引发现&quot;账实不符&quot;就自动全量重建</td>
+</tr>
+<tr>
+<td><strong>原子写</strong></td>
+<td>&quot;要么全写成功，要么完全没写&quot;</td>
+<td>先写临时文件再重命名替换，避免断电产生半截文件</td>
+</tr>
+<tr>
+<td><strong>ADR（架构决策记录）</strong></td>
+<td>项目自己的&quot;会议纪要&quot;</td>
+<td>记录&quot;决定了什么、为什么、考虑过哪些替代方案、有什么代价&quot;</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>三、项目目录功能介绍</h2>
+<blockquote>
+<p>顶层目录一览，按&quot;用户会不会直接接触&quot;排序。</p>
+</blockquote>
+<h3>3.1 用户会直接接触的</h3>
+<table>
+<thead>
+<tr>
+<th>目录 / 文件</th>
+<th>作用</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>index.html</code></td>
+<td><strong>网页界面入口</strong></td>
+<td>打开 <code>127.0.0.1:8999</code> 看到的就是它</td>
+</tr>
+<tr>
+<td><code>config.json</code></td>
+<td><strong>你的配置</strong>（含 API Key）</td>
+<td>模型、密钥、权限模式、成本上限都在这里。<strong>不纳入版本管理</strong>（已排除），防止密钥泄漏</td>
+</tr>
+<tr>
+<td><code>config.example.json</code></td>
+<td>配置模板</td>
+<td>首次使用时照它填 <code>config.json</code></td>
+</tr>
+<tr>
+<td><code>data/</code></td>
+<td><strong>你的数据</strong></td>
+<td>会话记录、用量台账、运行轨迹、压缩归档</td>
+</tr>
+<tr>
+<td><code>.agentstudio/</code></td>
+<td><strong>项目级数据</strong>（跟项目走）</td>
+<td>快照、暂存、记忆、决策、技能、工作流、索引</td>
+</tr>
+<tr>
+<td><code>start.bat</code></td>
+<td>Windows 一键启动</td>
+<td>双击即可起服务</td>
+</tr>
+<tr>
+<td><code>README.md</code></td>
+<td>项目说明</td>
+<td>面向使用者的简版说明</td>
+</tr>
+<tr>
+<td><code>CHANGELOG.md</code></td>
+<td>更新日志</td>
+<td>每次改动做了什么、修了哪个 bug</td>
+</tr>
+<tr>
+<td><code>WECHAT_SETUP.md</code></td>
+<td>微信接入教程</td>
+<td>想用手机远程指挥 AI 时看这份</td>
+</tr>
+</tbody>
+</table>
+<h3>3.2 <code>data/</code> —— 你的数据（详细）</h3>
+<table>
+<thead>
+<tr>
+<th>子目录/文件</th>
+<th>存什么</th>
+<th>为什么重要</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>data/conversations/</code></td>
+<td><strong>全部对话记录</strong>（每个会话一个 JSON）</td>
+<td>唯一零冗余的核心数据，启动时会自动打包备份</td>
+</tr>
+<tr>
+<td><code>data/runs/</code></td>
+<td>主任务与子任务的<strong>运行断点</strong></td>
+<td>崩溃后能知道&quot;上次做到哪了&quot;</td>
+</tr>
+<tr>
+<td><code>data/traces/</code></td>
+<td>每次运行的<strong>完整轨迹</strong>（每次模型调用花了多少、每次工具调用）</td>
+<td>用于成本统计和&quot;哪步失败了&quot;的回溯</td>
+</tr>
+<tr>
+<td><code>data/usage.json</code></td>
+<td><strong>累计用量台账</strong>（按模型记账）</td>
+<td>界面上&quot;共花了多少钱&quot;的来源</td>
+</tr>
+<tr>
+<td><code>data/compaction_archive/</code></td>
+<td>压缩前的<strong>完整原文归档</strong></td>
+<td>压缩不可逆，归档保证&quot;还能查回来&quot;</td>
+</tr>
+<tr>
+<td><code>.trash/</code></td>
+<td>删除会话的<strong>回收站</strong></td>
+<td>删除是&quot;移进回收站&quot;，不是真删</td>
+</tr>
+</tbody>
+</table>
+<h3>3.3 <code>.agentstudio/</code> —— 项目级数据（详细）</h3>
+<blockquote>
+<p>注意：这个目录<strong>跟着项目走</strong>。同一个 AI 服务辅助不同的项目时，每个项目有自己的 <code>.agentstudio/</code>。</p>
+</blockquote>
+<table>
+<thead>
+<tr>
+<th>子目录/文件</th>
+<th>存什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>.agentstudio/memory.md</code> / <code>.json</code></td>
+<td><strong>项目记忆</strong>：技术栈、项目约定、错误经验、用户偏好</td>
+</tr>
+<tr>
+<td><code>.agentstudio/decisions.json</code></td>
+<td><strong>决策台账（ADR）</strong>：决定了什么、为什么</td>
+</tr>
+<tr>
+<td><code>.agentstudio/agents/*.md</code></td>
+<td><strong>自定义子 Agent 角色</strong>（覆盖内置角色）</td>
+</tr>
+<tr>
+<td><code>.agentstudio/skills/</code></td>
+<td><strong>项目级技能</strong></td>
+</tr>
+<tr>
+<td><code>.agentstudio/rules/*.md</code></td>
+<td><strong>项目规则</strong>（会注入系统提示）</td>
+</tr>
+<tr>
+<td><code>.agentstudio/workflows.json</code></td>
+<td><strong>工作流定义</strong></td>
+</tr>
+<tr>
+<td><code>.agentstudio/checkpoints/</code></td>
+<td><strong>文件快照</strong>（改文件前拍照）</td>
+</tr>
+<tr>
+<td><code>.agentstudio/staging/</code></td>
+<td><strong>暂存区</strong>（AI 改动待审批）</td>
+</tr>
+<tr>
+<td><code>.agentstudio/handoff.md</code></td>
+<td><strong>会话交接文档</strong></td>
+</tr>
+<tr>
+<td><code>.agentstudio/index/</code></td>
+<td><strong>代码索引</strong>（自产数据，已被排除在索引之外）</td>
+</tr>
+<tr>
+<td><code>.agentstudio/mcp_servers.json</code></td>
+<td>MCP 外接工具服务器配置</td>
+</tr>
+</tbody>
+</table>
+<h3>3.4 代码目录（开发者关注）</h3>
+<table>
+<thead>
+<tr>
+<th>目录</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>agent/</code></td>
+<td><strong>AI 内核</strong>：主循环、模型接入、上下文、压缩、索引、安全闸等 34 个模块</td>
+</tr>
+<tr>
+<td><code>agent/tools/</code></td>
+<td><strong>工具包</strong>：11 个文件定义 24 个工具与执行层安全</td>
+</tr>
+<tr>
+<td><code>webapp/</code></td>
+<td><strong>HTTP 路由层</strong>：21 个按功能域拆分的路由模块</td>
+</tr>
+<tr>
+<td><code>static/</code></td>
+<td><strong>前端</strong>：16 个 JavaScript 模块 + CSS</td>
+</tr>
+<tr>
+<td><code>tests/</code></td>
+<td><strong>测试</strong>：119 个 Python 测试 + 18 个 JavaScript 测试</td>
+</tr>
+<tr>
+<td><code>builtin_skills/</code></td>
+<td><strong>内置技能</strong>：磁盘体检、端口排查、余额查询</td>
+</tr>
+<tr>
+<td><code>scripts/</code></td>
+<td><strong>运维脚本</strong>：冒烟测试、规模探针、缓存测量</td>
+</tr>
+<tr>
+<td><code>docs/</code></td>
+<td><strong>文档</strong>：环境变量参考等</td>
+</tr>
+<tr>
+<td><code>tool_outputs_archive/</code></td>
+<td><strong>工具输出转存区</strong>（超大输出搬到这里，AI 可检索取回）</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p><strong>一个细节</strong>：<code>tool_outputs_archive/</code> 放在项目根目录而不是 <code>.agentstudio/</code> 下面，这是被测试&quot;逼&quot;出来的——<code>.agentstudio/</code> 整体被 <code>.gitignore</code> 排除，AI 的检索工具会跳过被忽略的目录，导致&quot;给了归档路径却永远搜不到&quot;。详见第八章。</p>
+</blockquote>
+<hr />
+<h2>四、功能全貌与使用指南（配截图）</h2>
+<blockquote>
+<p>这一章回答：<strong>这个软件到底能干什么？每个按钮点下去会看到什么？</strong> 全部配真实界面截图。
+截图均取自本机运行实例（<code>127.0.0.1:8999</code>），界面主题为浅色。</p>
+</blockquote>
+<h3>4.1 界面总布局</h3>
+<p><img src="images/01_main.png" alt="主界面" /></p>
+<p>打开 <code>http://127.0.0.1:8999</code> 后看到的就是上面这一屏。分成四个区域：</p>
+<table>
+<thead>
+<tr>
+<th>区域</th>
+<th>位置</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>左侧栏</strong></td>
+<td>最左</td>
+<td>「+ 新建对话」、对话历史列表、底部「项目目录 / 设置 / 用量 / 会话 / 退出」入口</td>
+</tr>
+<tr>
+<td><strong>中间主区</strong></td>
+<td>中</td>
+<td>对话内容（欢迎页 → 聊天记录）。底部是输入框和发送按钮</td>
+</tr>
+<tr>
+<td><strong>右侧面板</strong></td>
+<td>右</td>
+<td>8 个标签页：💻 终端 / ⏱ 时间线 / 📁 文件 / 🌐 预览 / ⚡ 任务 / 📡 端口 / 🔀 Git / 🔧 工具</td>
+</tr>
+<tr>
+<td><strong>顶部栏</strong></td>
+<td>最上</td>
+<td>左：切换按钮；中：余额徽标 + 会话管理 🗂 + 运行轨迹 🛰 + 导出 📤；右：项目名 + 任务徽标 + 模型选择器 + 余额 + 主题切换 🌗</td>
+</tr>
+</tbody>
+</table>
+<p><strong>欢迎页上的快捷入口</strong>（首次打开时中间会显示）：</p>
+<ul>
+<li>第一行大按钮：<strong>直接对话开始</strong>、<strong><code>/fix</code> 修复错误</strong>、<strong><code>/explain</code> 解释代码</strong>、<strong>@codebase 搜索</strong>、<strong>Git 状态</strong>、<strong>快捷键</strong></li>
+<li>第二行小按钮（&quot;这些你可能还没发现&quot;）：<strong>手机远程控制</strong>、<strong>运行轨迹</strong>、<strong>用量与成本</strong>、<strong>后台任务</strong>、<strong>网页浏览</strong>、<strong>规则 / 技能</strong>、<strong>MCP 工具</strong>、<strong>分支对话</strong></li>
+</ul>
+<blockquote>
+<p>💡 <strong>提示</strong>：底部输入框自带提醒——<code>输入消息… Enter 发送，Shift+Enter 换行 | Tab 采纳补全建议，Esc 取消 | / 斜杠命令 @ 引用</code>
+也就是说：<strong>回车发送</strong>、<strong>Shift+回车换行</strong>、<strong>打 <code>/</code> 唤出斜杠命令</strong>、<strong>打 <code>@</code> 引用文件</strong>。</p>
+</blockquote>
+<p><strong>第一步：先选项目目录</strong>。点左下角 <strong>📁 项目目录</strong>（或欢迎页的目录入口）会弹出选择框：</p>
+<p><img src="images/27_dir.png" alt="选择目录" /></p>
+<p>填或粘贴项目路径（如 <code>C:\Users\ZXY\Desktop\my-project</code>），确定后 AI 就&quot;进入&quot;这个项目工作——文件树、索引、检索都以它为根。</p>
+<blockquote>
+<p>⚠️ <strong>换项目 = 换工作目录</strong>。AI 只能在你选定的目录和&quot;白名单&quot;目录里读写（写操作默认还需你批准）。</p>
+</blockquote>
+<hr />
+<h3>4.2 对话与模型（核心功能）</h3>
+<h4>4.2.1 模型切换（顶部下拉）</h4>
+<p>顶部中间偏右的下拉框显示当前主模型（截图中是 <code>DeepSeek V4.1-Flash</code>）。点开可选全部内置模型，旁边实时显示单价倍率（如 <code>×1.00 / ¥1.50/¥4.50</code>）。</p>
+<blockquote>
+<p>⚠️ <strong>注意</strong>：项目有一条铁律——<strong>切换模型只改&quot;用哪个&quot;，绝不自动降级</strong>。你的模型不可用时程序会明确提示，而不是偷偷换一个便宜的。</p>
+</blockquote>
+<h4>4.2.2 模型总台（🗂 旁边，也能从&quot;用量&quot;进入）</h4>
+<p><img src="images/11_model_dash.png" alt="模型总台" /></p>
+<p><strong>模型总台</strong>是一张&quot;全部模型的对比表&quot;：</p>
+<ul>
+<li>顶部有搜索框 + 9 个筛选标签：<strong>全部 / 免费 / 便宜档 / 旗舰档 / 速度快 / 编码强 / Agent 强 / 长上下文 / 需代理 / 仅单轮</strong></li>
+<li>每张卡片显示：<strong>模型名</strong>、配置状态（● 已配置 / ○ 未配置）、<strong>单价</strong>（如 <code>¥1.50 / ¥4.50 每百万 token</code>）、<strong>综合倍率</strong>、能力标签、以及一段<strong>真实备注</strong>（例如某模型&quot;不支持视觉&quot;、&quot;必须走代理&quot;等）</li>
+<li>右上角显示总数（截图中为 <strong>21 个模型</strong>）</li>
+<li>点击卡片可设为当前主模型或查看详情</li>
+</ul>
+<p><strong>怎么用</strong>：想换模型但不知道选哪个时，先按标签筛（比如点&quot;编码强&quot;），再比倍率挑便宜的。</p>
+<h4>4.2.3 会话管理（🗂）</h4>
+<p><img src="images/12_conv_manage.png" alt="会话管理" /></p>
+<p>点顶部 🗂 图标打开。功能：</p>
+<ul>
+<li><strong>搜索</strong>：按标题或内容筛选历史对话</li>
+<li><strong>勾选</strong>：每条对话左侧有复选框，可多选</li>
+<li><strong>清空当前</strong> / <strong>清空全部</strong>：批量删除（带确认）</li>
+<li>列表显示对话标题 + 最后更新时间（如 <code>09/27 18:25</code>）</li>
+</ul>
+<blockquote>
+<p>💡 对话记录保存在 <code>data/conversations/</code>，删了就真没了，删前想清楚。</p>
+</blockquote>
+<h4>4.2.4 上下文压缩（省钱的自动机制 + 手动入口）</h4>
+<p><img src="images/26_compact.png" alt="压缩上下文" /></p>
+<p>当对话很长、快到模型上下文上限时，程序会自动把旧内容&quot;压缩成摘要&quot;。也可以<strong>手动触发</strong>（左下角&quot;压缩&quot;按钮）：</p>
+<ul>
+<li><strong>正在统计…</strong>：显示当前上下文占用了多少</li>
+<li><strong>必须重点保留的内容（可留空）</strong>：你可以指定&quot;接口签名、测试命令与原始原文、已改动的文件清单&quot;等一定要留住的东西</li>
+<li><strong>保留最后 N 条消息不压缩</strong>：默认 12</li>
+<li>底部有明确说明（原文照录）：&quot;较早的对话会被换成一段摘要。<strong>摘要里留的是 AI 认为'已记得'的，没写的它就不记得了</strong>——所以重要状态请及时改落文件，或给压缩指令里加原文。已压缩的完整原文会自动归档到项目目录下，之后可以查看。&quot;</li>
+</ul>
+<blockquote>
+<p>💡 <strong>一句话理解</strong>：压缩 = 把旧聊天记录整理成会议纪要。纪要没记到的细节就丢了，所以&quot;重要的事要写下来（写进文件）&quot;。</p>
+</blockquote>
+<hr />
+<h3>4.3 右侧面板的 8 个标签页</h3>
+<p>右侧竖排 8 个标签（按实际顺序）：<strong>💻 终端 / ⏱ 时间线 / 📁 文件 / 🌐 预览 / ⚡ 任务 / 📡 端口 / 🔀 Git / 🔧 工具</strong>。</p>
+<blockquote>
+<p>💡 前 7 个在下面 4.3.1~4.3.7 讲；<strong>🔧 工具</strong>页是 MCP/工作流/技能/白名单/规则的集合，单独放在 4.4 讲。</p>
+</blockquote>
+<h4>4.3.1 终端</h4>
+<p><img src="images/30_tab_terminal.png" alt="终端" /></p>
+<p><strong>这是真正能用的命令行</strong>（截图里真实执行了 <code>git log --oneline -5</code> 并输出结果）。</p>
+<ul>
+<li>底部输入命令，回车执行</li>
+<li>顶部有 <strong>↻ 修复</strong> 按钮：<strong>AI 分析终端报错并自动修复</strong></li>
+<li>有 <strong>清空</strong> 按钮</li>
+<li>命令输出实时回显（绿色正常、红色报错）</li>
+</ul>
+<blockquote>
+<p>⚠️ 终端执行的命令同样过安全闸（见第九章）。危险命令（格式化、删盘等）会被拦下或需要你确认。</p>
+</blockquote>
+<h4>4.3.2 时间线</h4>
+<p><img src="images/35_tab_timeline.png" alt="时间线" /></p>
+<p>显示 <strong>AI 执行步骤的记录</strong>（每步做了什么）。空态提示&quot;暂无操作记录&quot;。适合回看&quot;刚才那一轮 AI 到底干了什么&quot;。</p>
+<h4>4.3.3 文件（文件树 + 编辑器）</h4>
+<p><img src="images/31_tab_files.png" alt="文件树" /></p>
+<p>三个子标签：<strong>编辑 / 变更 / 快捷</strong>。</p>
+<ul>
+<li><strong>编辑</strong>：完整的项目目录树，点击文件即可在编辑器里打开（底部会出现文件标签页，带 &quot;AI 改这里 / 保存&quot; 按钮）</li>
+<li><strong>变更</strong>：只看被改动过的文件</li>
+<li><strong>快捷</strong>：常用文件收藏</li>
+<li>顶部有 <strong>↻ 刷新</strong></li>
+</ul>
+<blockquote>
+<p>💡 文件树上能看到 <code>.gitignore</code>、<code>README.md</code>、<code>pom.xml</code> 等真实文件——这就是 AI 工作时&quot;看到&quot;的同一棵文件树。</p>
+</blockquote>
+<h4>4.3.4 Git 工作台</h4>
+<p><img src="images/32_tab_git.png" alt="Git 工作台" /></p>
+<p><strong>版本控制一站式面板</strong>（截图是真实仓库状态）。从上到下分三段：</p>
+<ol>
+<li><strong>分支</strong> 显示当前分支（截图 <code>master</code>）</li>
+<li><strong>工作区（改动尚未暂存）</strong>：列出被改动/新增/删除的文件（截图中有 3 个），每个文件右侧有 <strong>暂存</strong> 按钮</li>
+<li><strong>暂存区（下次提交的内容）</strong>：填 <strong>提交信息（commit message）</strong>，旁边有 <strong>✨ 生成</strong> 按钮（<strong>AI 生成 commit 信息</strong>）、<strong>提交</strong> 按钮</li>
+<li><strong>提交历史</strong>：显示最近提交记录（sha + 提交信息 + 日期，截图中有 6 条）</li>
+</ol>
+<p>面板顶部还有一段内置使用说明（原文照录）：</p>
+<blockquote>
+<p><strong>怎么用 Git 工作台</strong>
+① <strong>日常三步</strong>：改完文件先看「暂存」→ 填提交信息 → 点「提交」。改动和提交历史随时刷新可见
+② <strong>推到远程</strong>：点提交后，第一次会自动带 <code>-u</code> 建立跟踪；再点就只是 <code>git push</code>。需要 SSH 或 token？
+运行 <code>git remote set-url origin git@github.com:用户名/仓库.git</code>
+③ <strong>自由命令</strong>：底部输入框随你运行 git 命令（<code>log -remote -v / diff --</code>）。危险命令（<code>force/hard/clean</code>）<strong>会先弹确认</strong></p>
+</blockquote>
+<p>对应的按钮：<strong>↻ 刷新</strong> / <strong>拉取</strong> / <strong>推送</strong> / <strong>AI 生成</strong>（commit 信息）。</p>
+<blockquote>
+<p>💡 <strong>这是最值得先学会的面板</strong>：AI 改完代码后，来这里&quot;暂存 → 生成提交信息 → 提交 → 推送&quot;是一条龙完成的。</p>
+</blockquote>
+<h4>4.3.5 预览（网页预览）</h4>
+<p><img src="images/33_tab_preview.png" alt="网页预览" /></p>
+<p>内置浏览器：输入本地服务地址（如 <code>http://localhost:3000</code>）后回车，<strong>启动 dev server 即可实时查看页面效果</strong>。</p>
+<ul>
+<li>顶部地址栏 + <strong>打开</strong>/<strong>刷新</strong> 按钮</li>
+<li>支持 <strong>全屏</strong></li>
+<li>外链按钮可在系统浏览器打开</li>
+</ul>
+<blockquote>
+<p>💡 做前端时特别有用：让 AI 改样式，这边立刻刷新看效果。</p>
+</blockquote>
+<h4>4.3.6 任务（后台任务 + 定时任务）</h4>
+<p><img src="images/34_tab_tasks.png" alt="后台任务" /></p>
+<p>分两块：</p>
+<ul>
+<li><strong>后台任务</strong>：AI 在后台跑的命令（空态：&quot;AI 在后台跑命令与子任务时会出现在这里&quot;）。可刷新、可清理。</li>
+<li><strong>定时任务</strong>：定期自动执行的任务（空态：&quot;点 + 新建：可让 AI 跑提示词，或执行一条本地命令&quot;）。</li>
+</ul>
+<h4>4.3.7 端口（端口监听）</h4>
+<p><img src="images/37_tab_ports.png" alt="端口占用" /></p>
+<p><strong>列出本机所有被占用的端口</strong>（截图是真实数据）：</p>
+<ul>
+<li>每行显示：<strong>端口号</strong>、协议（TCP）、<strong>占用来源</strong>（如 <code>svchost.exe</code>、<code>mysqld.exe</code>、<code>com.docker.backend.exe</code>）、内存占用</li>
+<li>右侧红色 <strong>结束并释放</strong> 按钮：一键杀掉占用该端口的进程</li>
+<li>顶部可切换&quot;全部 / 仅端口进程名&quot;视图 + 刷新</li>
+</ul>
+<blockquote>
+<p>⚠️ <strong>结束并释放</strong>会真的杀进程，杀之前看清楚是哪个进程——别把系统服务或你的数据库杀了。</p>
+</blockquote>
+<blockquote>
+<p>💡 这个面板解决一个高频痛点：<strong>&quot;8999/8080 被占用了怎么办&quot;</strong>。</p>
+</blockquote>
+<hr />
+<h3>4.4 🔧 工具页的 5 个子页（MCP / 工作流 / 技能 / 白名单 / 规则）</h3>
+<p><img src="images/36_tab_tools.png" alt="工具面板" /></p>
+<p>右侧面板切到 <strong>🔧 工具</strong> 页后，顶部会出现 <strong>MCP / 工作流 / 技能 / 白名单 / 规则</strong> 五个子标签。截图中展示的是 <strong>MCP</strong> 页，旁边还带一段内置教学：</p>
+<blockquote>
+<p><strong>怎么用 MCP</strong>
+① 点「+ 添加服务器」：本地工具填启动命令 + 参数（参数每行一个，路径写完整）；远程服务器填 HTTP/SSE 填地址
+② 保存后看状态：<strong>已连接</strong> → 点「工具列表」确认工具挂上了；<strong>未连接</strong> → 命令或参数填错了，改完点「刷新」
+③ 回到对话直接跟它说：AI 会自动调用。例：<strong>帮三数 a20，帮我看看 D 盘哪个文件夹最大</strong></p>
+</blockquote>
+<p>这五个子页分别是什么：</p>
+<table>
+<thead>
+<tr>
+<th>子页</th>
+<th>作用</th>
+<th>对应截图</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>MCP</strong></td>
+<td>接入外部工具服务器（本地进程 / 远程 HTTP）</td>
+<td>见下方 4.4.1</td>
+</tr>
+<tr>
+<td><strong>工作流</strong></td>
+<td>预先画好的多步流水线（拖拽节点、连线=依赖）</td>
+<td>见下方 4.4.2</td>
+</tr>
+<tr>
+<td><strong>技能</strong></td>
+<td>把一段&quot;专门指令&quot;打包成可复用技能</td>
+<td>见下方 4.4.3</td>
+</tr>
+<tr>
+<td><strong>白名单</strong></td>
+<td>允许 AI 自由读写的目录（之外要你批准）</td>
+<td>见下方 4.4.4</td>
+</tr>
+<tr>
+<td><strong>规则</strong></td>
+<td>项目规约，AI 对话时自动参考</td>
+<td>见下方 4.4.5</td>
+</tr>
+</tbody>
+</table>
+<h4>4.4.1 MCP 工具接入</h4>
+<p><img src="images/14_mcp.png" alt="MCP 添加服务器" /></p>
+<p>字段：<strong>服务器名称</strong>（如 filesystem、github）、<strong>连接方式</strong>（本地进程 stdio / 远程）、<strong>启动命令</strong>（npx、uvx、python.exe）、<strong>参数（每行一个）</strong>。</p>
+<p>内置示例提示很实用：</p>
+<blockquote>
+<p><strong>Node 工具</strong>：<code>npx</code> + 参数 <code>-y</code> / <code>@modelcontextprotocol/server-filesystem</code> / 可访问本地目录路径
+<strong>Python 工具</strong>：命令填 <code>python.exe</code> 完整路径，参数只填一行脚本路径，如 <code>C:\tools\my_server.py</code></p>
+</blockquote>
+<h4>4.4.2 工作流编辑器</h4>
+<p><img src="images/24_wf.png" alt="工作流编辑器" />
+<img src="images/29_wfrun.png" alt="运行工作流" /></p>
+<p><strong>工作流编辑器</strong>：填名称、描述，在画布上<strong>拖拽节点</strong>布局，<strong>连线 = 依赖</strong>。</p>
+<p>提示（原文）：&quot;步骤间数据可用 <code>{input}</code>（运行变量）、<code>{步骤 id.output}</code>（上游输出）&quot;。</p>
+<p><strong>运行工作流</strong>：填运行变量（每行一条，格式 <code>key: value</code>，如 <code>input: 给 utils.js 补单元测试</code>），点 ▶ 运行。</p>
+<blockquote>
+<p>💡 适用场景：把&quot;固定的多步操作&quot;固化下来，以后一键跑，不用每次重复描述。</p>
+</blockquote>
+<h4>4.4.3 技能（把指令打包）</h4>
+<p><img src="images/20_skill.png" alt="创建技能" /></p>
+<p>填 <strong>技能 ID</strong>（英文，用 <code>-</code> 连接，如 <code>code-review</code>）、<strong>技能名称</strong>、<strong>触发关键词</strong>（逗号分隔）、<strong>技能描述</strong>、<strong>技能内容</strong>（详细的 Prompt 指令，告诉 AI 怎么用这个技能）。</p>
+<blockquote>
+<p>💡 技能 = &quot;可复用的专家指令&quot;。比如把&quot;按公司代码规范审查&quot;打包成技能，以后一句话就能唤起。</p>
+</blockquote>
+<h4>4.4.4 白名单（放行目录）</h4>
+<p><img src="images/25_whitelist.png" alt="添加白名单目录" /></p>
+<p>填 <strong>目录路径</strong>（如 <code>C:\Users\Name\Desktop</code>），添加后 <strong>AI 可以读写该目录下的所有文件</strong>（不用每次征求同意）。</p>
+<blockquote>
+<p>⚠️ 白名单是&quot;信任授权&quot;，范围别乱给。默认模式下 AI 只能读文件，<strong>写文件一律要你批准</strong>。</p>
+</blockquote>
+<h4>4.4.5 规则</h4>
+<p><img src="images/18_rule.png" alt="新建规则" /></p>
+<p>填 <strong>规则文件名</strong>（如 <code>python-style</code>、<code>react-guide</code>）+ <strong>规则内容（Markdown）</strong>。</p>
+<p>提示（原文）：&quot;编写项目规则，<strong>AI 会在对话中自动参考这些规则</strong>&quot;。</p>
+<blockquote>
+<p>💡 例：写一条&quot;所有新函数必须有类型注解&quot;，此后 AI 写代码就会遵守。</p>
+</blockquote>
+<hr />
+<h3>4.5 顶部工具栏的模态面板</h3>
+<h4>4.5.1 设置</h4>
+<p><img src="images/10_settings.png" alt="设置" /></p>
+<p>设置面板分四块：</p>
+<table>
+<thead>
+<tr>
+<th>块</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>主模型（聊天 / 写代码）</strong></td>
+<td>选择驱动主对话的模型；下方标明&quot;<strong>消耗成本的基准模型（倍率记作 ×1.00）</strong>&quot;</td>
+</tr>
+<tr>
+<td><strong>视觉模型（图片理解）</strong></td>
+<td>API Key、Base URL、模型名（默认 <code>https://dashscope.aliyuncs.com/compatible-mode/v1</code> + <code>qwen3-vl-plus</code>）</td>
+</tr>
+<tr>
+<td><strong>图片生成（通义万相）</strong></td>
+<td>API Key、模型（<code>wanx2.1-t2i-turbo</code>）</td>
+</tr>
+<tr>
+<td><strong>联网搜索（可选）</strong></td>
+<td>后端（自动 / Tavily / 兔兔；&quot;填了 key 用 Tavily，否则兔兔走 Bing&quot;）、API Key</td>
+</tr>
+</tbody>
+</table>
+<p>底部 <strong>保存</strong>。还有一个 <strong>API Key</strong> 区域的提示：&quot;兔兔 key 后面可留空&quot;。</p>
+<h4>4.5.2 用量 &amp; 余额</h4>
+<p><img src="images/23_usage.png" alt="用量与余额" /></p>
+<p><strong>这个面板最实用</strong>——一屏看清所有模型的账户余额和消耗：</p>
+<ul>
+<li>每行一个模型/服务：<strong>联网搜索</strong>（剩 980 次）、<strong>DeepSeek</strong>（¥40.69）、<strong>Kimi</strong>（$27.76）等</li>
+<li>每行显示：<strong>会话数</strong>、<strong>累计 token</strong>（如 <code>588252.4k</code>）、<strong>预估花费</strong>（如 <code>预估花费 ¥631.29</code>）</li>
+<li>按钮：<strong>控制台</strong>（去充值）、<strong>索引管理</strong>、<strong>刷新</strong></li>
+<li>底部显示&quot;最后更新 16:49:02&quot;，并每 30 秒自动刷新</li>
+</ul>
+<blockquote>
+<p>💡 顶部左上角的余额徽标（如 <code>¥40.69</code>）就是从这里来的。想省钱就先看这个面板。</p>
+</blockquote>
+<h4>4.5.3 代码索引管理</h4>
+<p><img src="images/13_idx.png" alt="代码索引管理" /></p>
+<p>列出<strong>所有已建索引的仓库</strong>（截图中有 2 个：interview-assistant、shopping-system）：</p>
+<ul>
+<li>每个仓库显示：<strong>路径</strong>、<strong>文件数</strong>（<code>文件 200 · chunked 200 · 向量 0</code>）、<strong>大小</strong>（3.5 MB）、<strong>构建时间</strong></li>
+<li>每个仓库有 <strong>删索引</strong> 按钮</li>
+<li>底部显示总数（&quot;共 2 个仓库 · 1647:53&quot;）+ <strong>刷新</strong></li>
+</ul>
+<blockquote>
+<p>💡 索引是 <code>@codebase</code> 搜索的底座。索引越新，AI 找代码越准。删索引后下次检索会重建。</p>
+</blockquote>
+<h4>4.5.4 运行轨迹（🛰）</h4>
+<p><img src="images/22_trace.png" alt="运行轨迹" /></p>
+<p><strong>DSH Trace（每次运行都可追溯）</strong>。左侧是&quot;运行记录&quot;列表，右侧显示选中那次的详情——<strong>每一次运行的模型/工具调用与成本</strong>。</p>
+<ul>
+<li><strong>刷新</strong> 按钮</li>
+<li>空态&quot;暂无运行记录 / 选择左侧一次运行查看轨迹&quot;</li>
+</ul>
+<blockquote>
+<p>💡 想知道&quot;刚才那轮 AI 花了多少钱、调了哪些工具&quot;，来这里看。</p>
+</blockquote>
+<h4>4.5.5 权限申请弹窗</h4>
+<p><img src="images/16_perm.png" alt="权限申请" /></p>
+<p>当 AI 要做&quot;需要授权&quot;的操作时，会弹这个框：</p>
+<ul>
+<li>标题：<strong>需要授权：</strong> + 具体操作描述</li>
+<li>勾选项：<strong>总是允许此文件（本次会话）</strong> / <strong>本次会话所有写操作自动允许</strong> / <strong>本次会话所有命令自动允许</strong></li>
+<li>按钮：<strong>拒绝</strong> / <strong>允许</strong></li>
+</ul>
+<blockquote>
+<p>⚠️ 后两个勾选项等于&quot;本次会话内放权&quot;，方便但风险高，想清楚再勾。详见第九章权限模式。</p>
+</blockquote>
+<h4>4.5.6 实施计划审批</h4>
+<p><img src="images/17_plan.png" alt="计划审批" /></p>
+<p>复杂任务开始前，AI 会先给一份<strong>计划</strong>，你审批后才动手：</p>
+<ul>
+<li><strong>拒绝并调整</strong>：打回去让它改计划</li>
+<li><strong>批准并执行</strong>：同意，开始干活</li>
+</ul>
+<blockquote>
+<p>💡 这是&quot;先看方案再动手&quot;的保险，避免 AI 一上来就乱改。</p>
+</blockquote>
+<h4>4.5.7 新建定时任务</h4>
+<p><img src="images/19_sched.png" alt="新建定时任务" /></p>
+<p>字段：</p>
+<ul>
+<li><strong>任务名称</strong>（如&quot;每天早报、每小时跑测试&quot;）</li>
+<li><strong>任务类型</strong>：AI 任务（让 AI 跑一段提示词）</li>
+<li><strong>提示词</strong>（会发给 AI，消耗 token）</li>
+<li><strong>执行计划</strong>（如&quot;每隔 N 分钟&quot;）、<strong>间隔（分钟，最小 1）</strong></li>
+<li><strong>AI 模型</strong>（仅 AI 任务）</li>
+<li>勾选 <strong>启用</strong>（取消勾选则只保存不执行）</li>
+</ul>
+<h4>4.5.8 新建斜杠命令</h4>
+<p><img src="images/21_slash.png" alt="新建斜杠命令" /></p>
+<p>把常用提示词做成 <code>/xxx</code> 快捷命令：</p>
+<ul>
+<li><strong>命令名（以 / 开头）</strong>（如 <code>/review</code>、<code>/test</code>）</li>
+<li><strong>描述（可选）</strong></li>
+<li><strong>提示内容</strong>（触发命令后发送给 AI 的提示词）</li>
+</ul>
+<blockquote>
+<p>💡 例：<code>/test</code> → &quot;为当前改动补单元测试并运行&quot;。以后输入 <code>/test</code> 一键触发。</p>
+</blockquote>
+<h4>4.5.9 添加记忆</h4>
+<p><img src="images/15_memory.png" alt="添加记忆" /></p>
+<ul>
+<li><strong>分类</strong>（如&quot;项目事实&quot;）</li>
+<li><strong>记忆内容</strong>（&quot;记录想让 AI 记住的内容…&quot;）</li>
+</ul>
+<blockquote>
+<p>💡 记忆会<strong>长期注入给 AI</strong>。适合放&quot;这个项目的技术栈是 X&quot;这类稳定事实，不要放临时信息。</p>
+</blockquote>
+<hr />
+<h3>4.6 命令面板（快捷键）</h3>
+<p><img src="images/38_cmd_palette.png" alt="命令面板" /></p>
+<p>按 <strong><code>Ctrl + P</code></strong> 唤出命令面板，快速搜索并执行命令 / 打开文件。</p>
+<p><strong>常用快捷键速查</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>快捷键</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Enter</code></td>
+<td>发送消息</td>
+</tr>
+<tr>
+<td><code>Shift + Enter</code></td>
+<td>换行</td>
+</tr>
+<tr>
+<td><code>Tab</code></td>
+<td>采纳补全建议</td>
+</tr>
+<tr>
+<td><code>Esc</code></td>
+<td>取消当前输入 / 关闭弹窗</td>
+</tr>
+<tr>
+<td><code>/</code></td>
+<td>唤出斜杠命令</td>
+</tr>
+<tr>
+<td><code>@</code></td>
+<td>引用文件</td>
+</tr>
+<tr>
+<td><code>Ctrl + P</code></td>
+<td>打开命令面板</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>4.7 微信远程指挥（手机控制电脑）</h3>
+<p>AgentStudio 支持<strong>用手机/微信远程指挥电脑上的 AI</strong>。在设置里启用后，你在微信里发消息，AI 就在电脑上干活。</p>
+<p><strong>当前支持 4 种通道</strong>（按推荐度排序）：</p>
+<table>
+<thead>
+<tr>
+<th>通道</th>
+<th>推荐度</th>
+<th>说明</th>
+<th>风险</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>wecom（企业微信官方机器人）</strong></td>
+<td>⭐⭐⭐⭐⭐ <strong>默认推荐</strong></td>
+<td>企业微信官方智能机器人，<code>wss://openws.work.weixin.qq.com</code> 长连接。<strong>零封号、免费、无需公网 IP</strong></td>
+<td>无</td>
+</tr>
+<tr>
+<td><strong>wxauto</strong></td>
+<td>⭐⭐⭐</td>
+<td>手机控制 PC 端微信，不登录额外微信号</td>
+<td>需微信 <strong>3.9.x</strong>；<strong>4.1.12+ 已失效</strong></td>
+</tr>
+<tr>
+<td><strong>gewechat</strong></td>
+<td>⭐</td>
+<td>第三方协议</td>
+<td><strong>违规，有封号风险</strong></td>
+</tr>
+<tr>
+<td><strong>mock</strong></td>
+<td>—</td>
+<td>本地调试用，不连真实微信</td>
+<td>无</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>⚠️ <strong>最重要的一条硬事实</strong>：<strong>个人微信直连违反微信服务条款，有封号风险</strong>。想稳定使用，请走 <strong>企业微信官方接口（wecom）</strong>——这是我们推荐的默认方案。</p>
+<p>具体配置步骤见项目根目录的 <code>WECHAT_SETUP.md</code>。</p>
+</blockquote>
+<hr />
+<hr />
+<h2>六、项目运行原理（一次对话的完整旅程）</h2>
+<blockquote>
+<p>这一章回答：<strong>我敲下一句话、按下回车，到看见 AI 回复，中间发生了什么？</strong></p>
+</blockquote>
+<h3>5.1 全景图</h3>
+<pre><code>你（浏览器）
+   │ ① 输入&quot;帮我给登录页加记住密码&quot;
+   ▼
+前端 (static/js/)
+   │ ② 组装请求，POST /api/chat/agent
+   ▼
+后端路由 (webapp/routes_chat.py)
+   │ ③ 开一条独立线程跑 agent，用 SSE 把事件实时推回
+   ▼
+Agent 内核 (agent/loop.py)  ←── 核心就是第 4.2 节的循环
+   │ ④ 反复&quot;调模型 → 执行工具 → 回填结果&quot;
+   ▼
+模型接入 (agent/providers.py)
+   │ ⑤ 统一分派到 DeepSeek / Claude / 通义 / ...
+   ▼
+工具执行 (agent/tools/)
+   │ ⑥ 读写文件、跑命令——每步都过安全闸
+   ▼
+   ⑦ 事件流回前端，逐字渲染
+</code></pre>
+<h3>5.2 核心：Agent 循环做了什么</h3>
+<p>一轮对话里，AI 会<strong>反复执行以下动作</strong>（称为&quot;一个 turn&quot;），直到它认为任务完成：</p>
+<pre><code>        ┌─────────────────────────────────────┐
+        │  第 N 轮                             │
+        │                                      │
+   ┌───▶│  1. 检查：用户要中止吗？有新插话吗？  │
+   │    │  2. 组装消息（系统提示+历史+新指令）  │
+   │    │  3. 调用模型，流式接收回复            │
+   │    │  4. 模型说&quot;我要用工具&quot;→ 执行工具      │
+   │    │      ├─ 先过权限闸（要我批准吗？）    │
+   │    │      ├─ 先拍快照（可回滚）            │
+   │    │      ├─ 执行，拿结果                 │
+   │    │      └─ 结果回填给模型               │
+   │    │  5. 检查上下文是否超预算 → 压缩       │
+   │    └─ 6. 模型说&quot;做完了&quot; → 收尾            │
+        └─────────────────────────────────────┘
+</code></pre>
+<p><strong>如果不调工具、直接给了回答</strong>：检查是否&quot;空谈&quot;（说&quot;我来帮你改&quot;但没真改）→ 若是，提醒它去执行；否则进入收尾。</p>
+<p><strong>收尾时还会做</strong>（自动质检）：</p>
+<ul>
+<li>自动代码审查（可选）</li>
+<li>检查&quot;改了源码却没跑测试&quot;</li>
+<li>检查&quot;之前发现的语法错误修好了没&quot;</li>
+<li>把工具调用之外的所有提醒、任务列表状态挂到消息上一起存盘</li>
+</ul>
+<h3>5.3 一次对话的四个阶段（从后端视角）</h3>
+<p><strong>阶段 1：接收与准备</strong></p>
+<ol>
+<li>校验项目目录、取出或新建会话</li>
+<li>登记本轮（分配 <code>turn_id</code>，用于精确中止）</li>
+<li>落盘运行态（崩溃后能知道&quot;上次做到哪&quot;）</li>
+<li>先推一条 <code>conv_created</code> 事件（让界面尽早能点&quot;停止&quot;）</li>
+<li>余额检查：低于阈值直接拦截，不浪费调用</li>
+</ol>
+<p><strong>阶段 2：上下文组装</strong></p>
+<p>按固定顺序拼装给模型看的&quot;全部内容&quot;：</p>
+<pre><code>[系统提示]  ← 身份、工具清单、规则、项目结构、记忆、决策、交接
+[历史对话]  ← 必要时压缩成摘要
+[本次指令]  ← 可能附带&quot;自动检索出的相关代码&quot;
+</code></pre>
+<p><strong>关键设计：把不变的内容放前面、易变的内容放后面</strong>。因为前缀缓存要求&quot;整段逐字节一致&quot;才能命中，命中后费用约为原价的 1/10。所以&quot;日期、记忆、决策、项目结构&quot;这些每轮都可能变的内容被刻意挪到系统提示<strong>末尾</strong>。</p>
+<p><strong>阶段 3：主循环</strong></p>
+<p>这是最长的阶段，包含：</p>
+<table>
+<thead>
+<tr>
+<th>每轮做的事</th>
+<th>目的</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>检查中止 / 读取插话</td>
+<td>让你能随时打断或补充</td>
+</tr>
+<tr>
+<td>组装消息 + 调用模型</td>
+<td>核心</td>
+</tr>
+<tr>
+<td>权限判定</td>
+<td>危险操作前问你</td>
+</tr>
+<tr>
+<td>拍快照 / 建 checkpoint</td>
+<td>万一改错了能回滚</td>
+</tr>
+<tr>
+<td>执行工具（只读的可并行）</td>
+<td>提速</td>
+</tr>
+<tr>
+<td>记录 lint 检查结果</td>
+<td>改完立刻发现语法错误</td>
+</tr>
+<tr>
+<td>重复调用熔断 / churn 熔断</td>
+<td>防止&quot;原地打转&quot;烧钱</td>
+</tr>
+<tr>
+<td>上下文预算检查 → 压缩</td>
+<td>防止超出模型容量</td>
+</tr>
+<tr>
+<td>累积成本 → 熔断</td>
+<td>花超了提醒你</td>
+</tr>
+</tbody>
+</table>
+<p><strong>阶段 4：收尾与落盘</strong></p>
+<ol>
+<li>自动质检（审查 / lint 复检 / 测试复检）</li>
+<li>发出 <code>done</code> 事件（携带完整文本）</li>
+<li>把提醒、任务列表状态挂到最后一条消息上</li>
+<li>写交接文档（handoff）</li>
+<li>落盘运行轨迹（trace）</li>
+</ol>
+<h3>5.4 SSE：为什么能&quot;逐字蹦出来&quot;</h3>
+<p>普通的网页请求是&quot;一次性返回&quot;——你发出请求，服务器算完，一次性把结果给你。但 AI 生成一段长回复要几十秒，如果等全部算完再显示，体验是&quot;卡住几十秒然后突然出现全部内容&quot;。</p>
+<p><strong>SSE（服务器推送事件）<strong>解决了这个问题：服务器用一条</strong>长连接</strong>，把内容切成小块<strong>持续推送</strong>给浏览器。所以你能看到文字一个词一个词地蹦出来。</p>
+<p>本项目的 SSE 有几个细节：</p>
+<table>
+<thead>
+<tr>
+<th>细节</th>
+<th>原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>每 15 秒无事件就发一个&quot;心跳&quot;注释</td>
+<td>防止长任务空闲时被网络中间层断开</td>
+</tr>
+<tr>
+<td>另有独立的 <code>/api/notifications</code> 通道</td>
+<td>后台任务在独立线程跑、前台连接已关闭时，仍能推送进度</td>
+</tr>
+<tr>
+<td>事件有 20 多种类型（<code>text</code>/<code>thinking</code>/<code>tool</code>/<code>notice</code>/<code>done</code> ...）</td>
+<td>前端据此分别渲染思考、工具卡片、提醒等</td>
+</tr>
+</tbody>
+</table>
+<h3>5.5 前端如何渲染</h3>
+<p>前端收到事件后，按类型分别处理：</p>
+<ul>
+<li><strong><code>text</code></strong> 事件 → 追加到正文，只重绘&quot;尾部一小段&quot;（避免整屏重绘导致闪烁和丢展开状态）</li>
+<li><strong><code>thinking</code></strong> 事件 → 渲染到&quot;思考过程&quot;折叠区</li>
+<li><strong><code>tool</code></strong> 事件 → 建/更新工具卡片（默认折叠，能展开看细节）</li>
+<li><strong><code>narr_break</code></strong> 事件 → 标记&quot;这一段是说明，接下来是动作&quot;，实现&quot;说明→动作→说明→动作&quot;的交错显示</li>
+<li><strong><code>permission_request</code></strong> → 弹窗问你</li>
+<li><strong><code>diff_ready</code></strong> → 内联显示改动卡片，可逐块接受/拒绝</li>
+</ul>
+<p><strong>一个重要细节</strong>：工具卡片一旦创建就不在增量更新时重绘，否则用户展开的状态、滚动位置会丢失。</p>
+<h3>5.6 &quot;翻译成人话&quot;层</h3>
+<p>界面上的技术黑话（如 <code>MultiEdit</code>、<code>npx tsc --noEmit</code>）会经过 <code>static/js/app.plain.js</code> 翻译：</p>
+<table>
+<thead>
+<tr>
+<th>原文</th>
+<th>翻译后主文案</th>
+<th>副行（技术细节保留）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>MultiEdit</code></td>
+<td>✏️ 改代码</td>
+<td><code>MultiEdit</code></td>
+</tr>
+<tr>
+<td><code>Read: src/pages/AIChat.tsx</code></td>
+<td>看看 AI 聊天页面</td>
+<td><code>src/pages/AIChat.tsx</code></td>
+</tr>
+<tr>
+<td><code>Bash: npx tsc --noEmit</code></td>
+<td>检查代码有没有写错</td>
+<td><code>npx tsc --noEmit</code></td>
+</tr>
+</tbody>
+</table>
+<p><strong>四条设计原则</strong>：</p>
+<ol>
+<li><strong>人话为主</strong>，但技术细节不能丢（降为副行，技术用户仍可查证）</li>
+<li><strong>认不出来的保留英文</strong>，绝不硬翻（硬翻比不翻更糟）</li>
+<li><strong>翻译失败退回原文</strong>——这是纯展示层，绝不能因为翻译出错让界面空白</li>
+<li><strong>不预设&quot;共几步&quot;</strong>——AI 不会预先声明总步数，硬猜必错</li>
+</ol>
+<hr />
+<h2>六、核心机制详解</h2>
+<blockquote>
+<p>这一章是说明书的主体，逐个讲清楚每个机制<strong>是什么、为什么需要、怎么工作</strong>。</p>
+</blockquote>
+<h3>6.1 工具系统</h3>
+<p><strong>为什么需要</strong>：AI 本身只会&quot;说话&quot;。要真正干活，必须给它&quot;手和脚&quot;——这就是工具。</p>
+<p><strong>24 个内置工具 + 1 个元工具</strong>（按类别，下表 25 行含 <code>LoadTool</code> 这个&quot;用来加载其他工具&quot;的元工具）：</p>
+<table>
+<thead>
+<tr>
+<th>类别</th>
+<th>工具</th>
+<th>通俗说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>读</td>
+<td><code>Read</code></td>
+<td>看文件内容（支持分页，大文件不会一次全塞）</td>
+</tr>
+<tr>
+<td>读</td>
+<td><code>Grep</code></td>
+<td>按关键词/正则搜内容</td>
+</tr>
+<tr>
+<td>读</td>
+<td><code>Glob</code></td>
+<td>按文件名模式找文件</td>
+</tr>
+<tr>
+<td>读</td>
+<td><code>SearchCodebase</code></td>
+<td>按<strong>意思</strong>搜代码（不是按字面）</td>
+</tr>
+<tr>
+<td>写</td>
+<td><code>Write</code></td>
+<td>写/新建文件</td>
+</tr>
+<tr>
+<td>写</td>
+<td><code>Edit</code></td>
+<td>精确替换一段文字</td>
+</tr>
+<tr>
+<td>写</td>
+<td><code>MultiEdit</code></td>
+<td>同一文件多处替换（默认&quot;全中才写&quot;）</td>
+</tr>
+<tr>
+<td>写</td>
+<td><code>DeleteFile</code></td>
+<td>删文件（<strong>任何模式下都必须确认</strong>）</td>
+</tr>
+<tr>
+<td>执行</td>
+<td><code>Bash</code></td>
+<td>跑命令（编译、测试、脚本）</td>
+</tr>
+<tr>
+<td>执行</td>
+<td><code>RunTests</code></td>
+<td>跑测试套件</td>
+</tr>
+<tr>
+<td>执行</td>
+<td><code>SubAgent</code></td>
+<td>派子 Agent</td>
+</tr>
+<tr>
+<td>Git</td>
+<td><code>GitStatus</code> / <code>GitDiff</code> / <code>GitLog</code></td>
+<td>查看版本状态</td>
+</tr>
+<tr>
+<td>Git</td>
+<td><code>GitCommit</code></td>
+<td>提交（可选 AI 自动生成提交信息）</td>
+</tr>
+<tr>
+<td>Git</td>
+<td><code>CodeReview</code></td>
+<td>AI 代码审查</td>
+</tr>
+<tr>
+<td>联网</td>
+<td><code>WebSearch</code></td>
+<td>联网搜索</td>
+</tr>
+<tr>
+<td>联网</td>
+<td><code>WebFetch</code></td>
+<td>抓网页全文</td>
+</tr>
+<tr>
+<td>联网</td>
+<td><code>ImageGen</code></td>
+<td>生成图片</td>
+</tr>
+<tr>
+<td>任务</td>
+<td><code>TodoWrite</code> / <code>TaskUpdate</code></td>
+<td>管理任务列表（支持依赖关系）</td>
+</tr>
+<tr>
+<td>任务</td>
+<td><code>Plan</code></td>
+<td>提交计划供你审批</td>
+</tr>
+<tr>
+<td>记忆</td>
+<td><code>Memory</code></td>
+<td>存/读项目知识、记录决策</td>
+</tr>
+<tr>
+<td>技能</td>
+<td><code>Skill</code></td>
+<td>加载专业技能包</td>
+</tr>
+<tr>
+<td>元</td>
+<td><code>LoadTool</code></td>
+<td>按需加载其他工具的详细说明</td>
+</tr>
+</tbody>
+</table>
+<p><strong>工具懒加载（省 Token 的关键设计）</strong>：</p>
+<p>24 个工具的完整说明约 4700 token，但多数会话只用到 3-5 个。如果每轮都全发，等于每次都在为用不到的工具付费。</p>
+<p><strong>做法</strong>：初始只发 9 个核心工具（约 1800 token，省约 60%），AI 需要其他工具时用 <code>LoadTool</code> 主动加载。</p>
+<p><strong>工具执行的安全流程</strong>（每个工具调用都走这套）：</p>
+<pre><code>工具调用请求
+   │
+   ├─ ①工具名闸门：这个名字在我的&quot;工具名册&quot;里吗？
+   │     不在 → 拦截（AI 有时会&quot;幻觉&quot;出不存在的工具名）
+   ├─ ②参数解析：参数是合法 JSON 吗？
+   │     不合法 → 拒绝执行（绝不&quot;用空参数继续跑&quot;）
+   ├─ ③权限判定：这个操作需要你批准吗？
+   ├─ ④不可逆兜底：这是删盘/格式化吗？（最高优先级，无人值守也拦）
+   ├─ ⑤拍快照：写操作前先备份
+   ├─ ⑥执行
+   └─ ⑦事后：路径闸 + 密钥脱敏 + 输出截断/转存
+</code></pre>
+<h3>6.2 上下文管理与压缩</h3>
+<p><strong>问题</strong>：AI 的&quot;记性&quot;有上限（上下文窗口）。一个长任务几小时下来，对话内容会远超上限，必须&quot;忘掉一些&quot;。</p>
+<p><strong>难点</strong>：随便忘掉会导致 AI 忘了之前改了什么、读了什么，然后重复劳动甚至改错。</p>
+<p><strong>四级梯度压缩</strong>（从最省到最贵，逐级启用）：</p>
+<table>
+<thead>
+<tr>
+<th>级别</th>
+<th>做法</th>
+<th>成本</th>
+<th>通俗理解</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>第 0 级</td>
+<td>微压缩：折叠连续重复的工具输出</td>
+<td>免费</td>
+<td>&quot;这几页内容一模一样，只留一行&quot;</td>
+</tr>
+<tr>
+<td>第 1 级</td>
+<td>早期工具输出只留开头摘要</td>
+<td>免费</td>
+<td>&quot;旧文件换成摘要卡&quot;</td>
+</tr>
+<tr>
+<td>第 2 级</td>
+<td>更早的工具输出整条移除</td>
+<td>免费</td>
+<td>&quot;清走不用的文件&quot;</td>
+</tr>
+<tr>
+<td>第 3 级</td>
+<td>调模型生成摘要</td>
+<td>付费</td>
+<td>&quot;请人写会议纪要&quot;</td>
+</tr>
+<tr>
+<td>第 4 级</td>
+<td>超大输出转存文件</td>
+<td>免费</td>
+<td>&quot;大文件搬进柜子，留标签&quot;</td>
+</tr>
+</tbody>
+</table>
+<p><strong>压缩的质量层</strong>（第 3 级调模型时）明确要求保留 6 类信息：</p>
+<ol>
+<li>当前目标与验收标准</li>
+<li>已改动的文件</li>
+<li>已读过并确认的事实</li>
+<li>测试与命令的真实结果</li>
+<li>已定决策及理由</li>
+<li>未解决问题与下一步</li>
+</ol>
+<p><strong>压缩后还做了两件补偿</strong>：</p>
+<ul>
+<li><strong>归档原文</strong>：压缩前把完整原话存到 <code>data/compaction_archive/</code>，摘要末尾附&quot;怎么检索回来&quot;</li>
+<li><strong>重读关键文件</strong>：把压缩前最近读/改过的文件<strong>当前内容</strong>重新注入（最多 5 个文件）</li>
+</ul>
+<blockquote>
+<p>摘要负责&quot;叙事&quot;，重读负责&quot;精确事实&quot;——这样压缩从&quot;有损&quot;变成&quot;可控的有损&quot;。</p>
+</blockquote>
+<p><strong>一个关键教训</strong>：早期版本压缩时<strong>看不见工具调用的参数</strong>，导致 AI 写了个 18000 字符的文件、压缩器却只看到&quot;调用了 Write，内容为空&quot;。修复方式是把工具调用的真实参数展开成可读文本。</p>
+<h3>6.3 代码索引与检索</h3>
+<p><strong>问题</strong>：项目大了（几万文件），AI 不可能全读一遍。它需要&quot;快速找到相关代码&quot;的能力。</p>
+<p><strong>做法</strong>：给代码库做一本&quot;带索引的书&quot;。</p>
+<p><strong>建索引四步</strong>：</p>
+<ol>
+<li><strong>遍历收集</strong>：扫描项目文件（遵守 <code>.gitignore</code>）</li>
+<li><strong>切块</strong>：按&quot;语义边界&quot;切（遇到 <code>def</code>/<code>class</code> 等就切），而不是机械按行数切</li>
+<li><strong>分词</strong>：给每个词打&quot;字段标签&quot;并加权——函数名权重 3.0、类名 3.0、变量名 2.0、注释 1.5、代码 1.0、字符串 0.5</li>
+<li><strong>建两套索引</strong>：
+<ul>
+<li><strong>关键词索引（BM25）</strong>：记录&quot;哪个词出现在哪些块&quot;</li>
+<li><strong>语义索引（向量）</strong>：把代码块变成&quot;语义坐标&quot;，能按意思找</li>
+</ul>
+</li>
+</ol>
+<p><strong>混合检索</strong>：两种搜索结果用 <strong>RRF（看名次不看分数）</strong> 融合。为什么不直接加权求和？因为 BM25 的分数是 0~几十，余弦相似度是 -1~1，量纲完全不可比，直接相加会被量纲大的一方主导。</p>
+<p><strong>增量更新</strong>：文件没变就不重建。判断依据是<strong>指纹 = (修改时间, 文件大小)</strong>。</p>
+<blockquote>
+<p>为什么加&quot;文件大小&quot;？因为只靠修改时间会漏检——&quot;保留修改时间的复制&quot;或&quot;批量脚本写盘&quot;会让内容变了但时间没变，索引会&quot;看着新鲜其实内容是旧的&quot;。</p>
+</blockquote>
+<p><strong>账实核对（这个项目很独特的一层）</strong>：</p>
+<p><strong>问题</strong>：指纹说&quot;这个文件索引过了&quot;，但库里可能根本没有它的内容。什么情况？——索引撞到了容量上限时，程序会&quot;记下文件指纹但拒绝建块&quot;。光比对指纹永远发现不了这种残缺。</p>
+<p><strong>实测后果</strong>：撞上限后 <strong>73% 的文件在检索里是&quot;睁眼瞎&quot;</strong>。</p>
+<p><strong>做法</strong>：定期真的去&quot;数书架&quot;：</p>
+<pre><code>健康判定 = 已建块的文件数 + 已知无内容的文件数 ≥ 指纹表文件总数
+</code></pre>
+<p><strong>这里有个烧钱的坑</strong>：很多文件天然没有内容可索引（比如大量空的 <code>__init__.py</code>）。如果不把它们排除，每次启动都会误判&quot;残缺&quot;而全量重建 —— Django 项目实测有 622 个这类空文件，误判会导致<strong>每次重启首次检索都全量重建，26 分钟 + 约 ¥9.5</strong>。</p>
+<p><strong>中文查询的特殊处理</strong>：</p>
+<p>关键词索引的分词器只认英文字母数字，<strong>对中文汉字完全无法切分</strong>。于是中文提问（如&quot;鉴权逻辑在哪&quot;）会产生空的关键词列表。早期代码在关键词为空时直接返回空结果，导致<strong>中文查询在语义检索面前&quot;全盲&quot;</strong>。</p>
+<p><strong>修复</strong>：关键词为空时，直接整句交给向量检索（向量检索不需要分词）。</p>
+<p><strong>另一个坑（hubness）</strong>：一个内容只有 13 字节的测试文件（如 <code>&quot;django/django&quot;</code>），它的向量会&quot;漂向&quot;语义空间中心，跟任何查询的相似度都偏高——实测能以 0.55 压过真代码块的 0.44，把垃圾顶到第一名。</p>
+<p><strong>修复</strong>：设一个最小长度门槛（32 字符），建索引和查询时用同一判据。</p>
+<h3>6.4 仓库骨架（Repo Map）</h3>
+<p><strong>问题</strong>：大项目里 AI 只有两种定位手段——语义搜索（要命中的概念恰好有词）和关键词搜索（要猜得准）。缺的是&quot;这个项目有哪些核心模块、每块暴露哪些类/函数&quot;的<strong>结构感</strong>。</p>
+<p><strong>做法</strong>（对标业界成熟方案 Aider）：</p>
+<ol>
+<li><strong>符号抽取</strong>：用正则提取各文件的类名、函数名</li>
+<li><strong>重要度排序</strong>：用 PageRank 算法算出&quot;哪些文件更重要&quot;（被引用越多越重要）</li>
+<li><strong>预算适配</strong>：总长度限制在 2200 字符（约 1k token），每轮都发，必须卡死</li>
+</ol>
+<p><strong>优先级设计</strong>：<strong>公开符号优先</strong>——私有工具函数对&quot;这个模块暴露什么&quot;是噪声，占着名额会把真正的对外接口挤出骨架。</p>
+<p><strong>时间预算</strong>：2 秒。超时停止——&quot;宁可骨架不全，不能拖慢每轮请求&quot;。</p>
+<h3>6.5 子 Agent（派小助手）</h3>
+<p><strong>什么时候用</strong>：当一个子任务可以独立完成时，主 AI 派一个&quot;小助手&quot;去做，自己继续干别的。</p>
+<p><strong>四种内置角色</strong>（比&quot;通用的临时工&quot;更专业）：</p>
+<table>
+<thead>
+<tr>
+<th>角色</th>
+<th>能用的工具</th>
+<th>适合的活</th>
+<th>纪律</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>explore</code>（探索专家）</td>
+<td>只读工具</td>
+<td>找&quot;X 在哪、谁在用&quot;</td>
+<td><strong>绝不猜路径</strong>——&quot;编造的位置比没有位置更糟&quot;</td>
+</tr>
+<tr>
+<td><code>reviewer</code>（审查专家）</td>
+<td>只读工具</td>
+<td>找真问题（正确性/安全/破坏性变更）</td>
+<td>区分&quot;一定会出问题&quot;和&quot;风格上不喜欢&quot;</td>
+</tr>
+<tr>
+<td><code>tester</code>（测试专家）</td>
+<td>只读 + 可写测试文件</td>
+<td>用可执行证据回答&quot;这段代码行不行&quot;</td>
+<td><strong>基线是红的就先说基线是红的</strong></td>
+</tr>
+<tr>
+<td><code>migrator</code>（迁移专家）</td>
+<td>全部工具</td>
+<td>大量机械但要一致的批量修改</td>
+<td>保持一致性，遇到个例停下来报告</td>
+</tr>
+</tbody>
+</table>
+<p><strong>关键设计：执行层的工具白名单</strong></p>
+<p>只读角色（如 <code>explore</code>）拿到的工具清单里<strong>根本没有</strong>写文件的工具。这不只是&quot;没告诉它可以写&quot;——因为 AI 可能凭训练记忆&quot;幻觉&quot;出 <code>Write</code> 并调用，所以执行层还有一道闸门：<strong>不在允许清单里的工具，在执行之前就被拦下</strong>。</p>
+<blockquote>
+<p>&quot;执行完再拒绝&quot;等于&quot;已经写进去了才说不行&quot;。</p>
+</blockquote>
+<p><strong>独立环境</strong>（三个&quot;独立&quot;）：</p>
+<ol>
+<li><strong>独立上下文</strong>：小助手看不到主对话历史，背景必须写在任务描述里</li>
+<li><strong>独立任务板</strong>：小助手的待办列表和主 AI 的分开，不会互相冲掉</li>
+<li><strong>独立预算</strong>：小助手有自己的上下文压缩机制（主 AI 有完整的，早期小助手一个都没有，跑 25 轮深模式会直接撞窗口报错，前面 20 轮白干）</li>
+</ol>
+<p><strong>进度可见</strong>：小助手的工作默认不刷到主界面（几十次读文件会刷爆屏幕），但会发一条&quot;正在执行 Bash: python _run_all_tests.py&quot;这样的<strong>动作摘要</strong>，并显示计时器。</p>
+<h3>6.6 工作流（预先画好的流水线）</h3>
+<p><strong>与子 Agent 的区别</strong>：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>工作流</th>
+<th>子 Agent</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>谁定结构</td>
+<td><strong>用户预先画好</strong></td>
+<td>主 AI 运行时决定</td>
+</tr>
+<tr>
+<td>单元</td>
+<td>多步骤流程图（含条件分支）</td>
+<td>单次委派</td>
+</tr>
+<tr>
+<td>例子</td>
+<td>&quot;先分析需求 → 再写代码 → 再写测试 → 最后审查&quot;</td>
+<td>&quot;帮我查一下这个函数在哪被调用&quot;</td>
+</tr>
+</tbody>
+</table>
+<p><strong>特性</strong>：步骤之间用 <code>{{s1.output}}</code> 引用上游结果；<code>when</code> 条件可以决定某步是否跳过；拓扑就绪的步骤可并行；每一步的输入输出都落盘，可回放&quot;第几步为什么失败&quot;。</p>
+<p><strong>关键设计</strong>：<strong>工作流的每一步本身就是一个小型的 agent 循环</strong>，复用与子 Agent 相同的机制，不为工作流单独发明一套。</p>
+<h3>6.7 记忆与决策记录</h3>
+<p><strong>两套不同的东西</strong>（容易混淆，这里说清）：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>项目记忆（Memory）</th>
+<th>决策记录（Decision / ADR）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>回答的问题</td>
+<td>&quot;这个项目的技术栈是什么、有什么约定、踩过什么坑&quot;</td>
+<td>&quot;当初<strong>为什么</strong>这么定&quot;</td>
+</tr>
+<tr>
+<td>例子</td>
+<td>&quot;本项目用 Flask + 原生 JS，不用框架&quot;</td>
+<td>&quot;决定不引入中间件：当前规模文件 IO 完全够用，触发条件是会话&gt;1000&quot;</td>
+</tr>
+<tr>
+<td>通俗理解</td>
+<td>员工的<strong>工作笔记</strong></td>
+<td>项目的<strong>会议纪要</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>决策记录采用&quot;五段式&quot;</strong>（对应业界标准的 ADR 结构）：</p>
+<ol>
+<li>决定了什么</li>
+<li>为什么这么定</li>
+<li>考虑过哪些替代方案</li>
+<li>有什么影响</li>
+<li>标题 + 类别</li>
+</ol>
+<p><strong>为什么单独记</strong>：长项目里，&quot;为什么这么定&quot;才是新会话真正缺的东西——没有它，AI（或人）会不断把已经否决的方案重新提一遍。</p>
+<p><strong>几个防膨胀设计</strong>：</p>
+<ul>
+<li><strong>编号永不复用</strong>（复用会让历史引用指错人）</li>
+<li><strong>同标题就地更新</strong>而非追加（重复条目会让上下文膨胀，且&quot;哪条是当前有效版本&quot;变得不可判断）</li>
+<li><strong>只注入&quot;已生效&quot;的决策</strong>（被取代/否决的留在文件里供查阅，但不塞进上下文——否则 AI 会以为它们还有效）</li>
+<li><strong>错误经验去重靠&quot;骨架比对&quot;</strong>：早期用简单的&quot;子串包含&quot;判断，&quot;微调过的错误信息&quot;完全失效，导致同类错误反复入库，最后<strong>把系统提示词撑到 13.5 万字符</strong></li>
+</ul>
+<h3>6.8 快照与暂存（两道防误改保险）</h3>
+<p><strong>问题</strong>：AI 改代码可能改错。怎么让你放心？</p>
+<p><strong>两道保险，粒度不同</strong>：</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>快照（Checkpoint）</th>
+<th>暂存（Staging）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>粒度</td>
+<td><strong>整个文件</strong></td>
+<td><strong>单个改动块（hunk）</strong></td>
+</tr>
+<tr>
+<td>作用</td>
+<td>整份回滚</td>
+<td>逐块接受/拒绝</td>
+</tr>
+<tr>
+<td>通俗理解</td>
+<td>&quot;整本复印留底&quot;</td>
+<td>&quot;改动处逐条贴标签&quot;</td>
+</tr>
+<tr>
+<td>时机</td>
+<td><strong>改之前</strong>自动拍</td>
+<td>改之后<strong>登记</strong>待审批</td>
+</tr>
+</tbody>
+</table>
+<p><strong>快照的特点</strong>：每次写操作前自动备份；回滚前还会<strong>再建一个反向快照</strong>（防止你误操作回滚）；每会话上限 100 个，超了删最旧的。</p>
+<p><strong>暂存的特点</strong>：AI 的改动<strong>先落磁盘、再登记</strong>，所以&quot;拒绝&quot;必须<strong>主动写回原内容</strong>（否则你以为拒绝了，改动其实还在）。</p>
+<p><strong>安全策略（有个巧妙的兜底）</strong>：拒绝回滚时，只在&quot;磁盘内容仍等于本次修改后内容&quot;时才回滚；若文件已被后续改动过，<strong>不覆盖</strong>，改为提示&quot;文件在本次改动之后又被修改过，如需恢复请用快照面板&quot;——这样把&quot;精细回滚&quot;和&quot;整份回滚&quot;串起来了。</p>
+<h3>6.9 长任务的三件套</h3>
+<p>长任务（跑几小时）有三个特殊问题，对应三个机制：</p>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>机制</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>中途崩了怎么办</td>
+<td><strong>断点落盘</strong></td>
+<td>每 3 秒拍一次进度快照，重启后能知道&quot;做到哪了&quot;</td>
+</tr>
+<tr>
+<td>轮次不够怎么办</td>
+<td><strong>长任务模式</strong></td>
+<td>自动续轮（上限翻倍到 300 轮）、自动续写（截断时带断点锚继续）</td>
+</tr>
+<tr>
+<td>我看不到进展怎么办</td>
+<td><strong>运行中观测</strong></td>
+<td>实时快照：现在卡在哪、烧了多少、是不是在打转</td>
+</tr>
+</tbody>
+</table>
+<p><strong>断点落盘的哲学</strong>（很关键）：</p>
+<ul>
+<li>只存&quot;断点&quot;，<strong>不存完整上下文</strong>（&quot;中断时的上下文未必可信&quot;）</li>
+<li><strong>刻意不做自动续跑</strong>——把断点摆给你，由你决定要不要继续。因为中断时上下文可能不可信（半截工具输出），机器自己接着跑容易&quot;在错误前提上狂奔&quot;</li>
+</ul>
+<p><strong>卡住检测</strong>（四类信号）：</p>
+<table>
+<thead>
+<tr>
+<th>信号</th>
+<th>阈值</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>空闲</td>
+<td>2 分钟提醒 / 5 分钟严重</td>
+<td>太久没动静</td>
+</tr>
+<tr>
+<td>连续失败</td>
+<td>同一工具连续失败 ≥3 次</td>
+<td>可能陷进死循环</td>
+</tr>
+<tr>
+<td>原地打转</td>
+<td>同工具同参数连续 ≥4 次</td>
+<td>明显在重复劳动</td>
+</tr>
+<tr>
+<td>错误率</td>
+<td>调用 ≥10 次且错误率 ≥50%</td>
+<td>整体不顺利</td>
+</tr>
+</tbody>
+</table>
+<h3>6.10 成本控制</h3>
+<p><strong>三道防线</strong>：</p>
+<ol>
+<li><strong>实时显示</strong>：界面上能看到本轮烧了多少、累计多少</li>
+<li><strong>预算熔断</strong>：达到上限时（默认 ¥5/轮）——按你的配置决定：硬停、问你要不要继续、或自动续跑（长任务/无人值守场景）</li>
+<li><strong>80% 预警</strong>：到 80% 时提醒一次</li>
+</ol>
+<p><strong>计费的准确做法</strong>（这里有个容易算错的地方）：</p>
+<pre><code>花费 = (未命中缓存的输入 / 单位) × 输入单价
+     + (命中缓存的输入 / 单位) × 缓存单价     ← 通常是原价的 1/30
+     + (输出 / 单位) × 输出单价
+     × 峰谷倍率（若处于高峰时段）
+</code></pre>
+<p><strong>三个必须处理的细节</strong>：</p>
+<ul>
+<li><strong>缓存分档</strong>：不区分命中/未命中会导致&quot;花费虚高&quot;（实测虚高 61%）</li>
+<li><strong>峰谷倍率</strong>：部分服务商（如 DeepSeek）北京时间 9:00-12:00、14:00-18:00 是高峰，价格翻倍——不参与估算会&quot;少算一半&quot;</li>
+<li><strong>币种统一</strong>：DeepSeek 按人民币、Claude 按美元报价，&quot;把 $0.10 和 ¥20 直接相加会得到一个谁也解释不了的数字&quot;——汇总前必须换算</li>
+</ul>
+<h3>6.11 权限与安全</h3>
+<p>（详见<a href="#%E4%B9%9D%E5%AE%89%E5%85%A8%E8%AE%BE%E8%AE%A1%E4%B8%93%E9%A2%98">第九章 安全设计专题</a>）</p>
+<h3>6.12 可观测性与轨迹</h3>
+<p><strong>三份记录</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>记录</th>
+<th>内容</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>轨迹（trace）</strong></td>
+<td>每次运行的每次模型调用（token/成本/耗时）+ 每次工具调用</td>
+<td>成本统计、失败回溯</td>
+</tr>
+<tr>
+<td><strong>运行态（runstate）</strong></td>
+<td>主任务的&quot;最后动作、最后输出、事件数&quot;</td>
+<td>崩溃后识别未完成任务</td>
+</tr>
+<tr>
+<td><strong>子任务态（substate）</strong></td>
+<td>子 Agent 的进度、最后结论</td>
+<td>主任务续跑时参考</td>
+</tr>
+</tbody>
+</table>
+<p><strong>共同原则</strong>：原子写（断电不留半截）、写盘节流（避免频繁 IO）、有保留上限（不会无限增长）。</p>
+<hr />
+<h2>七、机制之间的关系</h2>
+<blockquote>
+<p>这一章回答：&quot;这些机制不是孤立的，它们怎么配合？&quot;</p>
+</blockquote>
+<h3>7.1 依赖关系图（文字版）</h3>
+<pre><code>【系统提示组装】context.build_system_prompt
+    ├── 用到：记忆系统 memory
+    ├── 用到：子Agent角色定义 agentdefs
+    ├── 用到：仓库骨架 repomap
+    └── 被缓存：按&quot;提示代际&quot;冻结（写文件成功才递增代际）
+
+【上下文预算】loop.enforce_context_budget
+    ├── 第0级：微压缩 microcompact
+    ├── 第1/2级：老化/移除工具输出（依赖&quot;保留条数阶梯&quot;+&quot;保护阶梯&quot;）
+    ├── 第3级：调模型摘要 → compaction（依赖：归档归档 archive_transcript）
+    └── 第4级：转存 tool_archive（失败退回截断）
+    └── 被&quot;后台预压缩&quot;复用
+
+【主循环】loop
+    ├── 调模型：providers.chat（含降级链）
+    ├── 执行工具：tools/registry（含权限闸、churn熔断）
+    ├── 快照：checkpoint（改之前）
+    ├── 暂存：diff_engine（改之后）
+    ├── 轨迹：harness（依赖 observability）
+    └── 收尾：session_state.write_handoff
+
+【启动扫描】server.py
+    ├── runstate.scan_interrupted：主任务
+    └── substate.scan_interrupted：子任务
+</code></pre>
+<h3>7.2 几个&quot;必须配合&quot;的例子</h3>
+<p><strong>例 1：省钱需要三个机制同时正确</strong></p>
+<ul>
+<li>工具懒加载（少发工具说明）+ 系统提示前缀稳定（缓存命中）+ 上下文压缩（少带历史）</li>
+<li>任何一环出错，省钱效果打折。而&quot;前缀稳定&quot;又依赖&quot;记忆/决策/项目结构放在系统提示末尾&quot;这个排序——<strong>这不是随意排的</strong>。</li>
+</ul>
+<p><strong>例 2：防&quot;原地打转&quot;需要两层熔断</strong></p>
+<ul>
+<li><strong>精确熔断</strong>：完全相同的工具+参数连续 3 次 → 拦</li>
+<li><strong>churn 熔断</strong>：参数微变（如每次挪一点 offset）5 次提醒、8 次拦</li>
+<li>为什么两层？<strong>精确熔断挡不住参数微变</strong>——AI 每次把 <code>offset</code> 挪一点就能无限循环。而 churn 熔断如果只用精确匹配，同样失效。</li>
+</ul>
+<p><strong>例 3：安全需要&quot;覆盖所有能进上下文的路径&quot;</strong></p>
+<p>敏感文件防护最初只做了&quot;文件读取工具&quot;这一条路径。后来意识到<strong>代码索引、缓存、归档、子进程（Bash）都是独立的读取路径</strong>——漏洞就在这些&quot;没想到的路径&quot;上。所以安全设计必须<strong>逐条列出所有能进上下文的路</strong>。</p>
+<hr />
+<h2>八、遇到过什么问题、如何解决</h2>
+<blockquote>
+<p>这一章是项目最有价值的部分。<strong>每一条都是真实踩过的坑</strong>，不是假设。</p>
+</blockquote>
+<h3>8.1 估算类错误</h3>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>后果</th>
+<th>解决</th>
+<th>教训</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>用&quot;字符数÷4&quot;估算 token</td>
+<td>中文被低估约 2 倍，预算闸门形同虚设，上下文膨胀到 17 万 token</td>
+<td>中文按 1 字 ≈ 1 token，英文按 4 字符 ≈ 1 token 分别计算</td>
+<td><strong>计量口径必须与实际一致</strong></td>
+</tr>
+<tr>
+<td>压缩判断漏算工具调用参数</td>
+<td>只算 90 token，实际 24680 token（<strong>差 274 倍</strong>）</td>
+<td>改用带工具调用的完整计数</td>
+<td>同上</td>
+</tr>
+<tr>
+<td>缓存命中从未计入统计</td>
+<td>界面花费虚高 61%</td>
+<td>输入拆成&quot;命中/未命中&quot;两档计费</td>
+<td>明细缺失会导致总量错误</td>
+</tr>
+</tbody>
+</table>
+<h3>8.2 安全类错误（最严重的一类）</h3>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>后果</th>
+<th>解决</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>敏感文件名用<strong>精确相等</strong>判断</td>
+<td><code>.env.bak</code>、<code>.env.1</code> 全绕过，<strong>实测密钥泄漏</strong></td>
+<td>先归一化（循环剥备份后缀、数字尾巴，上限 6 次）再按模式判</td>
+</tr>
+<tr>
+<td><code>Grep</code> 只堵了&quot;点名单文件&quot;分支</td>
+<td>用目录路径搜时，密钥直接被带回上下文——&quot;只堵了半扇门&quot;</td>
+<td>遍历分支也过闸</td>
+</tr>
+<tr>
+<td>敏感文件防护只管了&quot;工具读取&quot;</td>
+<td><strong>代码索引是另一条独立路径</strong>，<code>credentials.json</code> 的内容真的进了索引</td>
+<td>索引也过闸，且<strong>复用同一个权威判据</strong>（不另抄一份，避免两处分叉）</td>
+</tr>
+<tr>
+<td>MCP 工具绕过了权限弹窗</td>
+<td>第三方工具在&quot;询问模式&quot;下静默执行</td>
+<td>判据加 <code>mcp__</code> 前缀兜底</td>
+</tr>
+<tr>
+<td>Bash 是&quot;最后一条独立读取路径&quot;</td>
+<td><code>cat .env</code> 绕过所有闸</td>
+<td>双层收口：命令侧拦&quot;读取动词+敏感路径&quot;，结果侧不看命令只看输出里有没有已知密钥值</td>
+</tr>
+<tr>
+<td><code>bool(&quot;false&quot;) == True</code></td>
+<td>配置写 <code>&quot;open_destructive&quot;: &quot;false&quot;</code>（带引号）会<strong>朝放开权限的方向误判</strong></td>
+<td>严格解析：只认 <code>true/1/yes/on</code></td>
+</tr>
+</tbody>
+</table>
+<h3>8.3 &quot;看着正常其实坏了&quot;类</h3>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>为什么难发现</th>
+<th>解决</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>索引撞上限后&quot;记指纹不建块&quot;</td>
+<td>指纹比对<strong>永远显示&quot;新鲜&quot;</strong></td>
+<td>加&quot;账实核对&quot;：真的去数库里有多少块</td>
+</tr>
+<tr>
+<td>归档放在 <code>.agentstudio/</code> 下</td>
+<td>该目录被 <code>.gitignore</code> 忽略 → 检索工具跳过 → <strong>给了路径却永远搜不到</strong>（死链接）</td>
+<td>改放项目根 <code>tool_outputs_archive/</code></td>
+</tr>
+<tr>
+<td>MCP 子进程编码不一致</td>
+<td><code>initialize</code> 是纯 ASCII 所以&quot;连接成功&quot;，但中文响应全部解码失败被静默丢弃</td>
+<td>两端都钉死 UTF-8</td>
+</tr>
+<tr>
+<td>工具名&quot;幻觉&quot;</td>
+<td>AI 把界面上的模型名当成了工具名</td>
+<td>对照完整注册表校验，不在表里就拦截并给出候选名</td>
+</tr>
+<tr>
+<td>计划审批超时被当成&quot;用户拒绝&quot;</td>
+<td>AI 信以为真，重做更深计划又被秒拒，<strong>白烧两轮 token</strong></td>
+<td>三态：批准 / 明确拒绝 / 通道无审批能力（超时返回&quot;无法表态&quot;而不是&quot;拒绝&quot;）</td>
+</tr>
+</tbody>
+</table>
+<h3>8.4 静默失败类（项目反复强调的教训）</h3>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>后果</th>
+<th>解决</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>长任务空闲时前端显示&quot;结束了&quot;</td>
+<td>用户以为跑完了</td>
+<td>SSE 每 15 秒发心跳注释</td>
+</tr>
+<tr>
+<td>后台任务跑 8 分钟界面纹丝不动</td>
+<td>用户以为卡死</td>
+<td>后台事件实时广播到通知流</td>
+</tr>
+<tr>
+<td>压缩失败不吭声</td>
+<td>用户不知道上下文没腾出来</td>
+<td><strong>四级全失败也必须通知</strong></td>
+</tr>
+<tr>
+<td>摘要是空的还写盘</td>
+<td>等于把历史换成空内容 = 静默删上下文</td>
+<td>摘要为空<strong>明确失败且不写盘</strong></td>
+</tr>
+<tr>
+<td>&quot;看着停了&quot;其实一直在跑</td>
+<td>用户以为死了（日志显示 23 分钟 82 轮后正常收尾）</td>
+<td>①跑超 8 秒的工具显示转圈卡片+每秒跳动时长 ②拒绝 ≥30 秒的&quot;睡眠式等待&quot;</td>
+</tr>
+</tbody>
+</table>
+<p><strong>这条教训的重要性</strong>：<strong>&quot;看着停了&quot;≠ 真停了</strong>。排查这类反馈要先翻日志确认&quot;到底停没停&quot;，不要凭截图猜。</p>
+<h3>8.5 工具与执行类</h3>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>后果</th>
+<th>解决</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Bash</code> 输出只保留头部</td>
+<td>pytest 跑 600 用例，<strong>&quot;3 failed&quot;在尾部被砍掉</strong>，AI 得出&quot;测试通过&quot;的相反结论</td>
+<td>保头 30% + 尾 70%</td>
+</tr>
+<tr>
+<td>输出太多就 kill 进程</td>
+<td>600 行命令 1 秒被杀，返回文案却是&quot;命令执行完毕&quot;</td>
+<td>改为有界记忆（头 8KB + 尾 8KB），进程不被打断</td>
+</tr>
+<tr>
+<td>子 Agent 报告用通用截断</td>
+<td>通用截断保头尾，而报告<strong>结论在中间</strong>，恰好被折叠——AI 只看到&quot;子任务完成了&quot;这句废话</td>
+<td>锚定 <code>📝 结果：</code> 结构，优先保结论</td>
+</tr>
+<tr>
+<td>错误经验自动捕获门槛太松</td>
+<td>读源码/打印 SQL 全被当错误存下来——攒了 135 条，116 条是源码片段，<strong>把系统提示词撑到 13.5 万字符</strong></td>
+<td>三条门槛：真失败（退出码非 0）+ 长度 20-2000 + 与已有条目高度相似不重复存</td>
+</tr>
+<tr>
+<td>续写指令只说&quot;完整写完&quot;</td>
+<td>AI 重写一遍，8 次续写原地打转</td>
+<td>带<strong>断点锚</strong>（最后 80 字）</td>
+</tr>
+<tr>
+<td>Windows 下子进程输出编码混乱</td>
+<td>一个坏字节让<strong>整段上万行</strong>变乱码</td>
+<td>逐行解码，单行出错最多毁这一行</td>
+</tr>
+</tbody>
+</table>
+<h3>8.6 并发与竞态类</h3>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>后果</th>
+<th>解决</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>测试并行清理误删</td>
+<td>脚本 A 刚建的容器被脚本 B 当&quot;新产生的&quot;删掉，A 报文件不存在</td>
+<td>加 5 秒<strong>年龄门槛</strong>：&quot;实时性让位给正确性&quot;</td>
+</tr>
+<tr>
+<td>中止按&quot;会话&quot;键控</td>
+<td>两个标签页同开会话时，A 的流被 B 的&quot;停止&quot;误中止</td>
+<td>改为按&quot;轮次&quot;键控</td>
+</tr>
+<tr>
+<td>插话按&quot;会话&quot;投递</td>
+<td>B 标签的补充塞进了 A 的任务</td>
+<td>按&quot;轮次&quot;投递</td>
+</tr>
+<tr>
+<td>保存会话的临时文件名冲突</td>
+<td>前台和后台并发时争用同一临时文件丢内容</td>
+<td>临时名带进程号 + 随机串</td>
+</tr>
+</tbody>
+</table>
+<h3>8.7 工程工具类</h3>
+<table>
+<thead>
+<tr>
+<th>问题</th>
+<th>后果</th>
+<th>解决</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>git rm</code> 遇未跟踪文件报错</td>
+<td><strong>整体原子回滚</strong>（一个都不删）</td>
+<td>先 <code>git ls-files</code> 区分，分两步删</td>
+</tr>
+<tr>
+<td><code>git stash</code> 触发仓库失效</td>
+<td><code>.git</code> 损坏</td>
+<td><strong>禁止使用 <code>git stash</code></strong></td>
+</tr>
+<tr>
+<td>半截 pickle</td>
+<td>掉电后索引文件损坏 → 下次加载失败 → 白付 200 秒全量重建</td>
+<td>原子写（先写临时文件再替换）</td>
+</tr>
+<tr>
+<td>账本自死锁</td>
+<td>取统计时持锁又去要同一把锁 → 进程挂死</td>
+<td>改用可重入锁</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>九、安全设计专题</h2>
+<blockquote>
+<p>AgentStudio 让 AI 能真读写你的文件、跑命令，所以安全设计是重点。</p>
+</blockquote>
+<h3>9.1 三道防线（分层防御）</h3>
+<pre><code>第一道：权限模式（要不要问你）
+    ├─ ask：写操作、命令、MCP 工具都先问你
+    ├─ auto：常规操作自动放行
+    └─ unattended：全部自动（但不可逆操作仍硬拦）
+
+第二道：路径闸（哪些文件不让碰）
+    └─ 敏感文件（.env、私钥）禁止读取内容
+
+第三道：内容脱敏（能看，但密钥打码）
+    └─ 文件名不敏感但内容含密钥 → 值级打码
+</code></pre>
+<h3>9.2 敏感文件闸的判据（值得单独讲）</h3>
+<p><strong>核心思想：先归一化，再判模式</strong>。</p>
+<p>为什么？因为&quot;精确相等&quot;必然被&quot;加个尾巴&quot;绕过：</p>
+<ul>
+<li><code>.env.bak</code>、<code>.env.old</code>、<code>.env.1</code>、<code>.env~</code> → 都要能识别出这是 <code>.env</code></li>
+</ul>
+<p><strong>做法</strong>：循环剥掉备份后缀（<code>.bak/.old/.orig/.swp/.tmp...</code> 共 20 余种）、末尾 <code>~</code>、纯数字尾巴，<strong>上限 6 次</strong>（防止病态输入）。</p>
+<p><strong>四类判据</strong>：</p>
+<ol>
+<li><code>.env</code> 家族</li>
+<li>私钥/凭据名（<code>id_rsa</code>、<code>.netrc</code>、<code>.npmrc</code>...）</li>
+<li>私钥/证书后缀（<code>.pem</code>、<code>.key</code>、<code>.pfx</code>...）</li>
+<li>敏感目录（<code>.ssh/</code>、<code>.aws/</code>、<code>.gnupg/</code>...）</li>
+</ol>
+<p><strong>例外</strong>：模板文件（<code>.env.example</code>）<strong>放行</strong>——它本来就是占位符，AI 需要靠它知道有哪些配置项。</p>
+<h3>9.3 密钥脱敏（值级）</h3>
+<p><strong>问题</strong>：<code>config.json</code> 这个文件名一点都不敏感（里面装着 20 多个真实 API Key）。整个禁掉是错的——AI 看不到自己有哪些模型就没法工作。</p>
+<p><strong>做法</strong>：文件照读、结构照给，只有密钥值变成 <code>前6位***后4位</code>。</p>
+<p><strong>判据是&quot;字段名 + 值形态&quot;两条都满足</strong>：</p>
+<ul>
+<li>字段名像密钥（<code>api_key</code>、<code>secret</code>、<code>token</code>...）</li>
+<li>值<strong>看起来像真密钥</strong>（存在 ≥12 位的&quot;字母数字混合且含数字&quot;的长串）</li>
+</ul>
+<p><strong>一个细节</strong>：判断&quot;是不是环境变量名&quot;时要求<strong>必须含下划线</strong>——因为 AWS 的 <code>AKIA...</code> 全是大小写字母没有下划线，只按&quot;全大写&quot;判会放过真密钥。</p>
+<h3>9.4 Bash 的双层收口（最精彩的设计）</h3>
+<p><strong>核心矛盾</strong>：读写文件的工具都走&quot;路径闸&quot;，但 Bash 是<strong>起子进程跑 shell</strong>——它根本不认识路径闸。<code>cat .env</code>、<code>python -c &quot;print(open('.env').read())&quot;</code> 都能绕过。</p>
+<p><strong>解决方案：两层，各管一半</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>位置</th>
+<th>做什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>第①层（命令侧）</strong></td>
+<td>执行前看命令</td>
+<td>从命令里抽出&quot;读取动词（<code>cat</code>/<code>head</code>/<code>type</code>...）后面跟的路径&quot;，逐个过闸</td>
+</tr>
+<tr>
+<td><strong>第②层（结果侧）</strong></td>
+<td>执行后看输出</td>
+<td><strong>不看怎么读的</strong>，只看输出里有没有&quot;已知的真密钥值&quot;，有就打码</td>
+</tr>
+</tbody>
+</table>
+<p><strong>为什么两层都要</strong>：</p>
+<ul>
+<li>只有第①层：<code>python -c &quot;print(open('.env').read())&quot;</code> 这种绕过</li>
+<li>只有第②层：白读了半天（虽然结果安全，但浪费了一次调用）</li>
+</ul>
+<p><strong>一个精妙的坑</strong>：不能靠&quot;路径闸的返回错误&quot;来判断&quot;这个路径不归我管&quot;——因为&quot;不在白名单&quot;和&quot;命中敏感闸&quot;返回的是<strong>同一种形态</strong>。写成 <code>if err: continue</code> 会把&quot;被敏感闸拦下的&quot;也当成&quot;不归我管&quot;跳过——结果 <code>cat .env</code> 完全放行。</p>
+<h3>9.5 权限模式的三档</h3>
+<table>
+<thead>
+<tr>
+<th>模式</th>
+<th>行为</th>
+<th>适用场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>ask（询问）</strong></td>
+<td>写操作、命令、MCP 工具都弹窗问你</td>
+<td>日常使用</td>
+</tr>
+<tr>
+<td><strong>auto（自动）</strong></td>
+<td>常规操作自动放行；破坏性操作仍问</td>
+<td>信任 AI、想少点确认</td>
+</tr>
+<tr>
+<td><strong>unattended（无人值守）</strong></td>
+<td>全部自动放行</td>
+<td>睡觉时跑长任务</td>
+</tr>
+</tbody>
+</table>
+<p><strong>无人值守模式的安全兜底</strong>：只硬拦&quot;删盘、格式化&quot;这类无回滚余地的操作。<strong>为什么</strong>：不然睡觉时卡在弹窗上等到天亮。</p>
+<p><strong>一个所有模式都生效的规则</strong>：<code>DeleteFile</code>（删文件）<strong>任何模式下都必须确认</strong>，且不能被&quot;总是允许&quot;白名单自动放行。</p>
+<h3>9.6 微信接入（手机远程指挥）</h3>
+<p><strong>能用吗？能，但必须选对通道。</strong> 这一节包含<strong>时效性信息</strong>（微信封号政策、第三方库维护状态会变），项目里的 <code>WECHAT_SETUP.md</code> 是权威来源，此处结论截至 2026-09 经联网核实。</p>
+<p><strong>四种通道对比</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>后端</th>
+<th>原理</th>
+<th>封号风险</th>
+<th>额外要求</th>
+<th>推荐度</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong><code>wecom</code></strong></td>
+<td>企业微信<strong>官方</strong>「智能机器人」WebSocket 长连接</td>
+<td><strong>无（官方接口）</strong></td>
+<td>一个企业微信；<strong>无需公网 IP/域名</strong></td>
+<td>⭐⭐⭐⭐⭐ <strong>默认</strong></td>
+</tr>
+<tr>
+<td><code>wxauto</code></td>
+<td>Windows UI 自动化，操作本机<strong>已登录</strong>的微信客户端</td>
+<td>极低（等同真人操作）</td>
+<td><strong>仅微信 3.9.x</strong>（4.1.12+ 已失效）</td>
+<td>⭐⭐⭐（老微信专用）</td>
+</tr>
+<tr>
+<td><code>gewechat</code></td>
+<td>iPad/pad 协议，Docker 本地 REST API</td>
+<td><strong>有（违规，可能封号）</strong></td>
+<td>Docker + 备用微信号</td>
+<td>⭐（不推荐）</td>
+</tr>
+<tr>
+<td><code>mock</code></td>
+<td>不连任何真实微信</td>
+<td>无</td>
+<td>无</td>
+<td>仅调试用</td>
+</tr>
+</tbody>
+</table>
+<blockquote>
+<p>说明：<code>WeChatFerry</code> 后端代码里保留（Windows + 微信 3.9.x 本地 Hook），但项目文件头注释已标注其&quot;2025-05 停止维护归档&quot;，且 Hook 注入属法律灰色地带、必须锁定微信版本，<strong>不建议新用户使用</strong>。</p>
+</blockquote>
+<p><strong>三条硬事实（决定你怎么选）</strong>：</p>
+<ol>
+<li><strong>个人微信自动化整体在收窄</strong>。微信 4.0+ 重构了底层渲染（Qt Quick 自绘），在所有平台<strong>主动封堵 UI 自动化路径</strong>——&quot;不是 wxauto 坏了，是微信从'可自动化桌面应用'升级为'反自动化的安全通信终端'&quot;。</li>
+<li><strong>企业微信「智能机器人」是目前唯一官方合规方案</strong>：零封号风险、免费、不需要公网 IP/域名（走 <code>wss://openws.work.weixin.qq.com</code> 长连接）。代价是需要一个企业微信（个人也能免费注册企业）。</li>
+<li><strong><code>wxauto</code> 只对微信 3.9.x 有效</strong>。微信 4.1.12+ 会报 <code>SetWindowPos 无效的窗口句柄</code>（聊天区改自绘，UIAutomation 取不到节点）。上游 wxauto 库本身已于 2025-10-28 停止维护。</li>
+</ol>
+<p><strong>切换成本极低</strong>：改 <code>config.json</code> 的一个配置项（<code>wechat.backend</code>）即可，桥接层与 agent 内核完全不动——这正是&quot;后端抽象层&quot;设计的价值：将来官方能力有变，换一个实现类就行。</p>
+<p><strong>三层安全闸门</strong>（与通道选择无关，都生效）：</p>
+<ol>
+<li><strong>白名单</strong>：只有你指定的用户能指挥（<strong>白名单为空 = 完全关闭</strong>，&quot;谁都能加 ≠ 谁都能指挥&quot;）</li>
+<li><strong>敏感路径黑名单</strong>：系统关键目录 + <strong>自启动目录</strong>（往那里写文件等于获得开机执行权）+ 本程序自己的配置和数据</li>
+<li><strong><code>open_destructive</code> 开关</strong>：默认关闭；即使打开，仍受黑名单兜底</li>
+</ol>
+<p><strong>另外</strong>：微信里没有&quot;弹窗授权&quot;这个交互，所以<strong>默认拒绝所有工具执行</strong>（纯问答模式）。</p>
+<p><strong>一处诚实的设计</strong>：手机侧的&quot;计划审批&quot;钩子返回 <code>None</code> 而不是 <code>False</code>——因为 <code>False</code> 表示&quot;用户看到了计划并拒绝&quot;，而 <code>None</code> 表示&quot;这条通道根本没法审批&quot;。早期写死 <code>False</code>，把&quot;手机上没弹窗&quot;报成了&quot;计划被用户拒绝&quot;，AI 信以为真重做计划又被秒拒，<strong>白烧两轮 token</strong>。</p>
+<hr />
+<h2>十、省 Token 专题</h2>
+<blockquote>
+<p>Token 就是钱。这一节汇总所有省钱设计。</p>
+</blockquote>
+<h3>10.1 省钱设计清单</h3>
+<table>
+<thead>
+<tr>
+<th>设计</th>
+<th>省多少</th>
+<th>原理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>工具懒加载</strong></td>
+<td>约 60% 的工具说明开销</td>
+<td>只先发 9 个核心工具（1800 token），其他按需加载（全量 4700 token）</td>
+</tr>
+<tr>
+<td><strong>系统提示前缀稳定</strong></td>
+<td>缓存命中后费用约 1/10</td>
+<td>不变的放前面、易变的放末尾；按&quot;提示代际&quot;冻结</td>
+</tr>
+<tr>
+<td><strong>四级压缩</strong></td>
+<td>视任务而定</td>
+<td>前三级的&quot;折叠/老化/移除&quot;<strong>完全免费</strong>，只有第 3 级才调模型</td>
+</tr>
+<tr>
+<td><strong>技能渐进式披露</strong></td>
+<td>大幅降低</td>
+<td>系统提示只放技能名+简介，正文按需加载</td>
+</tr>
+<tr>
+<td><strong>记忆/决策预算上限</strong></td>
+<td>可控</td>
+<td>记忆 8000 字符、决策 2200 字符上限</td>
+</tr>
+<tr>
+<td><strong>输出转存而非截断</strong></td>
+<td>避免重复调用</td>
+<td>大输出存文件、留取回路径，AI 需要时再取——&quot;截断后 AI 只能重跑一遍&quot;</td>
+</tr>
+<tr>
+<td><strong>自动检索动态 top_k</strong></td>
+<td>按预算自适应</td>
+<td>历史占用 &lt;30% 时用原值，30-60% 折半，&gt;60% 关掉</td>
+</tr>
+<tr>
+<td><strong>子 Agent 用便宜模型</strong></td>
+<td>视配置</td>
+<td>可配置子 Agent 走便宜模型（<strong>主模型永不被降级</strong>）</td>
+</tr>
+<tr>
+<td><strong>压缩用便宜模型</strong></td>
+<td>视配置</td>
+<td>摘要这种活不需要最贵的模型</td>
+</tr>
+</tbody>
+</table>
+<h3>10.2 省钱的前提：计量必须准确</h3>
+<p>省钱的前提是&quot;知道花了多少&quot;，所以：</p>
+<ul>
+<li><strong>中文 token 不能按&quot;字符数÷4&quot;算</strong>（会低估 2 倍）</li>
+<li><strong>压缩判断不能漏算工具调用参数</strong>（曾差 274 倍）</li>
+<li><strong>缓存命中要单独统计</strong>（否则界面花费虚高）</li>
+<li><strong>峰谷倍率要算进去</strong>（否则少算一半）</li>
+<li><strong>跨币种要换算</strong>（$ 和 ¥ 不能直接相加）</li>
+</ul>
+<h3>10.3 省钱的底线：不能牺牲交付质量</h3>
+<p>项目明确的原则：<strong>&quot;一切抉择以省 token 与交付质量高为准则&quot;</strong>，两者冲突时不做&quot;为省钱而降低质量&quot;的事。例如：</p>
+<ul>
+<li>压缩的<strong>质量层</strong>专门保留 6 类关键信息（不是随便压缩）</li>
+<li>压缩后<strong>重读关键文件</strong>（多花一点 token，换&quot;AI 不失忆&quot;）</li>
+<li><strong>绝不为省钱自动替换/降级你的主模型</strong>（只在模型不可用时提示你）</li>
+</ul>
+<hr />
+<h2>十一、测试与工程质量</h2>
+<h3>11.1 测试体系</h3>
+<p><strong>规模</strong>：119 个 Python 测试 + 18 个 JavaScript 测试。</p>
+<p><strong>几个特色</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>特色</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>不依赖测试框架</strong></td>
+<td>每个测试自己实现极简断言（<code>check()</code> 函数），打印&quot;N 通过 / M 失败&quot;，用退出码表示结果</td>
+</tr>
+<tr>
+<td><strong>位置无关</strong></td>
+<td>每个测试自己把项目根加入搜索路径，可以从任何目录运行</td>
+</tr>
+<tr>
+<td><strong>反向用例</strong></td>
+<td>故意&quot;把实现退化&quot;，断言关键信息<strong>真的丢失</strong>——证明正向用例不是&quot;碰巧通过&quot;</td>
+</tr>
+<tr>
+<td><strong>静态接线断言</strong></td>
+<td>直接读源码文本，断言&quot;新模块真的被主流程调用了&quot;（防止&quot;写了模块但没人调&quot;）</td>
+</tr>
+<tr>
+<td><strong>不打真实网络</strong></td>
+<td>用&quot;假模型&quot;替换真实调用，测试不花钱、不失稳</td>
+</tr>
+</tbody>
+</table>
+<h3>11.2 一键回归</h3>
+<pre><code>python _run_all_tests.py          # 跑全部
+python _run_all_tests.py render   # 只跑名字含 render 的
+python _run_all_tests.py --serial # 串行（排障用）
+</code></pre>
+<p><strong>设计要点</strong>：</p>
+<ul>
+<li><strong>并行度默认 = CPU 核数</strong>，但夹在 2~8 之间（下界 2 是因为耗时主要是等子进程；上界 8 是因为部分测试真起进程、真扫端口，并发过高会互相争抢）</li>
+<li><strong>结果顺序严格保持</strong>（&quot;回归输出要跟历史日志逐行对比，找'哪个脚本从 OK 变 FAIL'，顺序一乱这个对比就废了&quot;）</li>
+<li><strong>失败判定 = 退出码非 0 或结果行显示失败数 &gt; 0</strong>（只看退出码会漏，部分脚本即使有失败也返回 0）</li>
+</ul>
+<h3>11.3 重启前的强制闸门</h3>
+<p><strong>背景（一次真实事故）</strong>：为了上线修复而重启服务前，<strong>漏查了活跃任务</strong>，把一个跑到 7/8 的任务拦腰斩断。</p>
+<p><strong>固化措施</strong>：重启前必须跑</p>
+<pre><code>python tests/_pre_restart_check.py
+</code></pre>
+<p><strong>三种退出码</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>退出码</th>
+<th>含义</th>
+<th>能不能重启</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0</td>
+<td><code>OK-TO-RESTART</code>：所有会话空闲</td>
+<td>✅ 可以</td>
+</tr>
+<tr>
+<td>1</td>
+<td><code>BLOCK-RESTART</code>：有任务正在跑</td>
+<td>❌ 禁止（会拦腰斩断）</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>SERVICE-UNREACHABLE</code>：服务已死</td>
+<td>✅ 重启是合理的</td>
+</tr>
+</tbody>
+</table>
+<h3>11.4 端到端测试</h3>
+<p>除了单元测试，还有真的<strong>起服务、真调模型、跑完整流程</strong>的端到端测试：</p>
+<ul>
+<li>会话创建 → 落盘 → 重新加载 → 继续 → 任务注入 完整链路</li>
+<li>压缩后关键状态是否幸存</li>
+<li>安全扫描：检查所有代码里有没有&quot;绕过路径闸&quot;的读取操作</li>
+</ul>
+<hr />
+<h2>十二、配置与扩展</h2>
+<h3>12.1 配置大块一览</h3>
+<table>
+<thead>
+<tr>
+<th>配置块</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>main</code> / <code>vision</code> / <code>image</code> / <code>search</code></td>
+<td>四个模型槽位：主模型 / 视觉 / 生图 / 搜索</td>
+</tr>
+<tr>
+<td><code>agent</code></td>
+<td><strong>最大的配置块</strong>：权限模式、轮次上限、推理预算、长任务、上下文预算、并行开关、成本上限</td>
+</tr>
+<tr>
+<td><code>models</code></td>
+<td><strong>21 档内置模型</strong>，各自独立密钥与定价</td>
+</tr>
+<tr>
+<td><code>helper</code></td>
+<td>&quot;打杂模型&quot;（压缩/总结专用），建议用便宜的</td>
+</tr>
+<tr>
+<td><code>hooks</code></td>
+<td>三个钩子：动工具前 / 改文件后 / 任务完成时</td>
+</tr>
+<tr>
+<td><code>automations</code></td>
+<td>定时任务</td>
+</tr>
+<tr>
+<td><code>wechat</code></td>
+<td>微信接入配置</td>
+</tr>
+<tr>
+<td><code>server</code></td>
+<td>监听地址与端口</td>
+</tr>
+<tr>
+<td><code>background</code></td>
+<td>后台任务（默认不允许写文件）</td>
+</tr>
+<tr>
+<td><code>tab_complete</code></td>
+<td>Tab 键行内补全</td>
+</tr>
+</tbody>
+</table>
+<h3>12.2 模型配置示例</h3>
+<p>每个模型有自己的：</p>
+<ul>
+<li>标识、显示名、provider、模型名、接口地址、密钥</li>
+<li><strong>定价</strong>（输入/输出/缓存命中单价、币种、峰谷倍率）</li>
+<li>余额查询地址、控制台地址</li>
+<li>备注（<strong>沉淀了大量实测心得</strong>，如&quot;含思考输出，多轮不可用&quot;）</li>
+</ul>
+<h3>12.3 三种扩展方式</h3>
+<table>
+<thead>
+<tr>
+<th>扩展方式</th>
+<th>怎么做</th>
+<th>适合</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>技能（Skill）</strong></td>
+<td>写一份 <code>SKILL.md</code> + 脚本</td>
+<td>封装一类专业知识/操作流程</td>
+</tr>
+<tr>
+<td><strong>子 Agent 角色</strong></td>
+<td>写一份带 frontmatter 的 Markdown</td>
+<td>定义一个新的专业角色</td>
+</tr>
+<tr>
+<td><strong>MCP 工具</strong></td>
+<td>配置 MCP 服务器</td>
+<td>接入第三方工具（数据库、文件系统等）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>技能的三层加载</strong>（后层覆盖前层）：</p>
+<ol>
+<li><code>builtin_skills/</code>（随产品分发）</li>
+<li><code>~/.agentstudio/skills/</code>（用户级，跨项目复用）</li>
+<li><code>&lt;项目&gt;/.agentstudio/skills/</code>（项目级）</li>
+</ol>
+<p><strong>三个内置技能</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>技能</th>
+<th>作用</th>
+<th>安全设计</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>disk-space-doctor</code></td>
+<td>磁盘空间体检、清理</td>
+<td>只读体检 → 你挑选 → 才动手</td>
+</tr>
+<tr>
+<td><code>port-doctor</code></td>
+<td>端口占用排查与释放</td>
+<td>查询只读；释放需确认；系统关键进程硬拒绝</td>
+</tr>
+<tr>
+<td><code>balance-checker</code></td>
+<td>查询各模型 API 余额</td>
+<td>全程只读；密钥不外泄；查不到如实说，不编数字</td>
+</tr>
+</tbody>
+</table>
+<h3>12.4 环境变量（大项目才需要）</h3>
+<p><strong>普通项目无需配置任何一项</strong>。面向超大项目（&gt;2 万文件）或特殊环境的开关：</p>
+<table>
+<thead>
+<tr>
+<th>变量</th>
+<th>默认</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>AGENTSTUDIO_INDEX_MAX_FILES</code></td>
+<td>20000</td>
+<td>索引最多收录多少文件</td>
+</tr>
+<tr>
+<td><code>AGENTSTUDIO_INDEX_MAX_CHUNKS</code></td>
+<td>60000</td>
+<td>索引块数上限</td>
+</tr>
+<tr>
+<td><code>AGENTSTUDIO_INDEX_PARALLEL</code></td>
+<td>1</td>
+<td>设为 0 关闭多进程并行分词</td>
+</tr>
+<tr>
+<td><code>AGENTSTUDIO_EMB_MAX_CHUNKS</code></td>
+<td>5000</td>
+<td>向量库目标容量</td>
+</tr>
+<tr>
+<td><code>AGENTSTUDIO_EMB_LOCAL</code></td>
+<td>未设置</td>
+<td>设为非空强制用本地向量后端</td>
+</tr>
+<tr>
+<td><code>AGENTSTUDIO_FS_ALLOW_SENSITIVE</code></td>
+<td>未设置</td>
+<td><strong>设为 1 会关闭敏感文件拦截</strong>（仅受信任的封闭环境使用）</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>十三、能力边界：有意不做的事</h2>
+<blockquote>
+<p>项目 README 特意强调这一点——<strong>有些东西不是&quot;还没做&quot;，而是&quot;有意不做&quot;</strong>。</p>
+</blockquote>
+<p><strong>定位</strong>：本地单人开发工具，用于辅助开发大型项目。</p>
+<p><strong>有意不做</strong>（因为本地单人场景不需要）：</p>
+<table>
+<thead>
+<tr>
+<th>不做</th>
+<th>原因</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>团队协作 / 多用户账号 / 权限分级</td>
+<td>单人使用</td>
+</tr>
+<tr>
+<td>CI/CD、Docker、容器编排</td>
+<td>本地单机</td>
+</tr>
+<tr>
+<td>审计日志 / 合规导出</td>
+<td>单人场景</td>
+</tr>
+<tr>
+<td>分布式状态 / 消息队列 / 数据库层</td>
+<td>当前规模文件 IO 完全够用</td>
+</tr>
+<tr>
+<td>PWA / 离线缓存 / 移动端适配</td>
+<td>桌面使用为主</td>
+</tr>
+</tbody>
+</table>
+<p><strong>README 原话</strong>：<strong>&quot;这些不是缺陷，而是设计取舍&quot;</strong>。</p>
+<p><strong>能力投入到哪里</strong>：Agent 循环、工具系统、编辑安全（快照+暂存）、代码索引、长任务管理、错误自愈、状态恢复。</p>
+<hr />
+<h2>十四、常见问题 FAQ</h2>
+<p><strong>Q1：我的数据会被上传吗？</strong></p>
+<p>不会。所有数据都在本机 <code>data/</code> 和项目的 <code>.agentstudio/</code> 下。唯一的外部通信是<strong>调用你配置的模型 API</strong>（以及可选的联网搜索）。</p>
+<p><strong>Q2：为什么会话突然变慢/变卡？</strong></p>
+<p>常见原因：对话上下文变长（需要更多处理）、模型服务商限流（界面会提示）、上下文在压缩（有进度提示）。如果界面显示&quot;正在压缩&quot;，稍等即可。</p>
+<p><strong>Q3：AI 改坏了文件怎么办？</strong></p>
+<p>两道保险：①<strong>快照</strong>——每次改动前的整份备份，可在快照面板整份回滚；②<strong>暂存</strong>——AI 的改动逐块登记，可逐块拒绝。</p>
+<p><strong>Q4：怎么知道 AI 烧了多少钱？</strong></p>
+<p>界面上实时显示本轮消耗和累计消耗。也可查看用量统计面板（含缓存命中的省钱明细）。达到上限会提醒你。</p>
+<p><strong>Q5：能换模型吗？</strong></p>
+<p>可以。21 档内置模型，界面上切换。<strong>项目绝不会自动替换你选的模型</strong>——不可用时只会提示。</p>
+<p><strong>Q6：为什么 AI 有时候会&quot;停下来&quot;？</strong></p>
+<p>可能是：①在等你的授权确认（界面上有弹窗）；②在等计划审批；③上下文压缩中；④模型响应慢。<strong>如果是长任务，界面上会有计时器</strong>——&quot;秒数在走&quot;说明没卡死。</p>
+<p><strong>Q7：能远程用吗（手机）？</strong></p>
+<p>能。通过微信接入（看 <code>WECHAT_SETUP.md</code>），但<strong>默认纯问答模式</strong>（不允许执行工具），且需要白名单。</p>
+<p><strong>Q8：重启服务前要注意什么？</strong></p>
+<p><strong>必须先跑</strong> <code>python tests/_pre_restart_check.py</code>。如果显示 <code>BLOCK-RESTART</code>，说明有任务在跑，重启会拦腰斩断。</p>
+<p><strong>Q9：改了前端代码要重启吗？</strong></p>
+<p>不用。前端是&quot;零构建&quot;的，直接改 <code>static/</code> 下的文件，刷新浏览器即生效。但改了后端 Python 代码需要重启服务。</p>
+<p><strong>Q10：为什么有些模型标着&quot;多轮不可用&quot;？</strong></p>
+<p>指该模型的推理模式要求&quot;上一轮的思考内容必须原样回传&quot;，而当前框架对这类模型的适配有限，因此只适合单轮使用。<strong>这是&quot;如实提示&quot;，不是&quot;自动降级&quot;</strong>。</p>
+<hr />
+<h2>附录：关键文件速查</h2>
+<table>
+<thead>
+<tr>
+<th>想知道什么</th>
+<th>看哪个文件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>AI 主循环怎么跑</td>
+<td><code>agent/loop.py</code></td>
+</tr>
+<tr>
+<td>模型怎么接入、怎么降级</td>
+<td><code>agent/providers.py</code></td>
+</tr>
+<tr>
+<td>系统提示怎么拼</td>
+<td><code>agent/context.py</code></td>
+</tr>
+<tr>
+<td>上下文怎么压缩</td>
+<td><code>agent/compaction.py</code>、<code>agent/microcompact.py</code></td>
+</tr>
+<tr>
+<td>有哪些工具、怎么执行</td>
+<td><code>agent/tools/registry.py</code></td>
+</tr>
+<tr>
+<td>命令行怎么执行、怎么脱敏</td>
+<td><code>agent/tools/exec_cmd.py</code></td>
+</tr>
+<tr>
+<td>文件读写怎么防误删</td>
+<td><code>agent/tools/fs.py</code></td>
+</tr>
+<tr>
+<td>敏感文件闸怎么判</td>
+<td><code>agent/fs_access.py</code></td>
+</tr>
+<tr>
+<td>代码索引怎么建</td>
+<td><code>agent/codeindex.py</code></td>
+</tr>
+<tr>
+<td>子 Agent 怎么起</td>
+<td><code>agent/tools/subagent.py</code></td>
+</tr>
+<tr>
+<td>子 Agent 角色怎么定义</td>
+<td><code>agent/agentdefs.py</code></td>
+</tr>
+<tr>
+<td>工作流怎么编排</td>
+<td><code>agent/workflow.py</code></td>
+</tr>
+<tr>
+<td>记忆与决策怎么存</td>
+<td><code>agent/memory.py</code></td>
+</tr>
+<tr>
+<td>费用怎么算</td>
+<td><code>agent/harness.py</code></td>
+</tr>
+<tr>
+<td>余额怎么查</td>
+<td><code>agent/billing.py</code></td>
+</tr>
+<tr>
+<td>对话接口与 SSE</td>
+<td><code>webapp/routes_chat.py</code></td>
+</tr>
+<tr>
+<td>共享状态与配置</td>
+<td><code>webapp/state.py</code></td>
+</tr>
+<tr>
+<td>前端事件处理</td>
+<td><code>static/js/app.events.js</code></td>
+</tr>
+<tr>
+<td>前端渲染</td>
+<td><code>static/js/app.render.js</code></td>
+</tr>
+<tr>
+<td>界面&quot;人话翻译&quot;</td>
+<td><code>static/js/app.plain.js</code></td>
+</tr>
+<tr>
+<td>一键回归测试</td>
+<td><code>_run_all_tests.py</code></td>
+</tr>
+<tr>
+<td>重启前检查</td>
+<td><code>tests/_pre_restart_check.py</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<p><em>本说明书基于对项目源代码的系统性阅读编写，所有机制描述均可在对应源文件中查证。</em></p>
+
+</main>
+</body>
+</html>
