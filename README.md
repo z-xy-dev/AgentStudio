@@ -280,22 +280,15 @@ python builtin_skills/disk-space-doctor/tests/run_all.py
 
 | 文档 | 用途 |
 |---|---|
+| [docs/项目说明书.md](docs/项目说明书.md) | **完整项目说明书**——非技术用户也能读懂的运行原理、机制详解、术语表、问题与解决 |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更记录 |
-| [docs/audit_2026-09-24_todo-persistence.md](docs/audit_2026-09-24_todo-persistence.md) | **审计报告①**：7 个 todo 持久化 bug + 修复 |
-| [docs/audit_2026-09-24_round2.md](docs/audit_2026-09-24_round2.md) | **审计报告②**：9 条链路复审 + 端到端真跑 |
-| [docs/RECOMMEND_middleware_2026-09-24.md](docs/RECOMMEND_middleware_2026-09-24.md) | **中间件方案**：mysql/redis/rabbitmq 触发决策树 + compose 模板 |
-| [docs/enterprise-scale-probe.md](docs/enterprise-scale-probe.md) | 大规模仓库索引探测（50K+ 文件） |
 | [docs/env-vars-reference.md](docs/env-vars-reference.md) | 环境变量参考手册（性能/预算旋钮） |
-| [docs/real-project-validation-django.md](docs/real-project-validation-django.md) | 大型 Django 项目实战验证 |
-| [docs/longtask_token_optimization_analysis.md](docs/longtask_token_optimization_analysis.md) | 长任务 token 优化分析 |
-| [docs/industry-research-long-task-bottlenecks.md](docs/industry-research-long-task-bottlenecks.md) | 长任务瓶颈行业调研 |
+| [WECHAT_SETUP.md](WECHAT_SETUP.md) | 微信接入教程 |
 | [.workbuddy/memory/MEMORY.md](.workbuddy/memory/MEMORY.md) | **项目长期约定（铁律）**——必读 |
-| [.workbuddy/memory/2026-09-24.md](.workbuddy/memory/2026-09-24.md) | 当日工作日志 |
 
 ## 已知问题与未偿还债
 
-见 `.workbuddy/memory/MEMORY.md` 末尾"留给下轮的债"段，以及
-每份审计报告的"留给下轮的债"段。
+见 `.workbuddy/memory/MEMORY.md` 末尾"留给下轮的债"段。
 
 ---
 
