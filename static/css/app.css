@@ -226,6 +226,9 @@ body {
   background: var(--panel);
   border-left: 1px solid var(--border);
   overflow: hidden;
+  /* 层级隔离：右侧面板永远盖在 #main 之上，任何顶栏溢出都不可能再压到标签栏 */
+  position: relative;
+  z-index: 3;
 }
 /* 主区 / 右侧面板 拖拽分隔条 */
 #panelResizer {
@@ -1550,9 +1553,16 @@ body.panel-resizing iframe { pointer-events: none; }
 #topbar {
   height: 48px; flex: 0 0 48px; border-bottom: 1px solid var(--border);
   display: flex; align-items: center; gap: 6px; padding: 0 10px; background: var(--panel);
-  overflow: visible;
+  /* 窄窗口下顶栏内容既不溢出 #main、也不盖到右侧面板：不收缩为硬规则，多余部分横向滚动 */
+  overflow-x: auto;
+  overflow-y: hidden;
   flex-wrap: nowrap;
+  min-width: 0;
+  scrollbar-width: none;
 }
+#topbar::-webkit-scrollbar { display: none; }
+/* 顶栏子元素默认允许收缩，靠单个元素的 min-width 把守底线 */
+#topbar > * { min-width: 0; }
 #convTitle { font-weight: 600; font-size: 14px; flex: 1 1 auto; min-width: 60px; max-width: 25%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #modelBadge { display: none; }
 .badge { font-size: 11px; color: var(--muted); background: var(--code-bg); padding: 2px 8px; border-radius: 8px; }
@@ -2761,6 +2771,39 @@ body.panel-resizing iframe { pointer-events: none; }
   .msg-row.assistant .asst-layout .msg-bubble { max-width: 100%; }
 }
 
+/* ================= 响应式：中窄窗口下的顶栏 / 右侧面板 =================
+   触发场景：窗口宽 900~1500px 时，顶栏（模型选择器 + 用量 + 模式开关 + 图标）
+   总宽超过 #main 可用宽度，旧样式会溢出并盖到右侧面板标签栏上，看起来像"样式堆叠"。
+   策略：①#topbar 允许收缩 + 隐藏溢出（上面已改）；
+        ②按窗口宽度逐级收起次要元素，优先保证"模型名"这个最关键信息可见；
+        ③右侧面板标签栏在窄屏下压缩内边距，少滚一点。
+   注意：#app 有 min-width:900px，所以这里的最小有效断点是 900px。 */
+@media (max-width: 1500px) {
+  .rp-tab { padding: 8px 8px !important; letter-spacing: -0.2px; }
+}
+@media (max-width: 1360px) {
+  /* 先摘掉"模型信息胶囊"（价格倍率）：模型详情的完整信息仍可通过下拉和 🧩 模型总台查看 */
+  #modelInfoChip { display: none; }
+  .rp-tab { padding: 8px 7px !important; }
+}
+@media (max-width: 1180px) {
+  /* 摘掉主题切换（设置页里也有主题开关）与用量徽标（侧边栏「用量」按钮是同一入口） */
+  #btnTheme { display: none; }
+  #usageBadge { display: none; }
+}
+@media (max-width: 1040px) {
+  /* 摘掉手机远程（企业微信）入口：功能照常运行，可用命令面板或设置页进入 */
+  #btnWechat { display: none; }
+  .rp-tab { padding: 8px 6px !important; }
+  .model-select { max-width: 130px; }
+}
+@media (max-width: 960px) {
+  /* 兜底：连模式开关也摘掉（切换模式的更稳入口在命令面板） */
+  #modeSwitch { display: none; }
+  #rightPanel { width: 300px; }
+  #convTitle { max-width: 40%; }
+}
+
 /* ---------------- Composer ---------------- */
 .composer { border-top: 1px solid var(--border); background: var(--panel); padding: 10px 14px 12px; position: relative; }
 .attach-preview { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
@@ -2776,6 +2819,8 @@ body.panel-resizing iframe { pointer-events: none; }
 .composer-row { display: flex; gap: 8px; align-items: flex-end; }
 .icon-btn { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; width: 32px; height: 32px; cursor: pointer; font-size: 15px; color: var(--text); transition: all .15s ease; flex-shrink: 0; }
 .icon-btn:hover { background: var(--icon-hover); }
+/* 顶栏里的图标按钮：窄屏下允许被压缩（否则它们是第一个把内容挤出 #main 的元凶） */
+#topbar .icon-btn { flex-shrink: 1; min-width: 24px; }
 .icon-btn.toggle-on { background: var(--accent-soft); border-color: var(--primary); color: var(--primary); box-shadow: 0 0 0 2px rgba(0,122,255,.15); }
 .icon-btn.toggle-off { opacity: .55; }
 .icon-btn.toggle-off:hover { opacity: .85; }
@@ -3001,17 +3046,19 @@ body.panel-resizing iframe { pointer-events: none; }
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
 }
 /* 上下文模式分段开关（大项目 / 短任务） */
 .mode-switch {
-  display: flex; align-items: center; flex: 0 0 auto;
+  display: flex; align-items: center; flex: 0 1 auto; min-width: 0;
   border: 1px solid var(--border); border-radius: 8px; overflow: hidden;
   background: var(--panel);
 }
 .mode-switch .mode-opt {
   border: none; background: transparent; color: var(--muted);
   font-size: 12px; padding: 5px 9px; cursor: pointer; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
   transition: background 0.15s, color 0.15s;
 }
 .mode-switch .mode-opt:hover { color: var(--text); background: var(--code-bg); }
@@ -3020,7 +3067,7 @@ body.panel-resizing iframe { pointer-events: none; }
 .model-select {
   border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px;
   font-size: 12px; background: var(--panel); color: var(--text); cursor: pointer;
-  max-width: 160px;
+  max-width: 160px; min-width: 96px; flex: 0 1 auto;
 }
 .model-info-chip {
   display: flex;
@@ -3035,6 +3082,9 @@ body.panel-resizing iframe { pointer-events: none; }
   transition: all 0.15s;
   user-select: none;
   white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 .model-info-chip:hover {
   border-color: var(--primary);
