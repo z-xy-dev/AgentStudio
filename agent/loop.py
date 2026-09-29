@@ -2629,6 +2629,37 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
             except Exception:
                 pass  # Auto-context failure should never block the main flow
 
+    # ── 工具 schema / 每轮固定开销（2026-09-30 从下方 history 块**之后**上移到此）──
+    #   上移原因：紧随其后的 history 压缩块用 _hist_cap 夹"历史能占多少预算"，
+    #   而 _hist_cap 依赖 _overhead（= 预算 - 固定开销）。原先 _overhead 在本段
+    #   之后才赋值 → 上面读它必然 UnboundLocalError，又被 except Exception 吞成
+    #   _hist_cap=0，于是这个 clamp 从来没生效过。移到这里后口径不变、顺序正确。
+    # Compute full tool list: built-in + MCP tools (for gate checking, suggestions)
+    all_tool_schemas = toolmod.get_all_tool_schemas(project_dir, config)
+
+    # ★ 2026-09-26 省 token 优化 P1：工具懒加载（Lazy Tool Loading）。
+    #   初始只发 core 级工具（~9 个，~1800 tokens），按需加载其他工具。
+    #   比全量发 24+ 个工具（~4700 tokens）省 ~60% 工具 schema 开销。
+    #   active_tool_schemas：当前发给模型的工具 schema 列表（动态增长）
+    #   _loaded_tool_names：已加载的工具名集合（用于去重）
+    active_tool_schemas = toolmod.get_core_tool_schemas(project_dir, config)
+    _loaded_tool_names = set()
+    for _t in active_tool_schemas:
+        _fn = _t.get("function", {})
+        _nm = _fn.get("name", "")
+        if _nm:
+            _loaded_tool_names.add(_nm)
+    _deferred_count = len(all_tool_schemas) - len(active_tool_schemas)
+
+    # 每次请求都要重发的固定开销（system prompt + 工具 schema）。
+    # 预算判定与前端进度条都按"含这份开销"的口径算，否则新会话看起来才用
+    # 30%，模型侧其实已经吃掉一大截，压缩永远来不及触发。
+    # 注：用 active_tool_schemas 算（初始更准），加载更多工具后开销会增长一点，
+    # 但相对于整个预算（110K+）影响很小。
+    _overhead = get_session_overhead(project_dir, config, active_tool_schemas,
+                                     inject_handoff=_inject_handoff)
+    _log(f"上下文固定开销（system prompt + {len(active_tool_schemas)} 个核心工具 schema + {_deferred_count} 个按需）≈ {_overhead} token")
+
     # history cap to bound memory / context — LLM summarization replaces crude truncation
     # ★ 阈值 threshold 已按"本轮预算的百分比"算（见上方 _budget 解析），
     #   而不是写死的 20000 —— 否则大窗口模型上刚探索完就被摘要，白烧 token。
@@ -2697,31 +2728,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     produced.append(user_msg)
     full_text = []
 
-    # Compute full tool list: built-in + MCP tools (for gate checking, suggestions)
-    all_tool_schemas = toolmod.get_all_tool_schemas(project_dir, config)
-
-    # ★ 2026-09-26 省 token 优化 P1：工具懒加载（Lazy Tool Loading）。
-    #   初始只发 core 级工具（~9 个，~1800 tokens），按需加载其他工具。
-    #   比全量发 24+ 个工具（~4700 tokens）省 ~60% 工具 schema 开销。
-    #   active_tool_schemas：当前发给模型的工具 schema 列表（动态增长）
-    #   _loaded_tool_names：已加载的工具名集合（用于去重）
-    active_tool_schemas = toolmod.get_core_tool_schemas(project_dir, config)
-    _loaded_tool_names = set()
-    for _t in active_tool_schemas:
-        _fn = _t.get("function", {})
-        _nm = _fn.get("name", "")
-        if _nm:
-            _loaded_tool_names.add(_nm)
-    _deferred_count = len(all_tool_schemas) - len(active_tool_schemas)
-
-    # 每次请求都要重发的固定开销（system prompt + 工具 schema）。
-    # 预算判定与前端进度条都按"含这份开销"的口径算，否则新会话看起来才用
-    # 30%，模型侧其实已经吃掉一大截，压缩永远来不及触发。
-    # 注：用 active_tool_schemas 算（初始更准），加载更多工具后开销会增长一点，
-    # 但相对于整个预算（110K+）影响很小。
-    _overhead = get_session_overhead(project_dir, config, active_tool_schemas,
-                                     inject_handoff=_inject_handoff)
-    _log(f"上下文固定开销（system prompt + {len(active_tool_schemas)} 个核心工具 schema + {_deferred_count} 个按需）≈ {_overhead} token")
+    # ★ 2026-09-30：工具 schema 构建 + 每轮固定开销估算（_overhead）已**上移**
+    #   到上面 "工具 schema / 固定开销" 段。原因：history 压缩块里的 _hist_cap
+    #   要用 _overhead 算"历史能占多少预算"，而 _overhead 原先在这里才赋值 →
+    #   上面读它必然 UnboundLocalError，还被 except 吞成 _hist_cap=0，
+    #   导致那个 clamp 从来没生效过（静默失效，不报错但也没作用）。
     _log(f"开始 agent 循环，max_turns={max_turns}, max_tokens={max_tokens}, 核心工具={len(active_tool_schemas)}，按需工具={_deferred_count}")
 
     warned_deadline = False
@@ -2746,6 +2757,16 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
     #   （2026-09-25 主人"保证执行完所有任务才能停止"）。只给一次——
     #   否则模型若反复空转就会卡在这里出不来。第二次要停就放行，但通知用户。
     _todo_wrapup_nudged = False
+    # ★★ 2026-09-30 修（主人截图 ❌ UnboundLocalError: cannot access local variable
+    #   't_tool'）：`t_tool` 是每个工具调用的起始时刻，原来只在**正常执行路径**
+    #   （`emit(running)` 之后）赋值，但 LoadTool 的快速路径在那之前就
+    #   `time.time() - t_tool` 算耗时并 `continue` —— **只要模型调一次 LoadTool
+    #   就必崩**，整轮直接以 "worker 异常结束" 收场（前端只看到工具卡片 + 红叉，
+    #   既没有总结也没有可用错误信息）。
+    #   在**循环外**初始化成 0：任何在赋值前就走到计时分支的路径都退化成
+    #   "耗时≈0"，而不是把整轮打崩。同类"分支早于赋值"的坑见 MEMORY 里的
+    #   "标志位必须在 while 循环外初始化"那条。
+    t_tool = 0.0
 
     while turn < max_turns:
         turn += 1
@@ -3353,6 +3374,11 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                 nm = c["function"]["name"]
                 if nm != "LoadTool":
                     continue
+                # ★ 2026-09-30：LoadTool 走的是**快速路径**（下面算完结果直接
+                #   `continue`），根本不会经过正常路径里的 `t_tool = time.time()`。
+                #   所以起始时刻要在**这里**记一份，否则快速路径只能拿到 0.0
+                #   （那个兜底初始值），trace 里的耗时永远是假的。
+                _prep.setdefault(c["id"], {})["_t0"] = time.time()
                 try:
                     ag = json.loads(c["function"]["arguments"] or "{}")
                 except Exception:
@@ -3453,7 +3479,13 @@ def _run_agent_inner(new_user, history, project_dir, config, emit,
                     emit({"type": "tool", "name": name, "status": tool_status,
                           "output": out, "tool_id": c["id"]})
                     # 跳过后面的权限判定和执行
-                    _tc = time.time() - t_tool
+                    # ★ 2026-09-30：起始时刻用**快速路径自己在前面记的 _t0**，
+                    #   绝不去读 `t_tool`（那是正常路径的变量，在这里还没赋值 →
+                    #   UnboundLocalError）。万一 _t0 没记到就退回"耗时≈0"，
+                    #   宁可数字不准，也不能把整轮打崩。
+                    _t0 = _prep[c["id"]].get("_t0") or time.time()
+                    t_tool = _t0      # 同步一下本轮基准（纯赋值，不会引发读未定义）
+                    _tc = time.time() - _t0
                     _trace = {"tool": name, "duration": round(_tc, 2),
                               "status": tool_status, "cat": "read",
                               "tokens": 0, "cached": False}
